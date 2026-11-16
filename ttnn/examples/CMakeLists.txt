@@ -20,6 +20,10 @@ target_link_libraries(
         TTNN::CPP
 )
 
+add_dependencies(example_add hw_toolchain)
+add_dependencies(example_lab_eltwise_binary hw_toolchain)
+add_dependencies(example_lab_multicast hw_toolchain)
+
 install(
     DIRECTORY
         add

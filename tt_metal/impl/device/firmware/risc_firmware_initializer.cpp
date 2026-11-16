@@ -37,6 +37,7 @@
 #include <experimental/fabric/fabric_types.hpp>
 #include "fabric/fabric_builder_context.hpp"
 #include "fabric/fabric_context.hpp"
+#include "hostdev/tensix_boot_state_contract.h"
 #include "hostdevcommon/common_values.hpp"
 #include "tt_align.hpp"
 #include <umd/device/types/blackhole_eth.hpp>
@@ -366,6 +367,7 @@ void RiscFirmwareInitializer::withdraw_worker_stream_state() {
         native_niu_ledgers_.clear();
     }
     native_loaded_roles_.clear();
+    native_boot_generations_.clear();
     worker_providers_.clear();
     worker_images_.clear();
 }
@@ -1158,9 +1160,12 @@ const experimental::FirmwareBundle* RiscFirmwareInitializer::native_firmware_bun
         TT_FATAL(found != firmware_images_.end(), "Published firmware was not admitted for this device");
         return &found->second.tensix();
     }
-    const auto& native = BuildEnvManager::get_instance(descriptor_->metal_context().get_context_id())
-                             .get_device_build_env(device_id).native_firmware;
-    return native ? &*native : nullptr;
+    const auto* dev_env = BuildEnvManager::get_instance(descriptor_->metal_context().get_context_id())
+                              .find_device_build_env(device_id);
+    if (dev_env == nullptr || !dev_env->native_firmware) {
+        return nullptr;
+    }
+    return &*dev_env->native_firmware;
 }
 
 const ll_api::memory& RiscFirmwareInitializer::firmware_image(
@@ -1284,6 +1289,23 @@ void RiscFirmwareInitializer::initialize_firmware(
                 cluster_.noc_multicast_write(
                     empty_handoff.data(), empty_handoff.size(), device_id, start_core, end_core.value(),
                     hal_.get_dev_addr(core_type, HalL1MemAddrType::NIU_HANDOFF));
+            }
+            const uint64_t boot_generation =
+                experimental::native_detail::LoadedFirmware::allocate_boot_cookie();
+            native_boot_generations_[device_id] = boot_generation;
+            const auto boot_state_size = hal_.get_dev_size(core_type, HalL1MemAddrType::TENSIX_BOOT_STATE);
+            if (boot_state_size) {
+                TT_FATAL(
+                    boot_state_size == sizeof(tt_tensix_boot_state_region),
+                    "Unexpected TENSIX_BOOT_STATE size {}",
+                    boot_state_size);
+                tt_tensix_boot_state_region boot_state{};
+                boot_state.control.abi_version = TT_TENSIX_BOOT_STATE_ABI_VERSION;
+                boot_state.control.boot_generation_lo = static_cast<uint32_t>(boot_generation);
+                boot_state.control.boot_generation_hi = static_cast<uint32_t>(boot_generation >> 32);
+                cluster_.noc_multicast_write(
+                    &boot_state, sizeof(boot_state), device_id, start_core, end_core.value(),
+                    hal_.get_dev_addr(core_type, HalL1MemAddrType::TENSIX_BOOT_STATE));
             }
             for (uint32_t processor_class = 0; processor_class < processor_class_count; processor_class++) {
                 const auto num_build_states = hal_.get_processor_class_num_fw_binaries(core_type_idx, processor_class);
@@ -1751,8 +1773,13 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
         TT_FATAL(native, "Loaded native firmware snapshot disappeared");
         auto ledger = std::make_shared<detail::NiuLedger>();
         native_niu_ledgers_.emplace(device_id, ledger);
+        const auto gen_it = native_boot_generations_.find(device_id);
+        const uint64_t boot_cookie =
+            gen_it != native_boot_generations_.end()
+                ? gen_it->second
+                : experimental::native_detail::LoadedFirmware::allocate_boot_cookie();
         native_firmware_[device_id] = std::shared_ptr<const experimental::native_detail::LoadedFirmware>(
-            new experimental::native_detail::LoadedFirmware(*native, std::move(ledger)));
+            new experimental::native_detail::LoadedFirmware(*native, std::move(ledger), boot_cookie));
     }
 }
 

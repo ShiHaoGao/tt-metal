@@ -3,6 +3,7 @@ set(CMAKE_INSTALL_RPATH "$ORIGIN/../lib")
 
 # Smoke
 add_executable(tt-metalium-validation-smoke)
+add_dependencies(tt-metalium-validation-smoke hw_toolchain)
 
 target_link_libraries(
     tt-metalium-validation-smoke
@@ -20,6 +21,7 @@ install(TARGETS tt-metalium-validation-smoke RUNTIME COMPONENT metalium-validati
 
 # Basic
 add_executable(tt-metalium-validation-basic)
+add_dependencies(tt-metalium-validation-basic hw_toolchain)
 
 target_link_libraries(tt-metalium-validation-basic PRIVATE TT::Metalium::Test::Dispatch::Basic)
 

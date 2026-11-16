@@ -33,6 +33,10 @@ setup_metal_pipeline_test(unit_tests_single_host_pipeline single_host_pipeline_t
 # Metal-level multi-host pipeline test (closet box + single galaxy)
 setup_metal_pipeline_test(unit_tests_pipeline multi_host_pipeline.cpp)
 
+# Both leaves create MeshDevice workloads and compile device kernels.
+add_dependencies(unit_tests_single_host_pipeline hw_toolchain)
+add_dependencies(unit_tests_pipeline hw_toolchain)
+
 # Reuse the shared test PCH (gtest + heavy tt-metalium headers).
 tt_reuse_precompile_headers(unit_tests_single_host_pipeline metal_test_pch)
 tt_reuse_precompile_headers(unit_tests_pipeline metal_test_pch)

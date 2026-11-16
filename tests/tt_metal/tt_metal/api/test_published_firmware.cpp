@@ -122,23 +122,23 @@ protected:
 
 TEST_F(PublishedFirmwarePhaseTest, RejectsLaunchWithoutDeviceAdmission) {
     const auto publication = publication_for_mock();
-    with_initializer(publication, [&](auto&, auto& initializer) {
+    with_initializer(publication, [&](auto& context, auto& initializer) {
         EXPECT_THROW(initializer.run_launch_phase({0}), std::exception);
         EXPECT_FALSE(initializer.is_initialized());
         EXPECT_FALSE(initializer.worker_stream_state_provider(0));
-        EXPECT_FALSE(initializer.native_firmware(0));
+        EXPECT_FALSE(context.native_firmware(0));
     });
 }
 
 TEST_F(PublishedFirmwarePhaseTest, RetainsAdmissionAcrossLaunchButNeverClaimsMockBoot) {
     const auto publication = publication_for_mock();
-    with_initializer(publication, [&](auto&, auto& initializer) {
+    with_initializer(publication, [&](auto& context, auto& initializer) {
         initializer.run_async_build_phase({0});
         EXPECT_FALSE(initializer.is_initialized());
         EXPECT_NO_THROW(initializer.run_launch_phase({0}));
         EXPECT_TRUE(initializer.is_initialized());
         EXPECT_FALSE(initializer.worker_stream_state_provider(0));
-        EXPECT_FALSE(initializer.native_firmware(0));
+        EXPECT_FALSE(context.native_firmware(0));
         EXPECT_NO_THROW(initializer.run_launch_phase({0}));
         EXPECT_TRUE(initializer.is_initialized());
     });
@@ -163,11 +163,11 @@ TEST_F(PublishedFirmwarePhaseTest, RebuildAndTeardownDiscardPreviousAdmission) {
 
 TEST_F(PublishedFirmwarePhaseTest, FailedAdmissionDoesNotRetainPartialDeviceSet) {
     const auto publication = publication_for_mock();
-    with_initializer(publication, [&](auto&, auto& initializer) {
+    with_initializer(publication, [&](auto& context, auto& initializer) {
         EXPECT_THROW(initializer.run_async_build_phase({0, std::numeric_limits<tt::ChipId>::max()}), std::exception);
         EXPECT_THROW(initializer.run_launch_phase({0}), std::exception);
         EXPECT_FALSE(initializer.is_initialized());
-        EXPECT_FALSE(initializer.native_firmware(0));
+        EXPECT_FALSE(context.native_firmware(0));
     });
 }
 

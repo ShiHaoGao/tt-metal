@@ -3,6 +3,7 @@ include(sources.cmake)
 
 add_executable(distributed_unit_tests)
 target_sources(distributed_unit_tests PRIVATE ${DISTRIBUTED_UNIT_TEST_SOURCES})
+add_dependencies(distributed_unit_tests hw_toolchain)
 
 target_link_libraries(
     distributed_unit_tests
@@ -37,6 +38,7 @@ target_sources(
         benchmark_hd_sockets.cpp
         hd_socket_test_utils.cpp
 )
+add_dependencies(distributed_benchmarks hw_toolchain)
 
 target_link_libraries(
     distributed_benchmarks
@@ -64,6 +66,7 @@ set_target_properties(
 
 add_executable(multiproc_loopback_test)
 target_sources(multiproc_loopback_test PRIVATE test_multiproc_loopback.cpp)
+add_dependencies(multiproc_loopback_test hw_toolchain)
 
 target_link_libraries(
     multiproc_loopback_test
@@ -87,3 +90,4 @@ set_target_properties(
 )
 
 add_subdirectory(multiprocess)
+add_dependencies(distributed_multiprocess_tests hw_toolchain)

@@ -83,6 +83,8 @@ set_target_properties(
 add_executable(
     unit_tests_hybrid_allocator
     allocator/test_per_core_allocation.cpp
+    allocator/test_common_core_allocation.cpp
+    allocator/test_common_core_allocation_policy.cpp
     allocator/test_range_lockstep_allocation.cpp
     allocator/test_range_lockstep_allocation_host.cpp
 )

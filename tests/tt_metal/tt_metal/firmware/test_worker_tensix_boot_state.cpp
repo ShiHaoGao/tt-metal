@@ -5,6 +5,7 @@
 // it does not establish that the live BRISC/TRISC adapters emitted a drain.
 #include "gtest/gtest.h"
 #include "internal/tensix_boot_state.h"
+#include "hostdev/tensix_boot_state_contract.h"
 
 #include <algorithm>
 #include <array>
@@ -792,6 +793,249 @@ TEST(TensixBootPeer, PendingScalarRequestCannotPublishParkAck) {
     EXPECT_EQ(io.events[0].kind, EventKind::StallWait);
     EXPECT_NE(io.events[0].first & 1u, 0u);
     EXPECT_EQ(io.events[1].kind, EventKind::Nop);
+}
+
+
+struct WireBackedPeerIO final {
+    tt_tensix_boot_state_region& region;
+    unsigned peerIndex = 0;  // 0..2 for TRISC0..2
+    bool blockedInWait = false;
+    void issueStallWait(uint32_t, uint32_t) {}
+    void issueNop() {}
+    void tensixSync() {}
+    void publishDrainAndParkAck(uint64_t generation, DrainPhase phase) {
+        wire::publish_peer_ack(
+            region.trisc_drain_ack[peerIndex],
+            generation,
+            static_cast<uint8_t>(phase),
+            true,
+            true,
+            [] {});
+    }
+    void waitPcBufCommand() {
+        blockedInWait = true;
+        throw Blocked();
+    }
+};
+
+struct WireBackedCoordinatorIO final {
+    tt_tensix_boot_state_region region{};
+    uint32_t overrideWord = 0xc0a5a5a5u | 0x00100401u;
+    uint32_t resetWord = 0xa5000000u;
+    uint32_t tdmaStatus = 0x08u;
+    uint32_t clock = 100u;
+    unsigned polls = 0;
+    bool deferNextCommandResponse = false;
+    bool deferAfterInit = false;
+    std::array<bool, 3> pcBufIdle{true, true, true};
+    bool packPcBufIdle = true;
+
+    void publishHostBootRegion(uint64_t generation, uint32_t abi = TT_TENSIX_BOOT_STATE_ABI_VERSION) {
+        region = tt_tensix_boot_state_region{};
+        setHostBootGeneration(generation, abi);
+    }
+
+    void setHostBootGeneration(uint64_t generation, uint32_t abi = TT_TENSIX_BOOT_STATE_ABI_VERSION) {
+        region.control.abi_version = abi;
+        region.control.boot_generation_lo = static_cast<uint32_t>(generation);
+        region.control.boot_generation_hi = static_cast<uint32_t>(generation >> 32);
+        region.control.ready_flag = 0;
+    }
+
+    uint64_t bootGeneration() {
+        return wire::read_boot_generation(region, [] {});
+    }
+    uint32_t readPcBufOverride() { return overrideWord; }
+    void writePcBufOverride(uint32_t value) { overrideWord = value; }
+    void requestDrainAndPark(uint64_t generation, DrainPhase phase) {
+        const uint32_t cmd = phase == DrainPhase::BeforeInitialization
+                                 ? TT_TENSIX_BOOT_CMD_DRAIN_BEFORE_INIT
+                                 : TT_TENSIX_BOOT_CMD_DRAIN_AFTER_INIT;
+        wire::publish_command(region.control, cmd, generation, [] {});
+        if (deferNextCommandResponse) {
+            return;
+        }
+        respondToCommand();
+    }
+    void respondToCommand() {
+        uint32_t cmd = 0;
+        uint64_t seenGeneration = 0;
+        ASSERT_TRUE(wire::try_read_command(region.control, cmd, seenGeneration, [] {}));
+        if (cmd == TT_TENSIX_BOOT_CMD_DRAIN_BEFORE_INIT || cmd == TT_TENSIX_BOOT_CMD_DRAIN_AFTER_INIT) {
+            const DrainPhase phase = cmd == TT_TENSIX_BOOT_CMD_DRAIN_BEFORE_INIT
+                                         ? DrainPhase::BeforeInitialization
+                                         : DrainPhase::AfterInitialization;
+            for (unsigned t = 0; t != 3; ++t) {
+                WireBackedPeerIO peer{region, t};
+                EXPECT_THROW(drainAndParkPeer(peer, seenGeneration, phase), Blocked);
+                EXPECT_TRUE(peer.blockedInWait);
+            }
+        } else if (cmd == TT_TENSIX_BOOT_CMD_PACK_GENESIS) {
+            wire::publish_pack_ack(region.trisc2_pack_ack, seenGeneration, true, true, [] {});
+        }
+    }
+    DrainAndParkAck readDrainAndParkAck(unsigned peer) {
+        if (peer == 0) {
+            return {wire::read_boot_generation(region, [] {}),
+                    region.control.cmd_code == TT_TENSIX_BOOT_CMD_DRAIN_BEFORE_INIT
+                        ? DrainPhase::BeforeInitialization
+                        : DrainPhase::AfterInitialization,
+                    true,
+                    true};
+        }
+        const auto ack = wire::read_peer_ack(region.trisc_drain_ack[peer - 1], [] {});
+        return {ack.generation, static_cast<DrainPhase>(ack.phase), ack.drained, ack.parked};
+    }
+    void waitPcBufIdle(unsigned) {}
+    uint32_t readTdmaStatus() { return tdmaStatus; }
+    void poll() {
+        if (++polls > 32) {
+            throw Blocked();
+        }
+        ++clock;
+        if (deferNextCommandResponse) {
+            deferNextCommandResponse = false;
+            respondToCommand();
+        }
+    }
+    void initializeFirmwareState(uint64_t) {
+        if (deferAfterInit) {
+            deferNextCommandResponse = true;
+        }
+    }
+    uint32_t readSoftReset() { return resetWord; }
+    void writeSoftReset(uint32_t value) { resetWord = value; }
+    uint32_t readWallclock() { return ++clock; }
+    void requestPackGenesis(uint64_t generation) {
+        wire::publish_command(region.control, TT_TENSIX_BOOT_CMD_PACK_GENESIS, generation, [] {});
+        respondToCommand();
+    }
+    PackGenesisAck readPackGenesisAck() {
+        const auto ack = wire::read_pack_ack(region.trisc2_pack_ack, [] {});
+        return {ack.generation, ack.completed, ack.parked};
+    }
+    void releasePeers() {
+        wire::publish_command(
+            region.control,
+            TT_TENSIX_BOOT_CMD_RELEASE,
+            wire::read_boot_generation(region, [] {}),
+            [] {});
+    }
+    void publishReady(uint64_t) { region.control.ready_flag = 1u; }
+};
+
+TEST(TensixBootWire, TwoRoundGreaterThan32BitBootGenerationRejectsStaleAcks) {
+    WireBackedCoordinatorIO io;
+    constexpr uint64_t kGen1 = 0x0000000300000017ULL;
+    constexpr uint64_t kGen2 = 0x0000000300000018ULL;
+    io.publishHostBootRegion(kGen1);
+    ASSERT_EQ(initialize(io), Result::Ready);
+    EXPECT_EQ(io.region.control.ready_flag, 1u);
+    {
+        uint32_t cmd = 0;
+        uint64_t gen = 0;
+        ASSERT_TRUE(wire::try_read_command(io.region.control, cmd, gen, [] {}));
+        EXPECT_EQ(cmd, uint32_t(TT_TENSIX_BOOT_CMD_RELEASE));
+        EXPECT_EQ(gen, kGen1);
+    }
+
+    // Mutate only boot_generation without clearing prior trisc_drain_ack[0..2];
+    // coordinator must reject stale kGen1 peer ACKs immediately.
+    io.setHostBootGeneration(kGen2);
+    io.deferNextCommandResponse = true;
+    EXPECT_EQ(initialize(io), Result::Rejected);
+    io.deferNextCommandResponse = false;
+    EXPECT_EQ(io.region.control.ready_flag, 0u);
+
+    // Fresh host multicast publication zeroes the 160 B boot region. Defer the
+    // AfterInitialization ACK so the coordinator polls while peers still hold
+    // (kGen2, BeforeInitialization), then advances once all publish AfterInitialization.
+    io.publishHostBootRegion(kGen2);
+    io.polls = 0;
+    io.deferAfterInit = true;
+    ASSERT_EQ(initialize(io), Result::Ready);
+    EXPECT_GE(io.polls, 1u);
+    EXPECT_EQ(io.region.control.ready_flag, 1u);
+    for (unsigned t = 0; t != 3; ++t) {
+        const auto ack = wire::read_peer_ack(io.region.trisc_drain_ack[t], [] {});
+        EXPECT_EQ(ack.generation, kGen2);
+        EXPECT_EQ(ack.phase, uint8_t(TT_TENSIX_BOOT_DRAIN_PHASE_AFTER_INIT));
+        EXPECT_TRUE(ack.drained);
+        EXPECT_TRUE(ack.parked);
+    }
+    const auto packAck = wire::read_pack_ack(io.region.trisc2_pack_ack, [] {});
+    EXPECT_EQ(packAck.generation, kGen2);
+    EXPECT_TRUE(packAck.completed);
+    EXPECT_TRUE(packAck.parked);
+    uint32_t finalCmd = 0;
+    uint64_t finalGen = 0;
+    ASSERT_TRUE(wire::try_read_command(io.region.control, finalCmd, finalGen, [] {}));
+    EXPECT_EQ(finalCmd, uint32_t(TT_TENSIX_BOOT_CMD_RELEASE));
+    EXPECT_EQ(finalGen, kGen2);
+}
+TEST(TensixBootWire, TornOddSeqAndMismatchedSeqRejectCommandAndAcks) {
+    tt_tensix_boot_state_region region{};
+    constexpr uint64_t kGen = 0x0000000900000021ULL;
+    wire::publish_command(region.control, TT_TENSIX_BOOT_CMD_DRAIN_BEFORE_INIT, kGen, [] {});
+    wire::publish_peer_ack(
+        region.trisc_drain_ack[1], kGen, TT_TENSIX_BOOT_DRAIN_PHASE_BEFORE_INIT, true, true, [] {});
+    wire::publish_pack_ack(region.trisc2_pack_ack, kGen, true, true, [] {});
+
+    // Odd sequence numbers indicate an in-progress write and must be rejected.
+    region.control.cmd_seq |= 1u;
+    region.trisc_drain_ack[1].seq |= 1u;
+    region.trisc2_pack_ack.seq |= 1u;
+    uint32_t cmd = 0;
+    uint64_t gen = 0;
+    EXPECT_FALSE(wire::try_read_command(region.control, cmd, gen, [] {}));
+    EXPECT_EQ(wire::read_peer_ack(region.trisc_drain_ack[1], [] {}).generation, 0u);
+    EXPECT_EQ(wire::read_pack_ack(region.trisc2_pack_ack, [] {}).generation, 0u);
+
+    // Mismatched even s1 != s2 during a concurrent writer flip must be rejected.
+    region.control.cmd_seq &= ~1u;
+    region.trisc_drain_ack[1].seq &= ~1u;
+    region.trisc2_pack_ack.seq &= ~1u;
+    unsigned step = 0;
+    EXPECT_FALSE(wire::try_read_command(region.control, cmd, gen, [&] {
+        if (++step == 3) {
+            region.control.cmd_seq += 2u;
+        }
+    }));
+    step = 0;
+    EXPECT_EQ(
+        wire::read_peer_ack(region.trisc_drain_ack[1], [&] {
+            if (++step == 3) {
+                region.trisc_drain_ack[1].seq += 2u;
+            }
+        }).generation,
+        0u);
+    step = 0;
+    EXPECT_EQ(
+        wire::read_pack_ack(region.trisc2_pack_ack, [&] {
+            if (++step == 3) {
+                region.trisc2_pack_ack.seq += 2u;
+            }
+        }).generation,
+        0u);
+}
+
+TEST(TensixBootWire, InvalidAbiVersionOrZeroGenerationRejectsBoot) {
+    WireBackedCoordinatorIO io;
+    io.publishHostBootRegion(0);
+    EXPECT_EQ(initialize(io), Result::Rejected);
+
+    io.publishHostBootRegion(0x0000000100000005ULL, TT_TENSIX_BOOT_STATE_ABI_VERSION + 1u);
+    EXPECT_EQ(initialize(io), Result::Rejected);
+
+    io.publishHostBootRegion(0x0000000100000005ULL, TT_TENSIX_BOOT_STATE_ABI_VERSION);
+    unsigned inv = 0;
+    EXPECT_EQ(
+        wire::read_boot_generation(io.region, [&] {
+            if (++inv == 2) {
+                io.region.control.abi_version = 0;
+            }
+        }),
+        0u);
 }
 
 }  // namespace

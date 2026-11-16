@@ -4,6 +4,7 @@
 #include "impl/context/niu_handoff_receiver.hpp"
 
 #include <gtest/gtest.h>
+#include <elf.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -26,6 +27,7 @@
 #include <tt-metalium/experimental/context/metal_env.hpp>
 #include <tt-metalium/experimental/mock_device/mock_device.hpp>
 #include <tt-metalium/experimental/dispatch_context.hpp>
+#include <tt-metalium/experimental/native_kernel.hpp>
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/graph_tracking.hpp>
 #include <tt-metalium/program.hpp>
@@ -2034,6 +2036,129 @@ TEST_F(NiuInfrastructureTest, EthernetDispatchDoesNotReserveWorkerNius) {
     ASSERT_NO_FATAL_FAILURE(quarantine(available.front()));
     EXPECT_NO_THROW(ethernet.prefetcher_core(chip, 0, 0));
     EXPECT_FALSE(ethernet.get_reserved_realtime_profiler_core(chip));
+}
+
+}  // namespace
+
+namespace detail {
+struct NativeFirmwarePublicationTestAccess {
+    static std::shared_ptr<const experimental::native_detail::LoadedFirmware> make_loaded(
+        experimental::FirmwareBundle bundle, std::shared_ptr<NiuLedger> ledger) {
+        return std::shared_ptr<const experimental::native_detail::LoadedFirmware>(
+            new experimental::native_detail::LoadedFirmware(std::move(bundle), std::move(ledger)));
+    }
+    static uint64_t boot_cookie(const experimental::native_detail::LoadedFirmware& loaded) {
+        return loaded.boot_cookie();
+    }
+    static void publish(
+        NiuAdmission& admission,
+        ChipId chip,
+        const std::shared_ptr<const experimental::native_detail::LoadedFirmware>& loaded,
+        const std::shared_ptr<NiuLedger>& ledger) {
+        auto guard = admission.lock();
+        admission.publish_boots_locked({{chip, loaded}}, {{chip, ledger}});
+    }
+    static void withdraw(NiuAdmission& admission, ChipId chip) { admission.withdraw_device(chip); }
+};
+}  // namespace detail
+
+namespace {
+
+struct MinimalFirmwareElf {
+    static constexpr size_t sections_offset = 0x200;
+    std::vector<std::byte> bytes = std::vector<std::byte>(sections_offset + 8 * sizeof(Elf32_Shdr));
+
+    template <class T>
+    void put(size_t offset, const T& value) {
+        std::memcpy(bytes.data() + offset, &value, sizeof(value));
+    }
+
+    explicit MinimalFirmwareElf(uint8_t role) {
+        Elf32_Ehdr header{};
+        std::memcpy(header.e_ident, ELFMAG, SELFMAG);
+        header.e_ident[EI_CLASS] = ELFCLASS32;
+        header.e_ident[EI_DATA] = ELFDATA2LSB;
+        header.e_ident[EI_VERSION] = EV_CURRENT;
+        header.e_type = ET_EXEC;
+        header.e_machine = EM_RISCV;
+        header.e_version = EV_CURRENT;
+        header.e_entry = 0x1000;
+        header.e_phoff = sizeof(header);
+        header.e_phnum = 2;
+        header.e_phentsize = sizeof(Elf32_Phdr);
+        header.e_ehsize = sizeof(header);
+        header.e_shoff = sections_offset;
+        header.e_shnum = 8;
+        header.e_shentsize = sizeof(Elf32_Shdr);
+        header.e_shstrndx = 4;
+        put(0, header);
+        put(sizeof(header), Elf32_Phdr{PT_LOAD, 0x80, 0x1000, 0x1000, 4, 4, PF_R | PF_X, 4});
+        put(sizeof(header) + sizeof(Elf32_Phdr),
+            Elf32_Phdr{PT_LOAD, 0x84, 0x2000, 0x1004, 4, 4, PF_R | PF_W, 4});
+        put(0x80, uint32_t{0x00008067});
+        put(0x84, uint32_t{0x12345678});
+        put(0x90, tt_native_image_record{
+                      TT_NATIVE_IMAGE_MAGIC, TT_NATIVE_IMAGE_ABI_VERSION, TT_NATIVE_IMAGE_FIRMWARE, role,
+                      TT_NATIVE_ARCH_BLACKHOLE, TT_NATIVE_LOADING_DISCRETE, TT_NATIVE_PROFILE_ABSENT,
+                      TT_NATIVE_PRINT_ABSENT, 1, TT_NATIVE_WORKER_STREAM_SDK, 0});
+        constexpr char names[] = "\0.text\0.data\0.tt_native_image\0.shstrtab\0.symtab\0.strtab\0.rela.text\0";
+        std::memcpy(bytes.data() + 0x100, names, sizeof(names));
+        put(sections_offset + sizeof(Elf32_Shdr),
+            Elf32_Shdr{1, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0x1000, 0x80, 4, 0, 0, 4, 0});
+        put(sections_offset + 2 * sizeof(Elf32_Shdr),
+            Elf32_Shdr{7, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0x2000, 0x84, 4, 0, 0, 4, 0});
+        put(sections_offset + 3 * sizeof(Elf32_Shdr),
+            Elf32_Shdr{13, SHT_PROGBITS, 0, 0, 0x90, 16, 0, 0, 4, 0});
+        put(sections_offset + 4 * sizeof(Elf32_Shdr),
+            Elf32_Shdr{30, SHT_STRTAB, 0, 0, 0x100, sizeof(names), 0, 0, 1, 0});
+        put(sections_offset + 5 * sizeof(Elf32_Shdr),
+            Elf32_Shdr{40, SHT_SYMTAB, 0, 0, 0x150, sizeof(Elf32_Sym), 6, 1, 4, sizeof(Elf32_Sym)});
+        put(sections_offset + 6 * sizeof(Elf32_Shdr), Elf32_Shdr{48, SHT_STRTAB, 0, 0, 0x170, 1, 0, 0, 1, 0});
+        put(sections_offset + 7 * sizeof(Elf32_Shdr),
+            Elf32_Shdr{56, SHT_RELA, 0, 0, 0x180, 0, 5, 1, 4, sizeof(Elf32_Rela)});
+    }
+};
+
+experimental::FirmwareBundle make_minimal_blackhole_firmware_bundle() {
+    std::array<MinimalFirmwareElf, TT_NATIVE_ROLE_COUNT> images{
+        MinimalFirmwareElf{0}, MinimalFirmwareElf{1}, MinimalFirmwareElf{2},
+        MinimalFirmwareElf{3}, MinimalFirmwareElf{4}};
+    return experimental::FirmwareBundle::from_images(
+        {images[0].bytes, images[1].bytes, images[2].bytes, images[3].bytes, images[4].bytes});
+}
+
+TEST_F(NiuInfrastructureTest, LoadedFirmwareWithdrawInvalidatesOldHandleAndSameBytesCannotClaimNewGeneration) {
+    const auto bundle1 = make_minimal_blackhole_firmware_bundle();
+    auto ledger1 = std::make_shared<detail::NiuLedger>();
+    auto fw1 = detail::NativeFirmwarePublicationTestAccess::make_loaded(bundle1, ledger1);
+    EXPECT_THROW((void)experimental::GetLoadedFirmwareBundle(*device), std::exception);
+
+    detail::NativeFirmwarePublicationTestAccess::publish(context->niu_admission(), chip, fw1, ledger1);
+    EXPECT_TRUE(fw1->live());
+    EXPECT_EQ(context->native_firmware(chip), fw1);
+    EXPECT_TRUE(experimental::GetLoadedFirmwareBundle(*device).matches(bundle1));
+
+    detail::NativeFirmwarePublicationTestAccess::withdraw(context->niu_admission(), chip);
+    EXPECT_FALSE(fw1->live());
+    EXPECT_FALSE(context->native_firmware(chip));
+    EXPECT_THROW((void)experimental::GetLoadedFirmwareBundle(*device), std::exception);
+
+    // Republish a second generation from byte-identical ELF images.
+    const auto bundle2 = make_minimal_blackhole_firmware_bundle();
+    ASSERT_TRUE(bundle2.matches(bundle1));
+    auto ledger2 = std::make_shared<detail::NiuLedger>();
+    auto fw2 = detail::NativeFirmwarePublicationTestAccess::make_loaded(bundle2, ledger2);
+    detail::NativeFirmwarePublicationTestAccess::publish(context->niu_admission(), chip, fw2, ledger2);
+    EXPECT_TRUE(fw2->live());
+    EXPECT_FALSE(fw1->live());
+    EXPECT_NE(
+        detail::NativeFirmwarePublicationTestAccess::boot_cookie(*fw1),
+        detail::NativeFirmwarePublicationTestAccess::boot_cookie(*fw2));
+    EXPECT_EQ(context->native_firmware(chip), fw2);
+    EXPECT_TRUE(experimental::GetLoadedFirmwareBundle(*device).matches(bundle1));
+
+    detail::NativeFirmwarePublicationTestAccess::withdraw(context->niu_admission(), chip);
+    EXPECT_FALSE(fw2->live());
 }
 
 }  // namespace

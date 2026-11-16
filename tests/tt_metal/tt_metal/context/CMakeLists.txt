@@ -21,6 +21,8 @@ gtest_discover_tests(unit_tests_niu_admission
 
 # Worker-state admission belongs to Metalium and needs no TTNN algorithm build.
 add_executable(unit_tests_worker_stream_state ${UNIT_TESTS_WORKER_STREAM_STATE_SOURCES})
+# Full Blackhole mock meshes compile firmware during context initialization.
+add_dependencies(unit_tests_worker_stream_state hw_toolchain)
 target_include_directories(unit_tests_worker_stream_state BEFORE PRIVATE
     "$<TARGET_PROPERTY:Metalium::Metal,INCLUDE_DIRECTORIES>"
     ${PROJECT_SOURCE_DIR}/tests
@@ -30,6 +32,11 @@ target_link_libraries(unit_tests_worker_stream_state PRIVATE test_metal_common_l
 tt_reuse_precompile_headers(unit_tests_worker_stream_state metal_test_pch)
 set_target_properties(unit_tests_worker_stream_state PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/test/tt_metal)
+gtest_discover_tests(unit_tests_worker_stream_state
+    TEST_PREFIX "unit_tests_worker_stream_state."
+    PROPERTIES ENVIRONMENT "TT_METAL_RUNTIME_ROOT=${PROJECT_BINARY_DIR}/.."
+    DISCOVERY_TIMEOUT 60)
+list(APPEND METAL_TEST_TARGETS unit_tests_worker_stream_state)
 
 # Smoke tests
 add_library(unit_tests_context_smoke OBJECT)

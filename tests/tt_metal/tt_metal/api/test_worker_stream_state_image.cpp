@@ -28,6 +28,8 @@
 #include "impl/context/metal_context.hpp"
 #include "impl/device/firmware/risc_firmware_initializer.hpp"
 #include "llrt/hal.hpp"
+#include "hostdev/tensix_boot_state_contract.h"
+#include "impl/experimental/native_kernel/native_image.hpp"
 #include "../api/metal2_host_api/test_helpers.hpp"
 
 namespace {
@@ -285,6 +287,14 @@ TEST_F(WorkerImageCache, CPU_ConcurrentFailedPublisherReleasesWaitersAndAllowsRe
 }  // namespace
 
 namespace tt::tt_metal {
+namespace detail {
+struct WorkerStreamStateTestAccess {
+    static uint64_t allocate_boot_cookie() {
+        return experimental::native_detail::LoadedFirmware::allocate_boot_cookie();
+    }
+};
+}  // namespace detail
+
 namespace {
 class WorkerFirmwarePhase : public ::testing::TestWithParam<tt::ARCH> {
 protected:
@@ -342,6 +352,28 @@ TEST_P(WorkerFirmwarePhase, CPU_RealAsyncBuildFailureCannotRetainCompletedPhase)
     EXPECT_FALSE(initializer->is_initialized());
     EXPECT_FALSE(initializer->worker_stream_state_provider(0));
     EXPECT_FALSE(initializer->worker_stream_state_provider(missing));
+}
+
+TEST_P(WorkerFirmwarePhase, CPU_BootStateHalContractAndMonotonicCookie) {
+    const auto& context = MetalContext::instance();
+    const auto& hal = context.hal();
+    if (GetParam() == tt::ARCH::BLACKHOLE) {
+        const auto boot_addr = hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::TENSIX_BOOT_STATE);
+        const auto boot_size = hal.get_dev_size(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::TENSIX_BOOT_STATE);
+        const auto map_end = hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::KERNEL_CONFIG);
+        EXPECT_EQ(boot_size, sizeof(tt_tensix_boot_state_region));
+        EXPECT_GE(boot_addr, map_end);
+        EXPECT_EQ(boot_addr % TT_TENSIX_BOOT_STATE_ALIGNMENT, 0u);
+        EXPECT_EQ(hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::NOC_DYNAMIC_COUNTERS), 0x9520u);
+        EXPECT_EQ(hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::NIU_HANDOFF), 0xb040u);
+        EXPECT_EQ(map_end, 0xb2a0u);
+    } else {
+        EXPECT_EQ(hal.get_dev_size(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::TENSIX_BOOT_STATE), 0u);
+    }
+    const auto c1 = detail::WorkerStreamStateTestAccess::allocate_boot_cookie();
+    const auto c2 = detail::WorkerStreamStateTestAccess::allocate_boot_cookie();
+    EXPECT_GT(c1, 0u);
+    EXPECT_GT(c2, c1);
 }
 
 TEST_P(WorkerFirmwarePhase, CPU_MockAndTeardownNeverAdvertiseBootReceipt) {

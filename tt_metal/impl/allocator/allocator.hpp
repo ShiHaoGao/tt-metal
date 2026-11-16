@@ -5,6 +5,8 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -34,7 +36,47 @@ public:
     // Retains one original registered per-core L1 allocation and exact core
     // subrange. This grants no issue, completion, visibility or retirement.
     class L1AllocationPin final {
+        struct State;
+
     public:
+        class View;
+
+        // A scoped hold over the original native pin and immutable facts.
+        // Acquire and destroy it outside mesh, admission and allocator locks:
+        // it can become the last owner whose release destroys the allocation.
+        class Inspection final {
+        public:
+            Inspection(Inspection&&) noexcept;
+            Inspection& operator=(Inspection&&) noexcept;
+            ~Inspection() noexcept;
+            Inspection(const Inspection&) = delete;
+            Inspection& operator=(const Inspection&) = delete;
+            const Buffer& buffer() const;
+            size_t allocation_id() const;
+            IDevice* device() const;
+            CoreCoord core() const;
+            DeviceAddr begin() const;
+            DeviceAddr end() const;
+            bool live() const noexcept;
+
+        private:
+            friend class View;
+            explicit Inspection(std::shared_ptr<State> state) noexcept;
+            std::shared_ptr<State> state_;
+        };
+
+        // Only the allocator-issued pin can create a view. Copies retain no
+        // allocation; inspection also rejects allocator withdrawal.
+        class View final {
+        public:
+            std::optional<Inspection> inspect() const noexcept;
+
+        private:
+            friend class L1AllocationPin;
+            explicit View(std::weak_ptr<State> state) noexcept;
+            std::weak_ptr<State> state_;
+        };
+
         L1AllocationPin(L1AllocationPin&&) noexcept;
         L1AllocationPin& operator=(L1AllocationPin&&) noexcept;
         ~L1AllocationPin() noexcept;
@@ -48,12 +90,12 @@ public:
         DeviceAddr end() const;
         // False after allocator withdrawal; never a normal-retirement receipt.
         bool live() const noexcept;
+        View view() const noexcept;
 
     private:
         friend class AllocatorImpl;
-        struct State;
-        explicit L1AllocationPin(std::unique_ptr<State> state);
-        std::unique_ptr<State> state_;
+        explicit L1AllocationPin(std::shared_ptr<State> state);
+        std::shared_ptr<State> state_;
     };
     L1AllocationPin pin_l1(std::shared_ptr<Buffer> buffer, CoreCoord core, BufferRegion region);
     L1AllocationPin pin_l1(

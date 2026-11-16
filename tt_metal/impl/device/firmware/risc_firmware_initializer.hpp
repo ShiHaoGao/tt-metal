@@ -134,6 +134,7 @@ private:
     std::unordered_map<tt::ChipId, uint8_t> native_loaded_roles_;
     std::unordered_map<tt::ChipId, std::shared_ptr<const experimental::native_detail::LoadedFirmware>> native_firmware_;
     std::unordered_map<tt::ChipId, std::shared_ptr<detail::NiuLedger>> native_niu_ledgers_;
+    std::unordered_map<tt::ChipId, uint64_t> native_boot_generations_;
     bool initialized_ = false;
 };
 

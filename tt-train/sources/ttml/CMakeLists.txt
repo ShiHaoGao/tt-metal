@@ -283,7 +283,7 @@ target_compile_definitions(
     ttml
     PRIVATE
         TTML_ROOT="${CMAKE_SOURCE_DIR}/tt-train"
-        TTML_DATA_ROOT="${CMAKE_SOURCE_DIR}/data"
+        TTML_DATA_ROOT="${TT_TRAIN_DATA_DIR}"
 )
 # Re-enable deprecation warnings for this target (overrides parent -Wno-deprecated-declarations when built as subproject).
 # Deprecations are warnings only so the build does not fail on deprecated usage in included dependencies.
@@ -437,10 +437,10 @@ if(ENABLE_LIBCXX)
     )
 endif()
 
-target_compile_definitions(ttml PUBLIC TOKENIZERS_DATA_PATH="${CMAKE_SOURCE_DIR}/data")
+target_compile_definitions(ttml PUBLIC TOKENIZERS_DATA_PATH="${TT_TRAIN_DATA_DIR}")
 
 set(GPT2_TOKENIZER_URL "https://huggingface.co/openai-community/gpt2/resolve/main/tokenizer.json")
-set(GPT2_TOKENIZER_FILE "${CMAKE_SOURCE_DIR}/data/gpt2-tokenizer.json")
+set(GPT2_TOKENIZER_FILE "${TT_TRAIN_DATA_DIR}/gpt2-tokenizer.json")
 
 # Check if the file already exists before downloading
 if(NOT EXISTS "${GPT2_TOKENIZER_FILE}")
@@ -456,7 +456,7 @@ else()
 endif()
 
 set(TINYLLAMA_TOKENIZER_URL "https://huggingface.co/TinyLlama/TinyLlama_v1.1/resolve/main/tokenizer.json")
-set(TINYLLAMA_TOKENIZER_FILE "${CMAKE_SOURCE_DIR}/data/tinyllama-tokenizer.json")
+set(TINYLLAMA_TOKENIZER_FILE "${TT_TRAIN_DATA_DIR}/tinyllama-tokenizer.json")
 
 # Check if the file already exists before downloading
 if(NOT EXISTS "${TINYLLAMA_TOKENIZER_FILE}")
@@ -495,6 +495,7 @@ nanobind_add_module(
     STABLE_ABI NB_STATIC
     ${TTML_SRC_NANOBIND}
 )
+add_dependencies(_ttml hw_toolchain)
 target_link_libraries(
     _ttml
     PRIVATE

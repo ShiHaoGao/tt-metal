@@ -1258,7 +1258,20 @@ TEST(NiuItemPublisherSplit, CallbackConveniencesUseTheSameExclusiveBoundaries) {
     });
 }
 
-enum class Event { SourceRead, Poll, Rebase, ProfileExit, Notify, DescriptorReadback, BootReady, Pending, Publish };
+enum class Event {
+    SourceRead,
+    Poll,
+    Rebase,
+    ProfileExit,
+    Notify,
+    SubordinatePoll,
+    DescriptorWait,
+    DescriptorReadback,
+    ControlRead,
+    BootReady,
+    Pending,
+    Publish
+};
 
 // Only the physical MMIO and L1 boundary is modeled. Admission, accounting,
 // stage closure and publication ordering are owned by the production receiver.
@@ -1351,6 +1364,79 @@ struct DeviceIO {
     }
 };
 
+struct ScheduledTailDeviceIO final : DeviceIO {
+    std::array<unsigned, 4> subordinate_polls_before_done{1, 2, 3, 4};
+    std::array<unsigned, 4> subordinate_polls{};
+    std::array<std::array<unsigned, 4>, 2> descriptor_polls_remaining{};
+    int pending_subordinate = -1;
+    int pending_descriptor_noc = -1;
+    int pending_descriptor_buffer = -1;
+    bool last_role_waited_after_prior_roles = false;
+    bool terminal_published_while_subordinate_active = false;
+
+    uint8_t subordinateSignal(unsigned role) {
+        const auto signal = DeviceIO::subordinateSignal(role);
+        pending_subordinate = signal == doneSignal() ? -1 : static_cast<int>(role);
+        if (role == 3 && signal != doneSignal()) {
+            bool prior_roles_done = true;
+            for (unsigned prior = 0; prior != role; ++prior) {
+                prior_roles_done &= subordinate_signals[prior] == doneSignal();
+            }
+            last_role_waited_after_prior_roles = prior_roles_done && publications == 0 &&
+                                                receipt.header.status == TT_NIU_HANDOFF_PENDING;
+        }
+        return signal;
+    }
+
+    bool descriptorReady(unsigned noc, unsigned buffer) {
+        if (descriptor_polls_remaining[noc][buffer] == 0) {
+            pending_descriptor_noc = -1;
+            pending_descriptor_buffer = -1;
+            return true;
+        }
+        pending_descriptor_noc = static_cast<int>(noc);
+        pending_descriptor_buffer = static_cast<int>(buffer);
+        events.push_back(Event::DescriptorWait);
+        return false;
+    }
+
+    uint32_t controlExpected(unsigned noc, unsigned counter) {
+        events.push_back(Event::ControlRead);
+        return DeviceIO::controlExpected(noc, counter);
+    }
+
+    void poll() {
+        if (pending_subordinate >= 0) {
+            const unsigned role = static_cast<unsigned>(pending_subordinate);
+            events.push_back(Event::SubordinatePoll);
+            if (++subordinate_polls[role] >= subordinate_polls_before_done[role]) {
+                subordinate_signals[role] = doneSignal();
+            }
+            pending_subordinate = -1;
+            return;
+        }
+        if (pending_descriptor_noc >= 0) {
+            DeviceIO::poll();
+            auto& remaining = descriptor_polls_remaining[static_cast<unsigned>(pending_descriptor_noc)]
+                                                          [static_cast<unsigned>(pending_descriptor_buffer)];
+            --remaining;
+            pending_descriptor_noc = -1;
+            pending_descriptor_buffer = -1;
+            return;
+        }
+        DeviceIO::poll();
+    }
+
+    void publish(const tt_niu_handoff_receipt& value) {
+        if (value.header.status == TT_NIU_HANDOFF_TRAFFIC_CLOSED) {
+            for (const auto signal : subordinate_signals) {
+                terminal_published_while_subordinate_active |= signal != doneSignal();
+            }
+        }
+        DeviceIO::publish(value);
+    }
+};
+
 struct ProfileScope {
     DeviceIO& io;
     ~ProfileScope() { io.profilerExit(); }
@@ -1366,7 +1452,8 @@ void issuePackets(DeviceIO& io) {
     }
 }
 
-void sourceStage(Receiver& receiver, DeviceIO& io) {
+template <class IO>
+void sourceStage(Receiver& receiver, IO& io) {
     receiver.beginStage(io, Source::BlackholeDynamic, 0x1f);
     issuePackets(io);
     receiver.closeStage(io);
@@ -1573,6 +1660,69 @@ TEST(NiuHandoff, PendingNotifyNeverPublishesTrafficClosed) {
         io.block = true;
     }), std::runtime_error);
     EXPECT_EQ(io.publications, 0u);
+}
+
+TEST(NiuHandoff, ScheduledSubordinatesAndTailCloseBeforeTerminalReceipt) {
+    ScheduledTailDeviceIO io;
+    Receiver receiver;
+    ASSERT_TRUE(receiver.initializeBoot(io));
+    for (auto& signal : io.subordinate_signals) signal = 0x80;
+    io.descriptor_polls_remaining[0][0] = 2;
+    io.descriptor_polls_remaining[1][3] = 1;
+    io.events.clear();
+
+    ASSERT_EQ(receiver.runGo(io, [&] { sourceStage(receiver, io); }), Admission::Accepted);
+
+    ASSERT_EQ(io.publications, 1u);
+    EXPECT_EQ(io.receipt.header.status, TT_NIU_HANDOFF_TRAFFIC_CLOSED);
+    EXPECT_TRUE(io.last_role_waited_after_prior_roles);
+    EXPECT_FALSE(io.terminal_published_while_subordinate_active);
+    for (unsigned role = 0; role != 4; ++role) {
+        EXPECT_EQ(io.subordinate_polls[role], role + 1);
+        EXPECT_EQ(io.subordinate_signals[role], io.doneSignal());
+    }
+    EXPECT_EQ(std::count(io.events.begin(), io.events.end(), Event::SubordinatePoll), 10);
+    EXPECT_EQ(std::count(io.events.begin(), io.events.end(), Event::Notify), 1);
+    EXPECT_EQ(std::count(io.events.begin(), io.events.end(), Event::DescriptorWait), 3);
+    EXPECT_EQ(std::count(io.events.begin(), io.events.end(), Event::DescriptorReadback), 8);
+
+    const auto after_last_subordinate_poll =
+        std::find(io.events.rbegin(), io.events.rend(), Event::SubordinatePoll).base();
+    const auto notify = std::find(io.events.begin(), io.events.end(), Event::Notify);
+    const auto descriptor_wait = std::find(io.events.begin(), io.events.end(), Event::DescriptorWait);
+    const auto descriptor_readback = std::find(io.events.begin(), io.events.end(), Event::DescriptorReadback);
+    const auto after_last_descriptor_readback =
+        std::find(io.events.rbegin(), io.events.rend(), Event::DescriptorReadback).base();
+    const auto tail_control_read = std::find(notify, io.events.end(), Event::ControlRead);
+    const auto publish = std::find(io.events.begin(), io.events.end(), Event::Publish);
+    EXPECT_LT(after_last_subordinate_poll, notify);
+    EXPECT_LT(notify, descriptor_wait);
+    EXPECT_LT(descriptor_wait, descriptor_readback);
+    EXPECT_LE(after_last_descriptor_readback, tail_control_read);
+    EXPECT_LT(tail_control_read, publish);
+}
+
+TEST(NiuHandoff, DescriptorTailFailureLeavesOnlyPendingReceipt) {
+    ScheduledTailDeviceIO io;
+    Receiver receiver;
+    ASSERT_TRUE(receiver.initializeBoot(io));
+    io.descriptor_polls_remaining[0][0] = 1;
+    io.events.clear();
+
+    EXPECT_THROW(
+        receiver.runGo(io, [&] {
+            sourceStage(receiver, io);
+            io.block = true;
+        }),
+        std::runtime_error);
+
+    EXPECT_EQ(io.pending_publications, 1u);
+    EXPECT_EQ(io.publications, 0u);
+    EXPECT_EQ(io.receipt.header.status, TT_NIU_HANDOFF_PENDING);
+    EXPECT_EQ(std::count(io.events.begin(), io.events.end(), Event::Notify), 1);
+    EXPECT_EQ(std::count(io.events.begin(), io.events.end(), Event::DescriptorWait), 1);
+    EXPECT_EQ(std::count(io.events.begin(), io.events.end(), Event::DescriptorReadback), 0);
+    EXPECT_EQ(std::count(io.events.begin(), io.events.end(), Event::Publish), 0);
 }
 
 TEST(NiuHandoff, MalformedOrTornRequestCannotStartSourceOrNotify) {
@@ -1879,6 +2029,169 @@ TEST(NiuHandoff, OpenStageCannotBeReportedAsClosed) {
         receiver.beginStage(io, Source::BlackholeDynamic, 0x1f);
     }), Admission::Rejected);
     EXPECT_EQ(io.publications, 0u);
+}
+
+TEST(NiuHandoff, MultiStageGoReloadWithSubordinateStopAndCounterWrap) {
+    struct StagedDeviceIO : DeviceIO {
+        unsigned subordinate_polls_remaining = 0;
+        bool descriptor_polls_remaining = false;
+        uint8_t subordinateSignal(unsigned role) { return subordinate_signals[role]; }
+        bool descriptorReady(unsigned, unsigned) { return !descriptor_polls_remaining; }
+        void poll() {
+            if (subordinate_polls_remaining > 0) {
+                --subordinate_polls_remaining;
+                if (subordinate_polls_remaining == 0) subordinate_signals[2] = 0;
+                events.push_back(Event::Poll);
+                return;
+            }
+            descriptor_polls_remaining = false;
+            DeviceIO::poll();
+        }
+    };
+
+    auto syncExpectedFromObserved = [](DeviceIO& io) {
+        // Real firmware initializes the dynamic bank baseline for a new GO
+        // after the prior control tail has closed.
+        for (unsigned noc = 0; noc != 2; ++noc) {
+            for (unsigned counter = 0; counter != 5; ++counter) {
+                io.expected[noc][0][counter] = io.observed[noc][counter];
+                io.expected[noc][1][counter] = 0;
+            }
+        }
+    };
+
+    StagedDeviceIO io;
+    for (unsigned noc = 0; noc != 2; ++noc) {
+        for (unsigned counter = 0; counter != 5; ++counter) {
+            io.expected[noc][0][counter] = 0xfffffffdu;
+            io.expected[noc][1][counter] = 0xfffffffcu;
+            io.observed[noc][counter] = 0xfffffff9u;
+            io.control[noc][counter] = io.observed[noc][counter];
+        }
+    }
+    io.request.request_generation = 1;
+    io.request.challenge_lo = 17;
+    io.request.invocation_id_lo = 29;
+    io.request.first_go_sequence = 1;
+    io.request.final_go_count = 2;
+
+    Receiver receiver;
+    ASSERT_TRUE(receiver.initializeBoot(io));
+    io.events.clear();
+
+    io.subordinate_signals[2] = 1;
+    io.subordinate_polls_remaining = 2;
+    ASSERT_EQ(receiver.runGo(io, [&] {
+        ProfileScope profile{io};
+        sourceStage(receiver, io);
+        receiver.prepareStage(io);
+        sourceStage(receiver, io);
+    }), Admission::Accepted);
+    EXPECT_EQ(io.publications, 1u);
+    EXPECT_EQ(io.receipt.header.status, TT_NIU_HANDOFF_TRAFFIC_CLOSED);
+    EXPECT_EQ(io.receipt.header.completed_go_count, 1u);
+    EXPECT_EQ(io.receipt.header.completed_stage_count, 2u);
+    EXPECT_EQ(io.receipt.header.completed_processor_mask, TT_NIU_HANDOFF_PROCESSOR_MASK);
+    EXPECT_EQ(io.receipt.consumed_go_sequence, 1u);
+    EXPECT_EQ(io.receipt.source_expected[0][0][2], 6u);
+    EXPECT_EQ(io.receipt.source_expected[0][1][2], 14u);
+    EXPECT_EQ(io.receipt.source_observed[0][2], 20u);
+    EXPECT_EQ(io.receipt.source_observed[1][2], 28u);
+    EXPECT_EQ(io.subordinate_polls_remaining, 0u);
+    EXPECT_EQ(io.subordinate_signals[2], 0u);
+    EXPECT_EQ(std::count(io.events.begin(), io.events.end(), Event::DescriptorReadback), 16);
+    EXPECT_GE(std::count(io.events.begin(), io.events.end(), Event::Poll), 3);
+    const uint32_t go1_seq = io.receipt.header.publish_sequence;
+    EXPECT_EQ(go1_seq & 1u, 0u);
+
+    io.events.clear();
+    io.descriptor_polls_remaining = true;
+    ASSERT_EQ(receiver.runGo(io, [&] {
+        syncExpectedFromObserved(io);
+        sourceStage(receiver, io);
+        receiver.prepareStage(io);
+        receiver.beginStage(io, Source::None, 0x1f);
+        receiver.closeStage(io);
+    }), Admission::Accepted);
+    EXPECT_EQ(io.publications, 2u);
+    EXPECT_EQ(io.receipt.header.completed_go_count, 2u);
+    EXPECT_EQ(io.receipt.header.completed_stage_count, 4u);
+    EXPECT_EQ(io.receipt.consumed_go_sequence, 2u);
+    EXPECT_GT(io.receipt.header.publish_sequence, go1_seq);
+    EXPECT_EQ(std::count(io.events.begin(), io.events.end(), Event::DescriptorReadback), 16);
+
+    // Reload for a second managed invocation once final_go_count is complete.
+    io.events.clear();
+    io.request.request_generation = 2;
+    ++io.request.challenge_lo;
+    ++io.request.invocation_id_lo;
+    io.request.first_go_sequence = 3;
+    io.request.final_go_count = 1;
+    io.descriptor_polls_remaining = true;
+    ASSERT_EQ(receiver.runGo(io, [&] {
+        syncExpectedFromObserved(io);
+        sourceStage(receiver, io);
+    }), Admission::Accepted);
+    EXPECT_EQ(io.publications, 3u);
+    EXPECT_EQ(io.receipt.header.completed_go_count, 1u);
+    EXPECT_EQ(io.receipt.header.completed_stage_count, 1u);
+    EXPECT_EQ(io.receipt.header.challenge_lo, io.request.challenge_lo);
+    EXPECT_EQ(io.receipt.header.invocation_id_lo, io.request.invocation_id_lo);
+    EXPECT_EQ(io.receipt.consumed_go_sequence, 3u);
+    EXPECT_EQ(std::count(io.events.begin(), io.events.end(), Event::DescriptorReadback), 8);
+}
+
+TEST(NiuHandoff, RejectsGenerationRegressionSequenceGapAndIncompleteGoReload) {
+    // 1. Completed invocation rejects request_generation regression.
+    {
+        DeviceIO io;
+        Receiver receiver;
+        io.request.request_generation = 4;
+        io.request.first_go_sequence = 1;
+        io.request.final_go_count = 1;
+        ASSERT_TRUE(receiver.initializeBoot(io));
+        ASSERT_EQ(receiver.runGo(io, [&] { sourceStage(receiver, io); }), Admission::Accepted);
+        io.request.request_generation = 3;
+        ++io.request.challenge_lo;
+        io.request.first_go_sequence = 2;
+        bool entered = false;
+        EXPECT_EQ(receiver.runGo(io, [&] { entered = true; }), Admission::Rejected);
+        EXPECT_FALSE(entered);
+        EXPECT_EQ(io.publications, 1u);
+    }
+
+    // 2. Armed invocation with completed_go_count < final_go_count rejects reload and generation==0.
+    for (const uint32_t next_gen : {2u, 0u}) {
+        DeviceIO io;
+        Receiver receiver;
+        io.request.request_generation = 1;
+        io.request.first_go_sequence = 1;
+        io.request.final_go_count = 2;
+        ASSERT_TRUE(receiver.initializeBoot(io));
+        ASSERT_EQ(receiver.runGo(io, [&] { sourceStage(receiver, io); }), Admission::Accepted);
+        io.request.request_generation = next_gen;
+        ++io.request.challenge_lo;
+        io.request.first_go_sequence = 2;
+        bool entered = false;
+        EXPECT_EQ(receiver.runGo(io, [&] { entered = true; }), Admission::Rejected);
+        EXPECT_FALSE(entered);
+        EXPECT_EQ(io.publications, 1u);
+    }
+
+    // 3. Consumed GO sequence gap is rejected before body execution.
+    {
+        DeviceIO io;
+        Receiver receiver;
+        io.request.request_generation = 1;
+        io.request.first_go_sequence = 5;
+        io.request.final_go_count = 1;
+        ASSERT_TRUE(receiver.initializeBoot(io));
+        bool entered = false;
+        EXPECT_EQ(receiver.runGo(io, [&] { entered = true; }), Admission::Rejected);
+        EXPECT_FALSE(entered);
+        EXPECT_EQ(io.publications, 0u);
+        EXPECT_NE(io.receipt.header.status, TT_NIU_HANDOFF_TRAFFIC_CLOSED);
+    }
 }
 }  // namespace
 }  // namespace tt::niu_handoff

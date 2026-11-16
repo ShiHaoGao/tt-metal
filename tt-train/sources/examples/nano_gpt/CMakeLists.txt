@@ -24,37 +24,41 @@ set(AGGREGATOR_SOURCES
 )
 
 add_executable(nano_gpt ${MAIN_SOURCES})
+add_dependencies(nano_gpt hw_toolchain)
 target_link_libraries(nano_gpt PRIVATE ttml)
 add_executable(llama_inference ${llama_inference_SOURCES})
+add_dependencies(llama_inference hw_toolchain)
 target_link_libraries(llama_inference PRIVATE ttml)
 add_executable(nano_gpt_aggregator ${AGGREGATOR_SOURCES})
+add_dependencies(nano_gpt_aggregator hw_toolchain)
 target_link_libraries(nano_gpt_aggregator PRIVATE ttml)
 add_executable(nano_gpt_optimizer ${OPTIMIZER_SOURCES})
+add_dependencies(nano_gpt_optimizer hw_toolchain)
 target_link_libraries(nano_gpt_optimizer PRIVATE ttml)
 
 target_compile_definitions(
     nano_gpt
     PRIVATE
-        DATA_FOLDER="${CMAKE_SOURCE_DIR}/data"
+        DATA_FOLDER="${TT_TRAIN_DATA_DIR}"
         CONFIGS_FOLDER="${TT_TRAIN_SOURCE_DIR}/configs"
 )
 target_compile_definitions(llama_inference PRIVATE CONFIGS_FOLDER="${TT_TRAIN_SOURCE_DIR}/configs")
 target_compile_definitions(
     nano_gpt_aggregator
     PRIVATE
-        DATA_FOLDER="${CMAKE_SOURCE_DIR}/data"
+        DATA_FOLDER="${TT_TRAIN_DATA_DIR}"
         CONFIGS_FOLDER="${TT_TRAIN_SOURCE_DIR}/configs"
 )
 target_compile_definitions(
     nano_gpt_optimizer
     PRIVATE
-        DATA_FOLDER="${CMAKE_SOURCE_DIR}/data"
+        DATA_FOLDER="${TT_TRAIN_DATA_DIR}"
         CONFIGS_FOLDER="${TT_TRAIN_SOURCE_DIR}/configs"
 )
 
 # Define the target file location
 set(SHAKESPEARE_URL "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt")
-set(SHAKESPEARE_FILE "${CMAKE_SOURCE_DIR}/data/shakespeare.txt")
+set(SHAKESPEARE_FILE "${TT_TRAIN_DATA_DIR}/shakespeare.txt")
 
 # Check if the file already exists before downloading
 if(NOT EXISTS "${SHAKESPEARE_FILE}")

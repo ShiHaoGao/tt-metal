@@ -44,10 +44,11 @@ TEST_F(SupplierImageTest, PreservesEveryLoadByteSymbolAndRelocation) {
         const auto old_section = read_at<Elf32_Shdr>(original, before.e_shoff + i * sizeof(Elf32_Shdr));
         const auto new_section = read_at<Elf32_Shdr>(result, after.e_shoff + i * sizeof(Elf32_Shdr));
         EXPECT_EQ(std::memcmp(&old_section, &new_section, sizeof(old_section)), 0);
-        if (old_section.sh_type != SHT_NOBITS)
+        if (old_section.sh_type != SHT_NOBITS) {
             EXPECT_TRUE(std::equal(original.begin() + old_section.sh_offset,
                 original.begin() + old_section.sh_offset + old_section.sh_size,
                 result.begin() + new_section.sh_offset));
+        }
     }
     const auto section = read_at<Elf32_Shdr>(result, after.e_shoff + before.e_shnum * sizeof(Elf32_Shdr));
     EXPECT_EQ(section.sh_flags, 0u);

@@ -206,19 +206,19 @@ TEST(ProgramDeviceLifetime, CPU_PerDeviceDeallocationIsIdempotent) {
 TEST(ProgramDeviceLifetime, CPU_CachedProgramOutlivesOwnedContext) {
     // Run destruction in a child so a use-after-free is a reported failure
     // instead of terminating the rest of the CPU regression executable.
-    ASSERT_EXIT(std::exit(cached_program_outlives_owned_context() ? 0 : 1), ::testing::ExitedWithCode(0), "");
+    ASSERT_EXIT(std::_Exit(cached_program_outlives_owned_context() ? 0 : 1), ::testing::ExitedWithCode(0), "");
 }
 
 TEST(ProgramDeviceLifetime, CPU_TwoDevicesDetachIndependently) {
-    ASSERT_EXIT(std::exit(two_devices_detach_independently() ? 0 : 1), ::testing::ExitedWithCode(0), "");
+    ASSERT_EXIT(std::_Exit(two_devices_detach_independently() ? 0 : 1), ::testing::ExitedWithCode(0), "");
 }
 
 TEST(ProgramDeviceLifetime, CPU_ProgramOutlivesBothDevices) {
-    ASSERT_EXIT(std::exit(program_outlives_both_devices() ? 0 : 1), ::testing::ExitedWithCode(0), "");
+    ASSERT_EXIT(std::_Exit(program_outlives_both_devices() ? 0 : 1), ::testing::ExitedWithCode(0), "");
 }
 
 TEST(ProgramDeviceLifetime, CPU_EmptyProgramOutlivesOwnedContext) {
-    ASSERT_EXIT(std::exit(empty_program_outlives_owned_context() ? 0 : 1), ::testing::ExitedWithCode(0), "");
+    ASSERT_EXIT(std::_Exit(empty_program_outlives_owned_context() ? 0 : 1), ::testing::ExitedWithCode(0), "");
 }
 
 }  // namespace

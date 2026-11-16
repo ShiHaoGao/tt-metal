@@ -6,6 +6,7 @@
 include(sources.cmake)
 
 add_executable(unit_tests_ttnn_udm)
+add_dependencies(unit_tests_ttnn_udm hw_toolchain)
 target_sources(unit_tests_ttnn_udm PRIVATE ${UNIT_TESTS_TTNN_UDM_SOURCES})
 
 target_link_libraries(

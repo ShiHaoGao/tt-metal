@@ -6,6 +6,7 @@
 #include <atomic>
 #include <array>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <vector>
@@ -83,22 +84,129 @@ private:
 // actual SDK submission/wait receivers below can advance its state.
 class ProgramExecution final : public std::enable_shared_from_this<ProgramExecution> {
 public:
+    // A source-owned native payload row.  The allocator view is deliberately
+    // non-owning; acquisition creates a scoped Inspection batch before any
+    // firmware or NIU admission side effect.
+    struct NativePayloadRequest {
+        Program* program;
+        std::shared_ptr<Kernel> kernel;
+        experimental::TensixKernelRole role;
+        size_t window;
+        distributed::MeshCoordinate coordinate;
+        CoreCoord issuer;
+        std::array<uint32_t, 3> arguments;
+        AllocatorImpl::L1AllocationPin::View allocation;
+    };
+    class NativePayloadInspectionBatch final {
+    public:
+        NativePayloadInspectionBatch(NativePayloadInspectionBatch&&) noexcept;
+        NativePayloadInspectionBatch& operator=(NativePayloadInspectionBatch&&) noexcept;
+        ~NativePayloadInspectionBatch();
+        NativePayloadInspectionBatch(const NativePayloadInspectionBatch&) = delete;
+        NativePayloadInspectionBatch& operator=(const NativePayloadInspectionBatch&) = delete;
+
+    private:
+        struct Storage;
+        friend class ProgramExecution;
+        friend class NativePayloadProjection;
+        explicit NativePayloadInspectionBatch(std::unique_ptr<Storage> storage);
+        std::unique_ptr<Storage> storage_;
+    };
     class Preparation final {
     public:
         ~Preparation();
         Preparation(Preparation&& other) noexcept;
         Preparation(const Preparation&) = delete;
         std::shared_ptr<ProgramExecution> execution() const { return execution_; }
+        bool owns_payload_inspections() const noexcept { return payload_inspections_.has_value(); }
 
     private:
         friend class ProgramExecution;
-        explicit Preparation(std::shared_ptr<ProgramExecution> execution, bool borrowed) :
-            execution_(std::move(execution)), borrowed_(borrowed) {}
+        explicit Preparation(
+            std::shared_ptr<ProgramExecution> execution,
+            bool borrowed,
+            std::optional<NativePayloadInspectionBatch> payload_inspections = std::nullopt) :
+            execution_(std::move(execution)),
+            borrowed_(borrowed),
+            payload_inspections_(std::move(payload_inspections)) {}
         std::shared_ptr<ProgramExecution> execution_;
         bool borrowed_;
+        std::optional<NativePayloadInspectionBatch> payload_inspections_;
     };
     static Preparation reserve_direct(Program& program, IDevice& device);
     static Preparation reserve_workload(distributed::MeshDevice& mesh, distributed::MeshWorkload& workload);
+
+    class NativePayloadProjection final {
+    public:
+        struct Storage;
+        class Scope final {
+        public:
+            ~Scope();
+            Scope(Scope&& other) noexcept;
+            Scope& operator=(Scope&&) = delete;
+            Scope(const Scope&) = delete;
+            Scope& operator=(const Scope&) = delete;
+            bool owns_inspection_batch() const noexcept { return inspections_.has_value(); }
+
+        private:
+            struct LockOps {
+                void* lock = nullptr;
+                void (*acquire)(void*) = nullptr;
+                void (*release)(void*) noexcept = nullptr;
+            };
+            friend class NativePayloadProjection;
+            Scope(
+                Storage* projection,
+                ProgramPreparation* preparation,
+                LockOps lock_ops,
+                std::optional<NativePayloadInspectionBatch> inspections) noexcept :
+                projection_(projection),
+                preparation_(preparation),
+                lock_ops_(lock_ops),
+                borrowed_(true),
+                inspections_(std::move(inspections)) {}
+            Storage* projection_ = nullptr;
+            ProgramPreparation* preparation_ = nullptr;
+            LockOps lock_ops_{};
+            bool borrowed_ = false;
+            std::optional<NativePayloadInspectionBatch> inspections_;
+        };
+        NativePayloadProjection(NativePayloadProjection&&) noexcept;
+        NativePayloadProjection& operator=(NativePayloadProjection&&) noexcept;
+        ~NativePayloadProjection();
+        NativePayloadProjection(const NativePayloadProjection&) = delete;
+        NativePayloadProjection& operator=(const NativePayloadProjection&) = delete;
+        NativePayloadInspectionBatch inspect() const;
+        // Validate a batch received by the outer preparation owner.  This
+        // never creates or destroys an Inspection; the caller owns the batch
+        // until it is moved into the execution outside SDK locks.
+        void validate(
+            distributed::MeshDevice& mesh,
+            std::span<distributed::MeshWorkload* const> workloads,
+            const NativePayloadInspectionBatch& batch) const;
+        void validate_issue(const NativePayloadInspectionBatch& batch) const;
+        void validate_active_issue() const;
+        template <class BasicLockable>
+        Scope prepare(ProgramPreparation& preparation, BasicLockable& lock) {
+            return prepare_impl(
+                preparation,
+                Scope::LockOps{
+                    std::addressof(lock),
+                    +[](void* raw) { static_cast<BasicLockable*>(raw)->lock(); },
+                    +[](void* raw) noexcept { static_cast<BasicLockable*>(raw)->unlock(); }});
+        }
+
+    private:
+        friend class ProgramExecution;
+        friend class NativePayloadInspectionBatch;
+        explicit NativePayloadProjection(std::unique_ptr<Storage> storage);
+        Scope prepare_impl(ProgramPreparation& preparation, Scope::LockOps lock_ops);
+        std::unique_ptr<Storage> storage_;
+    };
+    static NativePayloadProjection prepare_native_payload_projection(
+        distributed::MeshDevice& mesh,
+        std::span<distributed::MeshWorkload* const> workloads,
+        std::vector<NativePayloadRequest> requests);
 
     // A host-only binding request. The caller supplies only the original
     // source objects and one canonical SDK allocation pin; image window,
@@ -376,6 +484,11 @@ public:
         distributed::MeshDevice& mesh,
         std::span<distributed::MeshWorkload* const> workloads,
         PayloadBindings&& bindings);
+    static std::unique_ptr<ManagedInvocation> acquire_managed(
+        distributed::MeshDevice& mesh,
+        std::span<distributed::MeshWorkload* const> workloads,
+        NativePayloadProjection&& projection,
+        NativePayloadInspectionBatch&& inspections);
     class DispatchFootprint final {
     private:
         friend class ProgramExecution;
@@ -477,11 +590,13 @@ private:
         std::vector<Group> groups,
         distributed::MeshDevice* mesh = nullptr,
         std::vector<std::shared_ptr<distributed::MeshWorkloadImpl>> workloads = {},
-        std::unique_ptr<PayloadBindings::Storage> payload = {});
+        std::unique_ptr<PayloadBindings::Storage> payload = {},
+        std::unique_ptr<NativePayloadProjection::Storage> native_payload = {});
     static std::unique_ptr<ManagedInvocation> acquire_managed(
         distributed::MeshDevice& mesh,
         std::span<distributed::MeshWorkload* const> workloads,
-        PayloadBindings* payload);
+        PayloadBindings* payload,
+        std::unique_ptr<NativePayloadProjection::Storage> native_payload = {});
     void validate_member_locked(
         NiuAdmission& admission,
         const NiuAdmission::Guard& guard,
@@ -582,6 +697,7 @@ private:
     std::vector<std::shared_ptr<ProgramImpl>> retained_programs;
     std::vector<std::shared_ptr<distributed::MeshWorkloadImpl>> retained_workloads;
     std::unique_ptr<PayloadBindings::Storage> payload_bindings;
+    std::unique_ptr<NativePayloadProjection::Storage> native_payload;
     std::vector<std::shared_ptr<Buffer>> retained_witness_backing;
     std::vector<std::shared_ptr<const ManagedInvocation::ItemWitnessStorage>> item_witnesses;
     std::set<ChipId> attached_chips;

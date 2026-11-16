@@ -180,12 +180,36 @@ protected:
             checkImage(manager.get_firmware_binary_path(
                            0, core, static_cast<uint32_t>(HalProcessorClassType::COMPUTE), 0),
                        worker_stream_state::FirmwareRole::Trisc0);
+            constexpr std::array<uint32_t, TT_NATIVE_ROLE_COUNT> blackhole_bases{
+                0x3b20u, 0x6fa0u, 0x7860u, 0x8360u, 0x89e0u};
+            constexpr std::array<uint32_t, TT_NATIVE_ROLE_COUNT> blackhole_budgets{
+                13440u, 2240u, 2816u, 1664u, 2880u};
             for (uint32_t role = 0; role != TT_NATIVE_ROLE_COUNT; ++role) {
+                const auto processor_class =
+                    role < 2 ? HalProcessorClassType::DM : HalProcessorClassType::COMPUTE;
+                const uint32_t processor_id = role < 2 ? role : role - 2;
                 const auto path = manager.get_firmware_binary_path(
-                    0, core, static_cast<uint32_t>(role < 2 ? HalProcessorClassType::DM : HalProcessorClassType::COMPUTE),
-                    role < 2 ? role : role - 2);
+                    0, core, static_cast<uint32_t>(processor_class), processor_id);
                 checkNativeImage(path, role, mode, architecture);
                 if (mode == DeviceProfilerMode::Program) checkProfileDataBuffer(path, *config.hal);
+                const auto region = config.hal->get_processor_image_regions(
+                    {HalProgrammableCoreType::TENSIX, processor_class, processor_id}).value().firmware_text;
+                if (architecture == tt::ARCH::BLACKHOLE) {
+                    EXPECT_EQ(region.base, blackhole_bases[role]);
+                    EXPECT_EQ(region.size, blackhole_budgets[role]);
+                }
+                ll_api::ElfFile elf;
+                elf.ReadImage(path);
+                bool checked_l1 = false;
+                for (const auto& segment : elf.GetSegments()) {
+                    if (segment.address >= 0x1000u && segment.address < 0x200000u) {
+                        checked_l1 = true;
+                        EXPECT_GE(segment.address, region.base);
+                        EXPECT_LE(uint64_t(segment.address) + segment.membytes,
+                                  uint64_t(region.base) + region.size);
+                    }
+                }
+                EXPECT_TRUE(checked_l1);
             }
         });
     }

@@ -1,5 +1,6 @@
 function(setup_multiprocess_unit_test target_name test_source)
     add_executable(${target_name})
+    add_dependencies(${target_name} hw_toolchain)
     target_sources(
         ${target_name}
         PRIVATE
@@ -32,6 +33,7 @@ setup_multiprocess_unit_test(unit_tests_cross_process_d2d test_cross_process_d2d
 # Cross-process H2DStreamService test: owns its main() (MPI world setup), so it is a
 # standalone target rather than using setup_multiprocess_unit_test. Launched with `mpirun -np 2`.
 add_executable(cross_process_h2d_stream_service_test)
+add_dependencies(cross_process_h2d_stream_service_test hw_toolchain)
 target_sources(cross_process_h2d_stream_service_test PRIVATE test_cross_process_h2d_stream_service.cpp)
 target_link_libraries(
     cross_process_h2d_stream_service_test
@@ -56,6 +58,7 @@ set_target_properties(
 # Cross-process D2HStreamService test: owns its main() (MPI world setup), so it is a
 # standalone target rather than using setup_multiprocess_unit_test. Launched with `mpirun -np 2`.
 add_executable(cross_process_d2h_stream_service_test)
+add_dependencies(cross_process_d2h_stream_service_test hw_toolchain)
 target_sources(cross_process_d2h_stream_service_test PRIVATE test_cross_process_d2h_stream_service.cpp)
 target_link_libraries(
     cross_process_d2h_stream_service_test

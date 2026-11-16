@@ -1,4 +1,5 @@
 add_executable(triage_hang_app_ttnn_add_integers_hang)
+add_dependencies(triage_hang_app_ttnn_add_integers_hang hw_toolchain)
 target_sources(
     triage_hang_app_ttnn_add_integers_hang
     PRIVATE

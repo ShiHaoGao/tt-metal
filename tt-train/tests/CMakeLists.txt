@@ -87,6 +87,7 @@ set(SOURCES
 )
 
 add_executable(ttml_tests ${SOURCES})
+add_dependencies(ttml_tests hw_toolchain)
 target_link_libraries(
     ttml_tests
     GTest::gmock_main
@@ -116,11 +117,11 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
     )
 endif()
 
-add_definitions(-DTEST_DATA_DIR="${CMAKE_SOURCE_DIR}/data")
+add_definitions(-DTEST_DATA_DIR="${TT_TRAIN_DATA_DIR}")
 
 # Define the target file location
 set(TOKENIZER_URL "https://huggingface.co/togethercomputer/RedPajama-INCITE-Chat-3B-v1/resolve/main/tokenizer.json")
-set(TOKENIZER_FILE "${CMAKE_SOURCE_DIR}/data/tokenizer.json")
+set(TOKENIZER_FILE "${TT_TRAIN_DATA_DIR}/tokenizer.json")
 
 # Check if the file already exists before downloading
 if(NOT EXISTS "${TOKENIZER_FILE}")
@@ -135,12 +136,12 @@ else()
     message(STATUS "Tokenizer text file already exists at ${TOKENIZER_FILE}, skipping download.")
 endif()
 
-add_definitions(-DTEST_DATA_DIR="${CMAKE_SOURCE_DIR}/data")
+add_definitions(-DTEST_DATA_DIR="${TT_TRAIN_DATA_DIR}")
 add_definitions(-DTEST_LOCAL_DATA_DIR="${CMAKE_SOURCE_DIR}/tt-train/tests/local_data")
 
 # Define the target file location
 set(SHAKESPEARE_URL "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt")
-set(SHAKESPEARE_FILE "${CMAKE_CURRENT_BINARY_DIR}/shakespeare.txt")
+set(SHAKESPEARE_FILE "${TT_TRAIN_DATA_DIR}/shakespeare.txt")
 
 # Check if the file already exists before downloading
 if(NOT EXISTS "${SHAKESPEARE_FILE}")
@@ -159,6 +160,7 @@ include(GoogleTest)
 gtest_discover_tests(ttml_tests)
 
 add_executable(swiglu_fusion_benchmark benchmark/swiglu_fusion_benchmark.cpp)
+add_dependencies(swiglu_fusion_benchmark hw_toolchain)
 target_link_libraries(
     swiglu_fusion_benchmark
     PUBLIC
@@ -168,6 +170,7 @@ target_link_libraries(
 tt_reuse_precompile_headers(swiglu_fusion_benchmark ttml_pch)
 
 add_executable(moe_ffn_swiglu_benchmark benchmark/moe_ffn_swiglu_benchmark.cpp)
+add_dependencies(moe_ffn_swiglu_benchmark hw_toolchain)
 target_link_libraries(
     moe_ffn_swiglu_benchmark
     PUBLIC
@@ -196,6 +199,7 @@ if(TARGET benchmark::benchmark)
     foreach(BENCH_SRC ${BENCHMARK_SOURCES})
         get_filename_component(BENCH_TARGET ${BENCH_SRC} NAME_WE)
         add_executable(${BENCH_TARGET} ${BENCH_SRC})
+        add_dependencies(${BENCH_TARGET} hw_toolchain)
         target_link_libraries(
             ${BENCH_TARGET}
             PUBLIC

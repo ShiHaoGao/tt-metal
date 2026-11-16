@@ -414,10 +414,6 @@ target_sources(
         FILE_SET jit_api
         TYPE HEADERS
         FILES ${blackhole_kernels} ${wormhole_kernels} ${HW_JIT_API_HEADERS}
-        FILE_SET toolchain
-        TYPE HEADERS
-        BASE_DIRS ${TT_METAL_RUNTIME_ROOT}
-        FILES ${LD_FILES} ${OBJ_FILES}
 )
 
 target_link_libraries(hw INTERFACE TT::Metalium::HostDevCommon)
@@ -432,8 +428,17 @@ install(
         DESTINATION
             ${CMAKE_INSTALL_LIBEXECDIR}/tt-metalium/tt_metal/hw # FIXME: fix the include paths for jit_build
         COMPONENT metalium-runtime
-    FILE_SET
-    toolchain
-        DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/tt-metalium/runtime
-        COMPONENT metalium-runtime
 )
+
+# Generated device objects and linker scripts belong to explicit SDK JIT and
+# supplier publication builds. A generated FILE_SET on hw would make every
+# host consumer of Hardware build the device compiler and these resources.
+foreach(_hw_resource IN LISTS LD_FILES OBJ_FILES)
+    file(RELATIVE_PATH _hw_resource_relative "${TT_METAL_RUNTIME_ROOT}" "${_hw_resource}")
+    get_filename_component(_hw_resource_directory "${_hw_resource_relative}" DIRECTORY)
+    install(
+        FILES "${_hw_resource}"
+        DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/tt-metalium/runtime/${_hw_resource_directory}"
+        COMPONENT jit-build
+    )
+endforeach()

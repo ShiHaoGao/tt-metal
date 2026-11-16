@@ -10,7 +10,7 @@
 #include "tt-metalium/experimental/native_kernel.hpp"
 #include "llrt/tt_memory.h"
 
-namespace tt::tt_metal::detail { class NiuLedger; class ProgramExecution; }
+namespace tt::tt_metal::detail { class NiuLedger; class ProgramExecution; struct NativeFirmwarePublicationTestAccess; struct WorkerStreamStateTestAccess; }
 namespace tt::tt_metal { class NiuAdmission; class Hal; }
 
 namespace tt::tt_metal::experimental::native_detail {
@@ -45,9 +45,16 @@ public:
     bool live() const { return live_.load(); }
 private:
     uint64_t boot_cookie() const { return boot_cookie_; }
-    LoadedFirmware(FirmwareBundle bundle, std::shared_ptr<::tt::tt_metal::detail::NiuLedger> niu_ledger) :
+    static uint64_t allocate_boot_cookie() { return next_handoff_identity(next_boot_cookie_); }
+    LoadedFirmware(
+        FirmwareBundle bundle,
+        std::shared_ptr<::tt::tt_metal::detail::NiuLedger> niu_ledger,
+        uint64_t boot_cookie = allocate_boot_cookie()) :
         bundle_(std::move(bundle)), niu_ledger_(std::move(niu_ledger)),
-        boot_cookie_(next_handoff_identity(next_boot_cookie_)) {}
+        boot_cookie_(boot_cookie) {
+        if (boot_cookie_ == 0)
+            throw std::invalid_argument("LoadedFirmware requires a nonzero boot cookie");
+    }
     void withdraw() const { live_.store(false); }
     FirmwareBundle bundle_;
     // Retains this actual boot's ledger without exposing its allocation or
@@ -59,6 +66,8 @@ private:
     friend class ::tt::tt_metal::RiscFirmwareInitializer;
     friend class ::tt::tt_metal::NiuAdmission;
     friend class ::tt::tt_metal::detail::ProgramExecution;
+    friend struct ::tt::tt_metal::detail::NativeFirmwarePublicationTestAccess;
+    friend struct ::tt::tt_metal::detail::WorkerStreamStateTestAccess;
 };
 }  // namespace tt::tt_metal::experimental::native_detail
 

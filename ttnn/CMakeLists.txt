@@ -289,6 +289,10 @@ endif()
 
 if(WITH_PYTHON_BINDINGS)
     add_library(ttnn SHARED)
+    # The Python entrypoint opens MeshDevice and can compile device kernels.
+    # Keep its resource edge on the final dynamic consumer, not on reusable
+    # TTNN libraries.
+    add_dependencies(ttnn hw_toolchain)
     add_library(TTNN::PYTHON ALIAS ttnn)
     add_library(Metalium::TTNN ALIAS ttnn) # backwards compatibility. FIXME: remove
     TT_ENABLE_UNITY_BUILD(ttnn)

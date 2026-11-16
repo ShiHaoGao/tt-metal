@@ -140,9 +140,9 @@ struct FirmwareInput {
                 16,
                 TT_NIU_HANDOFF_LAYOUT_VERSION,
                 TT_NIU_HANDOFF_PROTOCOL,
-                0xa040,
+                0xb040,
                 TT_NIU_HANDOFF_L1_BYTES,
-                0x8520,
+                0x9520,
                 TT_NIU_HANDOFF_COUNTER_BYTES,
                 TT_NIU_HANDOFF_COUNTER_CONTRACT,
                 TT_NIU_HANDOFF_PROCESSOR_MASK,
@@ -554,7 +554,7 @@ TEST(NativeElf, AlgorithmNocPayloadClassificationRejectsRetiredVersionAndUnknown
 TEST(NativeElf, AlgorithmNocContractRejectsMalformedMemoryEnvelope) {
     FirmwareInput input;
     const auto firmware = FirmwareBundle::from_images(input.spans());
-    for (const auto [begin, end] :
+    for (const auto& [begin, end] :
          {std::pair{0u, 4u}, std::pair{0x20000u, 0u}, std::pair{0x20000u, 0x20000u}, std::pair{0x30000u, 0x20000u}}) {
         NativeElf elf(TT_NATIVE_IMAGE_KERNEL, TT_NATIVE_ROLE_BRISC);
         const tt_native_noc_record record{
@@ -963,8 +963,8 @@ TEST(NativeElf, RetainsNiuHandoffDeclarationFromAllFiveOriginalImages) {
     }
     ASSERT_TRUE(firmware.niu_handoff());
     EXPECT_EQ(firmware.niu_handoff()->role, TT_NATIVE_ROLE_BRISC);
-    EXPECT_EQ(firmware.niu_handoff()->l1_base, 0xa040u);
-    EXPECT_EQ(firmware.niu_handoff()->dynamic_counter_base, 0x8520u);
+    EXPECT_EQ(firmware.niu_handoff()->l1_base, 0xb040u);
+    EXPECT_EQ(firmware.niu_handoff()->dynamic_counter_base, 0x9520u);
     EXPECT_FALSE(MetalContext::instance_exists());
 }
 
@@ -1002,7 +1002,7 @@ TEST(NativeElf, NiuHandoffAdmissionRejectsForeignHalAndDeclaredAddresses) {
         FirmwareInput changed;
         changed.niu_metadata();
         for (auto& image : changed.images) {
-            image.put(0x400 + offset, uint32_t{0xb000});
+            image.put(0x400 + offset, uint32_t{0xc000});
         }
         const auto foreign = FirmwareBundle::from_images(changed.spans());
         EXPECT_THROW(native_detail::NativeImageAccess::validate_niu_handoff(foreign, blackhole), std::exception);
@@ -1047,12 +1047,12 @@ TEST(NativeElf, RejectsUnsupportedNiuHandoffFieldsAndUnsafeAddressRanges) {
     reject(offsetof(tt_niu_handoff_record, layout_version), uint16_t{2});
     reject(offsetof(tt_niu_handoff_record, protocol), uint16_t{2});
     reject(offsetof(tt_niu_handoff_record, l1_base), uint32_t{0});
-    reject(offsetof(tt_niu_handoff_record, l1_base), uint32_t{0xa041});
+    reject(offsetof(tt_niu_handoff_record, l1_base), uint32_t{0xb041});
     reject(offsetof(tt_niu_handoff_record, l1_base), uint32_t{0xffffffe0});
-    reject(offsetof(tt_niu_handoff_record, l1_base), uint32_t{0x8520});
+    reject(offsetof(tt_niu_handoff_record, l1_base), uint32_t{0x9520});
     reject(offsetof(tt_niu_handoff_record, l1_bytes), uint32_t{576});
     reject(offsetof(tt_niu_handoff_record, dynamic_counter_base), uint32_t{0});
-    reject(offsetof(tt_niu_handoff_record, dynamic_counter_base), uint32_t{0x8521});
+    reject(offsetof(tt_niu_handoff_record, dynamic_counter_base), uint32_t{0x9521});
     reject(offsetof(tt_niu_handoff_record, dynamic_counter_base), uint32_t{0xfffffffc});
     reject(offsetof(tt_niu_handoff_record, counter_bytes), uint16_t{40});
     reject(offsetof(tt_niu_handoff_record, counter_contract), uint16_t{0});
@@ -1329,6 +1329,7 @@ TEST_F(NativeElfFactory, ProgramOwnershipRequiresActualWorkerStreamProvider) {
             }
             EXPECT_FALSE(unbooted.is_initialized());
             EXPECT_FALSE(context.worker_stream_state_provider(0));
+            EXPECT_THROW((void)experimental::GetLoadedFirmwareBundle(unbooted), std::exception);
         });
     }
 }

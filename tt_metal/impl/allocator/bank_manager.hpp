@@ -175,6 +175,8 @@ public:
         AllocatorDependencies::AllocatorID target_allocator_id = AllocatorDependencies::AllocatorID{0});
 
 private:
+    friend struct CommonCoreAllocationBankManagerTestAccess;
+
     /*********************************
      * Allocator-independent members *
      *********************************/

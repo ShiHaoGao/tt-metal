@@ -51,7 +51,8 @@ target_include_directories(unit_tests_native_elf PRIVATE
 set_target_properties(unit_tests_native_elf PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/test/tt_metal)
 gtest_discover_tests(unit_tests_native_elf
-    TEST_PREFIX "unit_tests_native_elf." DISCOVERY_TIMEOUT 60)
+    TEST_PREFIX "unit_tests_native_elf." DISCOVERY_TIMEOUT 60
+    PROPERTIES ENVIRONMENT "TT_METAL_RUNTIME_ROOT=${PROJECT_SOURCE_DIR}")
 list(APPEND METAL_TEST_TARGETS unit_tests_native_elf)
 
 add_executable(unit_tests_published_deployment
@@ -109,6 +110,7 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/debug_tools)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/deployment)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/device)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/context)
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/firmware)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/dispatch)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/eth)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/hal_codegen)
@@ -122,9 +124,22 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/lightmetal)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/sfpi)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/misc)
 
+# Device fixtures and supplier compilation need the explicit JIT resources.
+# Keep CPU ELF/deployment/NIU and host-query tests independent of that owner.
+foreach(jit_test IN ITEMS
+    unit_tests_legacy test_clean_init unit_tests_api unit_tests_tensor
+    unit_tests_hybrid_allocator dfb_init_timing_bench unit_tests_data_movement
+    unit_tests_debug_tools unit_tests_deployment unit_tests_device
+    unit_tests_context unit_tests_dispatch unit_tests_eth unit_tests_integration
+    unit_tests_jit_build unit_tests_llk unit_tests_noc unit_tests_noc_debugging
+    unit_tests_lightmetal unit_tests_sfpi unit_tests_misc)
+    add_dependencies(${jit_test} hw_toolchain)
+endforeach()
+
 add_custom_target(
     metal_tests
     DEPENDS
+        hw_toolchain
         ${METAL_TEST_TARGETS}
         metal_perf_microbenchmark_tests
         unit_tests_api
@@ -137,6 +152,7 @@ add_custom_target(
         unit_tests_device
         unit_tests_context
         unit_tests_niu_admission
+        unit_tests_niu_handoff
         unit_tests_dispatch
         unit_tests_eth
         unit_tests_integration

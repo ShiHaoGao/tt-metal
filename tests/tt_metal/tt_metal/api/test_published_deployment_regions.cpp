@@ -26,7 +26,9 @@ TEST_F(PublishedDeploymentTest, RegionsKeepTensixFirmwareContiguousBeforeDynamic
             core, static_cast<uint32_t>(processor.processor_class), processor.processor_type);
         EXPECT_EQ(region.base, next);
         EXPECT_EQ(launch.fw_base_addr, region.base);
-        if (processor != processors.front()) EXPECT_EQ(launch.fw_launch_addr_value, region.base);
+        if (processor != processors.front()) {
+            EXPECT_EQ(launch.fw_launch_addr_value, region.base);
+        }
         EXPECT_GT(region.size, 0u);
         EXPECT_EQ(region.base % 16, 0u);
         EXPECT_EQ(region.size % 16, 0u);
@@ -34,9 +36,9 @@ TEST_F(PublishedDeploymentTest, RegionsKeepTensixFirmwareContiguousBeforeDynamic
     }
     // Freeze the shared envelope, not the individual role budgets: moving its
     // end would silently move the dynamic-counter ABI consumed by firmware.
-    EXPECT_EQ(next - first, 18944u);
+    EXPECT_EQ(next - first, 23040u);
     EXPECT_EQ(next, hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::NOC_DYNAMIC_COUNTERS));
-    EXPECT_EQ(next, 0x8520u);
+    EXPECT_EQ(next, 0x9520u);
 }
 TEST_F(PublishedDeploymentTest, RegionsAdmitFullFirmwareTextAndRejectOneInstructionBeyondItsRole) {
     auto config = configuration();

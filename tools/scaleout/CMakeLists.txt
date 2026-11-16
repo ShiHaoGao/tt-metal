@@ -4,9 +4,11 @@ include(sources.cmake)
 
 if(TT_METAL_BUILD_TOOLS)
     add_executable(run_cluster_validation)
+    add_dependencies(run_cluster_validation hw_toolchain)
     target_sources(run_cluster_validation PRIVATE ${RUN_CLUSTER_VALIDATION_SRCS})
 
     add_executable(run_fabric_manager)
+    add_dependencies(run_fabric_manager hw_toolchain)
     target_sources(run_fabric_manager PRIVATE ${RUN_FABRIC_MANAGER_SRCS})
 endif()
 

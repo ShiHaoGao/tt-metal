@@ -36,3 +36,7 @@ set_target_properties(
 
 # Link the object library to the executable
 target_link_libraries(multi_host_ttswitch_tests PRIVATE ttswitch_tests)
+
+# MeshDevice construction boots device firmware and requires the generated
+# runtime resources when this executable is built directly.
+add_dependencies(multi_host_ttswitch_tests hw_toolchain)

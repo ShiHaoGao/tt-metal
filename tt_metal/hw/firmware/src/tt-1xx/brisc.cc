@@ -27,7 +27,9 @@
 #include "hostdev/worker_stream_state_contract.h"
 #include "internal/native_firmware_contract.h"
 #ifdef ARCH_BLACKHOLE
+#include "hostdev/tensix_boot_state_contract.h"
 #include "internal/niu_handoff.h"
+#include "internal/tensix_boot_state.h"
 #endif
 #include "hostdev/remote_dfb_constants.h"
 #include "internal/risc_attribs.h"
@@ -397,13 +399,9 @@ void device_setup() {
     cfg_regs[RISCV_IC_INVALIDATE_InvalidateAll_ADDR32] =
         RISCV_IC_BRISC_MASK | RISCV_IC_TRISC_ALL_MASK | RISCV_IC_NCRISC_MASK;
 
+#ifndef ARCH_BLACKHOLE
     // Initialize destination registers before releasing the subordinate RISCs.
-#ifdef ARCH_BLACKHOLE
-    blackhole::initialize_dst(
-        instrn_buf[0], cfg_regs, reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_DBG_FEATURE_DISABLE));
-#else
     core.ex_zeroacc(instrn_buf[0]);
-#endif
 
     // Enable CC stack
     core.ex_encc(instrn_buf[0]);
@@ -417,6 +415,7 @@ void device_setup() {
     core.ex_rmw_cfg(0, ECC_SCRUBBER_Delay_RMW, 0x100);
 
     core.initialize_tensix_semaphores(instrn_buf[0]);
+#endif
 
     // // unpacker semaphore
     // core.ex_sem_init(semaphore::UNPACK_MISC, 1, 1, instrn_buf[0]);
@@ -539,6 +538,114 @@ inline worker_stream_state::Decision receive_worker_stream_state(
         config.worker_stream_state_abi_version, config.worker_stream_state_owner, boundary, sdk_descriptors);
 }
 
+
+#if defined(ARCH_BLACKHOLE)
+namespace {
+volatile tt::tensix_boot_state::Result tensix_boot_state_result __attribute__((used)) =
+    tt::tensix_boot_state::Result::Rejected;
+
+[[noreturn]] void reject_tensix_boot_state() {
+    tensix_boot_state_result = tt::tensix_boot_state::Result::Rejected;
+    WAYPOINT("TBST");
+    while (true) invalidate_l1_cache();
+}
+
+__attribute__((noinline, optimize("Os"))) static void initialize_blackhole_tensix_coprocessor() {
+    volatile tt_reg_ptr uint32_t* cfg_regs = core.cfg_regs_base(0);
+    blackhole::initialize_dst(
+        instrn_buf[0], cfg_regs, reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_DBG_FEATURE_DISABLE));
+    core.ex_encc(instrn_buf[0]);
+    core.ex_load_const(instrn_buf[0]);
+    core.ex_rmw_cfg(0, ECC_SCRUBBER_Enable_RMW, 1);
+    core.ex_rmw_cfg(0, ECC_SCRUBBER_Scrub_On_Error_RMW, 1);
+    core.ex_rmw_cfg(0, ECC_SCRUBBER_Delay_RMW, 0x100);
+    core.initialize_tensix_semaphores(instrn_buf[0]);
+    // Configure neutral zero-input Packer state before TRISC2's PackGenesis Flush.
+    cfg_regs[ADDR_MOD_PACK_SEC0_YsrcIncr_ADDR32] = 0;
+    cfg_regs[PCK_EDGE_OFFSET_SEC0_mask_ADDR32] = 0;
+    cfg_regs[PACK_COUNTERS_SEC0_pack_per_xy_plane_ADDR32] = 0;
+    cfg_regs[THCON_SEC0_REG1_L1_Dest_addr_ADDR32] = MEM_ZEROS_BASE >> 4;
+}
+
+struct TensixBootIO {
+    uint64_t cached_generation_ = 0;
+    tt::tensix_boot_state::DrainAndParkAck brisc_peer0_ack_{};
+
+    static volatile tt_l1_ptr tt_tensix_boot_state_region* region() {
+        return reinterpret_cast<volatile tt_l1_ptr tt_tensix_boot_state_region*>(MEM_TENSIX_BOOT_STATE_SCRATCH);
+    }
+    static void barrier() { asm volatile("fence iorw, iorw" ::: "memory"); }
+    static void invalidate() { invalidate_l1_cache(); }
+
+    __attribute__((noinline)) uint64_t bootGeneration() {
+        cached_generation_ = tt::tensix_boot_state::wire::read_boot_generation(*region(), invalidate);
+        return cached_generation_;
+    }
+    uint32_t readPcBufOverride() { return READ_REG(RISCV_DEBUG_REG_TRISC_PC_BUF_OVERRIDE); }
+    void writePcBufOverride(uint32_t value) { WRITE_REG(RISCV_DEBUG_REG_TRISC_PC_BUF_OVERRIDE, value); }
+    void requestDrainAndPark(uint64_t generation, tt::tensix_boot_state::DrainPhase phase) {
+        brisc_peer0_ack_ = {generation, phase, true, true};
+        const uint32_t cmd = phase == tt::tensix_boot_state::DrainPhase::BeforeInitialization
+                                 ? TT_TENSIX_BOOT_CMD_DRAIN_BEFORE_INIT
+                                 : TT_TENSIX_BOOT_CMD_DRAIN_AFTER_INIT;
+        tt::tensix_boot_state::wire::publish_command(region()->control, cmd, generation, barrier);
+        if (phase == tt::tensix_boot_state::DrainPhase::AfterInitialization) {
+#pragma GCC unroll 0
+            for (unsigned t = 0; t != 3; ++t) pc_buf[t][0] = TT_TENSIX_BOOT_PCBUF_DRAIN_AFTER_INIT;
+        }
+    }
+    tt::tensix_boot_state::DrainAndParkAck readDrainAndParkAck(unsigned peer) {
+        if (peer == 0) {
+            invalidate();
+            if (subordinate_sync->dm1 != RUN_SYNC_MSG_DONE) return {};
+            return brisc_peer0_ack_;
+        }
+        const auto ack = tt::tensix_boot_state::wire::read_peer_ack(region()->trisc_drain_ack[peer - 1], invalidate);
+        return {ack.generation, static_cast<tt::tensix_boot_state::DrainPhase>(ack.phase), ack.drained, ack.parked};
+    }
+    void waitPcBufIdle(unsigned thread) {
+        barrier();
+        uint32_t v = pc_buf[thread][0];
+        asm volatile("addi x0, %0, 0" :: "r"(v) : "memory");
+        barrier();
+    }
+    uint32_t readTdmaStatus() { return READ_REG(RISCV_TDMA_REG_STATUS); }
+    void poll() { invalidate(); }
+    void initializeFirmwareState(uint64_t) {
+        initialize_blackhole_tensix_coprocessor();
+        barrier();
+#pragma GCC unroll 0
+        for (unsigned t = 0; t != 3; ++t) pc_buf[t][0] = TT_TENSIX_BOOT_PCBUF_PEER_INIT;
+#pragma GCC unroll 0
+        for (unsigned t = 0; t != 3; ++t) waitPcBufIdle(t);
+    }
+    uint32_t readSoftReset() { return READ_REG(RISCV_DEBUG_REG_SOFT_RESET_0); }
+    void writeSoftReset(uint32_t value) { WRITE_REG(RISCV_DEBUG_REG_SOFT_RESET_0, value); }
+    uint32_t readWallclock() { return READ_REG(RISCV_DEBUG_REG_WALL_CLOCK_L); }
+    void requestPackGenesis(uint64_t generation) {
+        tt::tensix_boot_state::wire::publish_command(
+            region()->control, TT_TENSIX_BOOT_CMD_PACK_GENESIS, generation, barrier);
+        pc_buf[2][0] = TT_TENSIX_BOOT_PCBUF_PACK_GENESIS;
+    }
+    tt::tensix_boot_state::PackGenesisAck readPackGenesisAck() {
+        const auto ack = tt::tensix_boot_state::wire::read_pack_ack(region()->trisc2_pack_ack, invalidate);
+        return {ack.generation, ack.completed, ack.parked};
+    }
+    void releasePeers() {
+        tt::tensix_boot_state::wire::publish_command(
+            region()->control, TT_TENSIX_BOOT_CMD_RELEASE, cached_generation_, barrier);
+#pragma GCC unroll 0
+        for (unsigned t = 0; t != 3; ++t) pc_buf[t][0] = TT_TENSIX_BOOT_PCBUF_RELEASE;
+    }
+    void publishReady(uint64_t) {
+        region()->control.ready_flag = 1;
+        barrier();
+        tensix_boot_state_result = tt::tensix_boot_state::Result::Ready;
+    }
+};
+}  // namespace
+#endif
+
 inline void barrier_remote_cb_interface_setup(uint8_t noc_index, uint32_t noc_mode, uint32_t end_cb_index) {
 #if defined(ARCH_BLACKHOLE)
     // cq_dispatch does not update noc transaction counts so skip this barrier on the dispatch core
@@ -578,6 +685,15 @@ int main() {
     // Set ncrisc's resume address to 0 so we know when ncrisc has overwritten it
     mailboxes->ncrisc_halt.resume_addr = 0;
     deassert_ncrisc_trisc();
+
+#if defined(ARCH_BLACKHOLE)
+    {
+        TensixBootIO tensix_boot_io;
+        if (tt::tensix_boot_state::initialize(tensix_boot_io) != tt::tensix_boot_state::Result::Ready) {
+            reject_tensix_boot_state();
+        }
+    }
+#endif
 
     // Wait for all cores to be finished initializing before reporting initialization done.
     wait_ncrisc_trisc();

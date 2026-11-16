@@ -141,7 +141,7 @@ if(TT_METAL_USE_EMULE)
     target_link_options(tt_metal PRIVATE -rdynamic)
 endif()
 
-add_dependencies(tt_metal hw_toolchain tt_metal_version_header)
+add_dependencies(tt_metal tt_metal_version_header)
 # Only this translation unit records the SDK configuration. Keep that fact out
 # of public headers and avoid changing every SDK object's compile command.
 set_property(

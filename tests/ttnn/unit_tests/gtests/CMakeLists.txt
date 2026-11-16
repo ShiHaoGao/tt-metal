@@ -117,6 +117,7 @@ target_link_libraries(
         TTNN::Test::Smoke
         TTNN::Test::Basic
 )
+add_dependencies(unit_tests_ttnn hw_toolchain)
 
 # unit_tests_ttnn_ccl
 
@@ -134,6 +135,7 @@ tt_reuse_precompile_headers(unit_tests_ttnn_ccl_lib TTNN::TestPCH)
 
 add_executable(unit_tests_ttnn_ccl)
 target_link_libraries(unit_tests_ttnn_ccl PRIVATE TTNN::Test::CCL)
+add_dependencies(unit_tests_ttnn_ccl hw_toolchain)
 
 # unit_tests_ttnn_ccl_ops
 
@@ -156,12 +158,14 @@ tt_reuse_precompile_headers(unit_tests_ttnn_ccl_ops_lib TTNN::TestPCH)
 
 add_executable(unit_tests_ttnn_ccl_ops)
 target_link_libraries(unit_tests_ttnn_ccl_ops PRIVATE TTNN::Test::CCL::Ops)
+add_dependencies(unit_tests_ttnn_ccl_ops hw_toolchain)
 
 # unit_tests_ttnn_ccl_multi_tensor
 
 add_executable(unit_tests_ttnn_ccl_multi_tensor)
 target_sources(unit_tests_ttnn_ccl_multi_tensor PRIVATE ${UNIT_TESTS_TTNN_CCL_MULTI_TENSOR_SOURCES})
 setup_ttnn_test_target(unit_tests_ttnn_ccl_multi_tensor)
+add_dependencies(unit_tests_ttnn_ccl_multi_tensor hw_toolchain)
 
 # unit_tests_ttnn_accessor
 
@@ -170,6 +174,7 @@ target_sources(unit_tests_ttnn_accessor PRIVATE ${UNIT_TESTS_TTNN_ACCESSOR_SOURC
 # needs access to "compile_time_args.h"
 target_link_libraries(unit_tests_ttnn_accessor PRIVATE Metalium::Metal::Hardware)
 setup_ttnn_test_target(unit_tests_ttnn_accessor)
+add_dependencies(unit_tests_ttnn_accessor hw_toolchain)
 
 # unit_tests_ttnn_tensor
 
@@ -181,6 +186,7 @@ target_link_libraries(unit_tests_ttnn_tensor_lib PRIVATE xtensor)
 
 add_executable(unit_tests_ttnn_tensor)
 target_link_libraries(unit_tests_ttnn_tensor PRIVATE TTNN::Test::Basic::Tensor)
+add_dependencies(unit_tests_ttnn_tensor hw_toolchain)
 
 # test_ccl_multi_cq_multi_device
 
@@ -194,12 +200,14 @@ target_link_libraries(
         Boost::lockfree
         test_common_utils
 )
+add_dependencies(test_ccl_multi_cq_multi_device hw_toolchain)
 
 # unit_tests_ttnn_emitc
 
 add_executable(unit_tests_ttnn_emitc)
 target_sources(unit_tests_ttnn_emitc PRIVATE ${UNIT_TESTS_TTNN_EMITC_SOURCES})
 setup_ttnn_test_target(unit_tests_ttnn_emitc)
+add_dependencies(unit_tests_ttnn_emitc hw_toolchain)
 
 if(TT_METAL_USE_EMULE)
     target_link_options(unit_tests_ttnn PRIVATE -rdynamic)
@@ -208,6 +216,7 @@ endif()
 # unit_tests_ttnn_mock_allocator
 
 add_executable(unit_tests_ttnn_mock_allocator)
+add_dependencies(unit_tests_ttnn_mock_allocator hw_toolchain)
 target_sources(unit_tests_ttnn_mock_allocator PRIVATE ${UNIT_TESTS_TTNN_MOCK_ALLOCATOR_SOURCES})
 setup_ttnn_test_target(unit_tests_ttnn_mock_allocator)
 

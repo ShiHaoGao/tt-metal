@@ -958,7 +958,7 @@ void check_rolling_exact_round_sequences() {
         using Request = typename Receiver::ItemWitnessRequest;
         using Region = typename Receiver::ItemWitnessRegion;
         const Request original{TT_NIU_ITEM_WITNESS_VERSION, 7, 3, 5, 11, 13, 1, 2, 1, 15, 2, 2, 0};
-        for (const auto [state, sequence] :
+        for (const auto& [state, sequence] :
              {std::pair{TT_NIU_ITEM_WITNESS_PENDING, 6u},
               std::pair{TT_NIU_ITEM_WITNESS_ISSUED, 4u},
               std::pair{TT_NIU_ITEM_WITNESS_CLOSED, 4u},
@@ -2016,7 +2016,9 @@ TEST(NiuHandoffRequestTest, EveryIoFailureStopsPublicationWithoutRetry) {
         transport.fail = operation;
         EXPECT_EQ(transport.publish(Mailbox().wire.request), NiuHandoffWriteStatus::IoFailure);
         EXPECT_EQ(transport.operations.size(), operation + 1);
-        if (operation < 4) EXPECT_EQ(transport.bytes[4], std::byte{0});
+        if (operation < 4) {
+            EXPECT_EQ(transport.bytes[4], std::byte{0});
+        }
     }
 }
 
@@ -2315,6 +2317,45 @@ TEST(NiuHandoffReceiverTest, RequiresCompleteControlTrafficAndDescriptorCoverage
         const auto result = mailbox.read();
         ASSERT_TRUE(result.observation);
         EXPECT_EQ(NiuHandoffReceiver::check(*result.observation, mailbox.expected()), NiuHandoffCheck::ControlMismatch);
+    }
+}
+
+TEST(NiuHandoffReceiverTest, BootReadyPartialGoCountAndStaleSequenceCannotSubstituteForClosedTraffic) {
+    // 1. BOOT_READY cannot satisfy an execution request even with valid header fields echoed.
+    {
+        Mailbox mailbox;
+        mailbox.wire.receipt.header.status = TT_NIU_HANDOFF_BOOT_READY;
+        const auto result = mailbox.read();
+        ASSERT_TRUE(result.observation);
+        EXPECT_EQ(NiuHandoffReceiver::check(*result.observation, mailbox.expected()), NiuHandoffCheck::NotExecution);
+    }
+
+    // 2. Partial completed_go_count must fail with GoMismatch.
+    {
+        Mailbox mailbox;
+        mailbox.wire.receipt.header.completed_go_count = 1;
+        const auto result = mailbox.read();
+        ASSERT_TRUE(result.observation);
+        EXPECT_EQ(NiuHandoffReceiver::check(*result.observation, mailbox.expected()), NiuHandoffCheck::GoMismatch);
+    }
+
+    // 3. Stale consumed_go_sequence must fail with GoMismatch.
+    {
+        Mailbox mailbox;
+        mailbox.wire.receipt.consumed_go_sequence = mailbox.wire.request.first_go_sequence;
+        const auto result = mailbox.read();
+        ASSERT_TRUE(result.observation);
+        EXPECT_EQ(NiuHandoffReceiver::check(*result.observation, mailbox.expected()), NiuHandoffCheck::GoMismatch);
+    }
+
+    // 4. Stale invocation identity or group_generation cannot alias a newer request.
+    for (unsigned field = 0; field != 2; ++field) {
+        Mailbox mailbox;
+        if (field == 0) ++mailbox.wire.request.invocation_id_lo;
+        else ++mailbox.wire.request.group_generation;
+        const auto result = mailbox.read();
+        ASSERT_TRUE(result.observation);
+        EXPECT_EQ(NiuHandoffReceiver::check(*result.observation, mailbox.expected()), NiuHandoffCheck::IdentityMismatch);
     }
 }
 

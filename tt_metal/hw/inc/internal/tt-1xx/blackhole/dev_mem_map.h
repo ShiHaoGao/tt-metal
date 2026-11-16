@@ -5,6 +5,7 @@
 #pragma once
 
 #include "hostdev/niu_handoff_layout.h"
+#include "hostdev/tensix_boot_state_layout.h"
 
 // This file contains the memory map for the tensix device
 //
@@ -69,12 +70,12 @@
 // and Program profiler; distribute the resident budget by that responsibility.
 // All five roles, their reset-PC values and firmware-derived kernel imports
 // must be rebuilt together when this software layout changes.
-#define MEM_TENSIX_FIRMWARE_SIZE 18944
-#define MEM_BRISC_FIRMWARE_SIZE 10944
+#define MEM_TENSIX_FIRMWARE_SIZE 23040
+#define MEM_BRISC_FIRMWARE_SIZE 13440
 #define MEM_NCRISC_FIRMWARE_SIZE 2240
-#define MEM_TRISC0_FIRMWARE_SIZE 2272
-#define MEM_TRISC1_FIRMWARE_SIZE 1216
-#define MEM_TRISC2_FIRMWARE_SIZE 2272
+#define MEM_TRISC0_FIRMWARE_SIZE 2816
+#define MEM_TRISC1_FIRMWARE_SIZE 1664
+#define MEM_TRISC2_FIRMWARE_SIZE 2880
 #if (MEM_BRISC_FIRMWARE_SIZE + MEM_NCRISC_FIRMWARE_SIZE + MEM_TRISC0_FIRMWARE_SIZE + \
      MEM_TRISC1_FIRMWARE_SIZE + MEM_TRISC2_FIRMWARE_SIZE) != MEM_TENSIX_FIRMWARE_SIZE
 #error "Tensix firmware code holes must preserve their complete L1 envelope"
@@ -218,6 +219,10 @@
 // Chip sizes must round up to nearest multiple of 4 to deal with uint32_t alignment for L1 to local copies.
 #define MEM_LOGICAL_TO_VIRTUAL_SCRATCH (MEM_BANK_TO_NOC_SCRATCH + MEM_BANK_TO_NOC_SIZE)
 #define MEM_LOGICAL_TO_VIRTUAL_SIZE ((20 + 12) * sizeof(uint8_t))
+#define MEM_TENSIX_BOOT_STATE_SCRATCH \
+    (((MEM_LOGICAL_TO_VIRTUAL_SCRATCH + MEM_LOGICAL_TO_VIRTUAL_SIZE + TT_TENSIX_BOOT_STATE_ALIGNMENT - 1) / \
+      TT_TENSIX_BOOT_STATE_ALIGNMENT) * TT_TENSIX_BOOT_STATE_ALIGNMENT)
+#define MEM_TENSIX_BOOT_STATE_SIZE TT_TENSIX_BOOT_STATE_L1_BYTES
 
 /////////////
 // Stack info

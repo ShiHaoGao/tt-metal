@@ -274,6 +274,15 @@ const DeviceBuildEnv& BuildEnvManager::get_device_build_env(ChipId device_id) {
     return device_id_to_build_env_[device_id];
 }
 
+const DeviceBuildEnv* BuildEnvManager::find_device_build_env(ChipId device_id) {
+    const std::lock_guard<std::mutex> lock(this->lock);
+    auto it = device_id_to_build_env_.find(device_id);
+    if (it == device_id_to_build_env_.end()) {
+        return nullptr;
+    }
+    return &it->second;
+}
+
 const JitBuildState& BuildEnvManager::get_firmware_build_state(
     ChipId device_id, uint32_t programmable_core, uint32_t processor_class, int processor_id) {
     // `processor_id` is indexed in the per-processor-type space (0..get_processor_types_count-1),

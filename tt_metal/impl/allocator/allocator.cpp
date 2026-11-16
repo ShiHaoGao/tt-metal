@@ -94,6 +94,11 @@ struct AllocatorImpl::L1AllocationPin::State {
             owner->releases_finished.notify_all();
         }
     }
+    bool live() const noexcept {
+        std::lock_guard lock(owner->mutex);
+        return counted && owner->allocator && !owner->withdrawing && buffer->is_allocated() &&
+               buffer->unique_id() == allocation_id && owner->pins.contains(buffer.get());
+    }
     std::shared_ptr<L1PinOwner> owner;
     std::shared_ptr<Buffer> buffer;
     std::shared_ptr<distributed::MeshBuffer> mesh_buffer;
@@ -105,7 +110,7 @@ struct AllocatorImpl::L1AllocationPin::State {
     bool counted = false;
 };
 
-AllocatorImpl::L1AllocationPin::L1AllocationPin(std::unique_ptr<State> state) : state_(std::move(state)) {}
+AllocatorImpl::L1AllocationPin::L1AllocationPin(std::shared_ptr<State> state) : state_(std::move(state)) {}
 AllocatorImpl::L1AllocationPin::L1AllocationPin(L1AllocationPin&&) noexcept = default;
 AllocatorImpl::L1AllocationPin& AllocatorImpl::L1AllocationPin::operator=(L1AllocationPin&&) noexcept = default;
 AllocatorImpl::L1AllocationPin::~L1AllocationPin() noexcept = default;
@@ -134,13 +139,55 @@ DeviceAddr AllocatorImpl::L1AllocationPin::end() const {
     return state_->end;
 }
 bool AllocatorImpl::L1AllocationPin::live() const noexcept {
-    if (!state_) {
-        return false;
+    return state_ && state_->live();
+}
+AllocatorImpl::L1AllocationPin::View AllocatorImpl::L1AllocationPin::view() const noexcept {
+    return View(state_);
+}
+
+AllocatorImpl::L1AllocationPin::Inspection::Inspection(std::shared_ptr<State> state) noexcept :
+    state_(std::move(state)) {}
+AllocatorImpl::L1AllocationPin::Inspection::Inspection(Inspection&&) noexcept = default;
+AllocatorImpl::L1AllocationPin::Inspection& AllocatorImpl::L1AllocationPin::Inspection::operator=(
+    Inspection&&) noexcept = default;
+AllocatorImpl::L1AllocationPin::Inspection::~Inspection() noexcept = default;
+const Buffer& AllocatorImpl::L1AllocationPin::Inspection::buffer() const {
+    TT_FATAL(state_, "L1 allocation pin inspection is moved-from");
+    return *state_->buffer;
+}
+size_t AllocatorImpl::L1AllocationPin::Inspection::allocation_id() const {
+    TT_FATAL(state_, "L1 allocation pin inspection is moved-from");
+    return state_->allocation_id;
+}
+IDevice* AllocatorImpl::L1AllocationPin::Inspection::device() const {
+    TT_FATAL(state_, "L1 allocation pin inspection is moved-from");
+    return state_->device;
+}
+CoreCoord AllocatorImpl::L1AllocationPin::Inspection::core() const {
+    TT_FATAL(state_, "L1 allocation pin inspection is moved-from");
+    return state_->core;
+}
+DeviceAddr AllocatorImpl::L1AllocationPin::Inspection::begin() const {
+    TT_FATAL(state_, "L1 allocation pin inspection is moved-from");
+    return state_->begin;
+}
+DeviceAddr AllocatorImpl::L1AllocationPin::Inspection::end() const {
+    TT_FATAL(state_, "L1 allocation pin inspection is moved-from");
+    return state_->end;
+}
+bool AllocatorImpl::L1AllocationPin::Inspection::live() const noexcept {
+    return state_ && state_->live();
+}
+
+AllocatorImpl::L1AllocationPin::View::View(std::weak_ptr<State> state) noexcept : state_(std::move(state)) {}
+std::optional<AllocatorImpl::L1AllocationPin::Inspection> AllocatorImpl::L1AllocationPin::View::inspect() const noexcept {
+    auto state = state_.lock();
+    if (!state || !state->live()) {
+        // live() has released the allocator lock before this temporary can
+        // destroy the final State and its original allocation owners.
+        return std::nullopt;
     }
-    std::lock_guard lock(state_->owner->mutex);
-    return state_->counted && state_->owner->allocator && !state_->owner->withdrawing &&
-           state_->buffer->is_allocated() &&
-           state_->buffer->unique_id() == state_->allocation_id && state_->owner->pins.contains(state_->buffer.get());
+    return Inspection(std::move(state));
 }
 
 AllocatorImpl::L1AllocationPin AllocatorImpl::pin_l1(
@@ -174,7 +221,7 @@ AllocatorImpl::L1AllocationPin AllocatorImpl::pin_l1(
     TT_FATAL(
         previous == l1_pin_owner_->pins.end() || previous->second != std::numeric_limits<size_t>::max(),
         "L1 allocation pin count is exhausted");
-    auto state = std::make_unique<L1AllocationPin::State>(
+    auto state = std::make_shared<L1AllocationPin::State>(
         l1_pin_owner_, buffer, core, base + region.offset, base + region.offset + region.size);
     // Every potentially throwing allocation precedes publication of the pin.
     auto count = l1_pin_owner_->pins.try_emplace(buffer.get(), 0).first;

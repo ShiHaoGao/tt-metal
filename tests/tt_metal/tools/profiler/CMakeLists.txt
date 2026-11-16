@@ -14,6 +14,11 @@ foreach(TEST_SRC ${PROFILER_TEST_SRCS})
     set(TEST_TARGET profiler_${TEST_NAME})
 
     add_executable(${TEST_TARGET} ${TEST_SRC})
+    if(TEST_NAME STREQUAL "test_full_buffer"
+       OR TEST_NAME STREQUAL "test_timestamped_events"
+       OR TEST_NAME STREQUAL "test_sync_events")
+        add_dependencies(${TEST_TARGET} hw_toolchain)
+    endif()
     target_link_libraries(${TEST_TARGET} PRIVATE tt_metal)
 
     target_include_directories(

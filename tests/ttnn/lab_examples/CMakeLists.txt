@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 add_executable(test_lab_eltwise_binary)
+add_dependencies(test_lab_eltwise_binary hw_toolchain)
 
 set_target_properties(
     test_lab_eltwise_binary
@@ -33,6 +34,7 @@ target_include_directories(
 tt_reuse_precompile_headers(test_lab_eltwise_binary TTNN::PCHLean)
 
 add_executable(test_lab_multicast)
+add_dependencies(test_lab_multicast hw_toolchain)
 
 set_target_properties(
     test_lab_multicast

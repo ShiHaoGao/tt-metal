@@ -1,9 +1,10 @@
 add_executable(test_get_programs_perf_data test_get_programs_perf_data.cpp)
+add_dependencies(test_get_programs_perf_data hw_toolchain)
 
 target_link_libraries(
     test_get_programs_perf_data
     PUBLIC
-        ttnn
+        Metalium::Metal
         test_common_libs
         Python3::Python
 )

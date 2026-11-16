@@ -31,9 +31,11 @@ TEST_F(PublishedDeploymentTest, PublishesEverySubordinateCompanionOnItsOwnProces
     PublicationInput input(config, hal);
     ASSERT_EQ(input.input.size(), config.firmware_processors().size() + 6);
     auto deployment = PublishedDeployment::admit(config, input.input);
-    for (const auto& image : input.input)
-        if (image.kind == PublishedImageKind::Dispatch)
+    for (const auto& image : input.input) {
+        if (image.kind == PublishedImageKind::Dispatch) {
             EXPECT_TRUE(std::ranges::equal(deployment.dispatch_image(image.dispatch_node, image.processor), image.bytes));
+        }
+    }
     input.input.pop_back();
     EXPECT_THROW(PublishedDeployment::admit(config, input.input), std::invalid_argument);
     input.input.push_back(input.input.back());

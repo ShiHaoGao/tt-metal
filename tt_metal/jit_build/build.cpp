@@ -524,8 +524,10 @@ JitBuildState::JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& 
     // Anything that is arch-specific should be added to HalJitBuildQueryInterface instead of here.
     if (build_config.core_type == HalProgrammableCoreType::TENSIX &&
         build_config.processor_class == HalProcessorClassType::COMPUTE) {
-        this->default_compile_opt_level_ = "O3";
-        this->default_linker_opt_level_ = "O3";
+        if (!build_config.is_fw) {
+            this->default_compile_opt_level_ = "O3";
+            this->default_linker_opt_level_ = "O3";
+        }
         this->includes_ += "-I" + env_.gpp_include_dir_ + " ";
         this->process_defines_at_compile_ = false;
     } else if (build_config.core_type == HalProgrammableCoreType::ACTIVE_ETH && build_config.is_cooperative) {

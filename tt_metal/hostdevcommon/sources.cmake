@@ -3,6 +3,8 @@ set(HOSTDEVCOMMON_JIT_API_HEADERS
     api/hostdev/niu_handoff_contract.h
     api/hostdev/niu_item_witness_contract.h
     api/hostdev/niu_handoff_layout.h
+    api/hostdev/tensix_boot_state_contract.h
+    api/hostdev/tensix_boot_state_layout.h
     api/hostdevcommon/common_values.hpp
     api/hostdevcommon/dispatch_telemetry_types.hpp
     api/hostdevcommon/dprint_common.h

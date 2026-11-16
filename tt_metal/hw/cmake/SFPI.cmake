@@ -35,11 +35,20 @@ if(TT_USE_SYSTEM_SFPI)
     add_custom_target(sfpi_toolchain DEPENDS "${_sfpi_checked}")
 else()
     if(SFPI_hash STREQUAL "")
-        message(FATAL_ERROR
-            "No pinned SFPI release for ${SFPI_arch} ${SFPI_dist}. "
-            "Use a supported host or explicitly provide the matching system SFPI "
-            "with TT_USE_SYSTEM_SFPI=ON; configure does not build SFPI from source."
+        # Native host consumers do not need a device compiler. Preserve a
+        # useful failure when an explicit JIT/publication consumer requests it.
+        # Register the byproduct so the build reaches this diagnostic instead
+        # of failing early with a missing-file/no-rule error for GPP_CMD.
+        add_custom_target(sfpi_toolchain
+            COMMAND "${CMAKE_COMMAND}" -E echo
+                "No pinned SFPI release for ${SFPI_arch} ${SFPI_dist}."
+                "Use a supported host or explicitly provide the matching"
+                "system SFPI with TT_USE_SYSTEM_SFPI=ON."
+            COMMAND "${CMAKE_COMMAND}" -E false
+            BYPRODUCTS "${GPP_CMD}"
+            VERBATIM
         )
+        return()
     endif()
     include(ExternalProject)
     ExternalProject_Add(

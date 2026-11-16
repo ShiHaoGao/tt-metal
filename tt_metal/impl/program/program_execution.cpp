@@ -6,6 +6,8 @@
 #include <array>
 #include <exception>
 #include <stdexcept>
+#include <tuple>
+#include <utility>
 #include "program_impl.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/device/device_impl.hpp"
@@ -36,6 +38,76 @@ void validate_managed_reload(const ProgramImpl& program) {
 }
 }  // namespace
 
+struct NativePayloadProgramSnapshot {
+    std::shared_ptr<ProgramImpl> program;
+    std::vector<std::vector<std::pair<KernelHandle, std::shared_ptr<Kernel>>>> kernels;
+    std::vector<std::vector<CoreCoord>> logical;
+};
+
+// The public request is accepted at the boundary only.  Once a projection is
+// created, it must not retain a Program wrapper: workloads can move/replace
+// that wrapper while the canonical ProgramImpl remains the identity owner.
+struct NativePayloadRow {
+    std::shared_ptr<ProgramImpl> program;
+    std::shared_ptr<Kernel> kernel;
+    experimental::TensixKernelRole role;
+    size_t window;
+    distributed::MeshCoordinate coordinate;
+    CoreCoord issuer;
+    std::array<uint32_t, 3> arguments;
+    AllocatorImpl::L1AllocationPin::View allocation;
+};
+
+struct NativePayloadPlacementSnapshot {
+    distributed::MeshCoordinateRange range;
+    std::shared_ptr<ProgramImpl> program;
+};
+
+struct NativePayloadWorkloadSnapshot {
+    distributed::MeshWorkloadImpl* workload = nullptr;
+    std::vector<NativePayloadPlacementSnapshot> placements;
+};
+
+struct ProgramExecution::NativePayloadProjection::Storage {
+    enum class PreparationMode : uint8_t { OuterNeedsInspect, NestedBorrowed };
+    distributed::MeshDevice* mesh = nullptr;
+    std::vector<NativePayloadRow> rows;
+    std::vector<NativePayloadProgramSnapshot> programs;
+    std::vector<NativePayloadWorkloadSnapshot> workloads;
+    // Non-owning pointer to the active outer preparation's inspection batch.
+    // No permanent strong Inspection is retained on the projection itself.
+    mutable const NativePayloadInspectionBatch::Storage* active_inspections = nullptr;
+
+    std::unique_ptr<NativePayloadInspectionBatch::Storage> inspect_outer() const;
+    PreparationMode begin_preparation_locked(ProgramPreparation& preparation) const;
+    void commit_outer_locked(
+        ProgramPreparation& preparation, const NativePayloadInspectionBatch::Storage& batch) const;
+    void detach_outer_locked(const NativePayloadInspectionBatch::Storage* batch) const noexcept;
+    void validate_issue_inspections(
+        std::span<const AllocatorImpl::L1AllocationPin::Inspection> inspections) const;
+    void validate_active_issue_locked() const;
+};
+
+struct ProgramExecution::NativePayloadInspectionBatch::Storage {
+    const NativePayloadProjection::Storage* owner = nullptr;
+    std::vector<AllocatorImpl::L1AllocationPin::Inspection> inspections;
+};
+
+ProgramExecution::NativePayloadInspectionBatch::NativePayloadInspectionBatch(
+    NativePayloadInspectionBatch&&) noexcept = default;
+ProgramExecution::NativePayloadInspectionBatch& ProgramExecution::NativePayloadInspectionBatch::operator=(
+    NativePayloadInspectionBatch&&) noexcept = default;
+ProgramExecution::NativePayloadInspectionBatch::~NativePayloadInspectionBatch() = default;
+ProgramExecution::NativePayloadInspectionBatch::NativePayloadInspectionBatch(std::unique_ptr<Storage> storage) :
+    storage_(std::move(storage)) {}
+
+ProgramExecution::NativePayloadProjection::NativePayloadProjection(NativePayloadProjection&&) noexcept = default;
+ProgramExecution::NativePayloadProjection& ProgramExecution::NativePayloadProjection::operator=(
+    NativePayloadProjection&&) noexcept = default;
+ProgramExecution::NativePayloadProjection::~NativePayloadProjection() = default;
+ProgramExecution::NativePayloadProjection::NativePayloadProjection(std::unique_ptr<Storage> storage) :
+    storage_(std::move(storage)) {}
+
 struct ProgramExecution::PayloadBindings::Storage {
     distributed::MeshDevice* mesh = nullptr;
     std::vector<distributed::MeshWorkloadImpl*> workloads;
@@ -50,6 +122,7 @@ ProgramExecution::PayloadBindings::PayloadBindings(std::unique_ptr<Storage> stor
 
 void ProgramExecution::release_payload_bindings() noexcept {
     payload_bindings.reset();
+    native_payload.reset();
 }
 
 namespace {
@@ -147,7 +220,303 @@ void validate_payload_rows(
     }
     if (seen != expected) throw std::runtime_error("Payload bindings do not cover every original image window");
 }
+
+struct NativePayloadCoverageKey {
+    const ProgramImpl* program;
+    const Kernel* kernel;
+    uint32_t x;
+    uint32_t y;
+    CoreCoord issuer;
+    uint8_t role;
+    size_t window;
+    auto tie() const { return std::tie(program, kernel, x, y, issuer, role, window); }
+    bool operator<(const NativePayloadCoverageKey& other) const { return tie() < other.tie(); }
+    bool operator==(const NativePayloadCoverageKey& other) const = default;
+};
+
+NativePayloadProgramSnapshot snapshot_native_program(const std::shared_ptr<ProgramImpl>& program) {
+    if (!program) throw std::runtime_error("Native payload program owner is null");
+    NativePayloadProgramSnapshot snapshot;
+    snapshot.program = program;
+    snapshot.logical = program->logical_cores();
+    snapshot.kernels.resize(snapshot.logical.size());
+    // logical_cores() is indexed by programmable-core type.  num_kernels() is
+    // a flat leaf count and must never be used as this index.
+    for (size_t index = 0; index != snapshot.kernels.size(); ++index) {
+        for (const auto& [handle, kernel] : program->get_kernels(index)) {
+            snapshot.kernels[index].emplace_back(handle, kernel);
+        }
+    }
+    return snapshot;
+}
+
+const NativePayloadProgramSnapshot* find_native_program_snapshot(
+    const ProgramExecution::NativePayloadProjection::Storage& storage, const ProgramImpl* program) {
+    for (const auto& snapshot : storage.programs)
+        if (snapshot.program.get() == program) return &snapshot;
+    return nullptr;
+}
+
+void validate_native_program_snapshot(
+    const NativePayloadProgramSnapshot& snapshot, ProgramImpl& current) {
+    if (&current != snapshot.program.get() || current.logical_cores() != snapshot.logical)
+        throw std::runtime_error("Native payload original Program inventory changed");
+    if (current.logical_cores().size() != snapshot.kernels.size())
+        throw std::runtime_error("Native payload programmable-core inventory changed");
+    for (size_t index = 0; index != snapshot.kernels.size(); ++index) {
+        const auto& current_kernels = current.get_kernels(index);
+        if (current_kernels.size() != snapshot.kernels[index].size())
+            throw std::runtime_error("Native payload kernel inventory changed");
+        for (const auto& [handle, kernel] : snapshot.kernels[index]) {
+            const auto found = current_kernels.find(handle);
+            if (found == current_kernels.end() || found->second != kernel)
+                throw std::runtime_error("Native payload kernel identity changed");
+        }
+    }
+}
+
+void validate_native_projection(
+    distributed::MeshDevice& mesh,
+    std::span<distributed::MeshWorkload* const> workloads,
+    const ProgramExecution::NativePayloadProjection::Storage& storage,
+    std::span<const AllocatorImpl::L1AllocationPin::Inspection> supplied = {}) {
+    if (storage.mesh != &mesh) throw std::runtime_error("Native payload projection belongs to another MeshDevice");
+    if (workloads.empty())
+        throw std::runtime_error("Native payload projection requires a workload");
+
+    std::set<const distributed::MeshWorkloadImpl*> workload_ids;
+    std::set<const ProgramImpl*> current_programs;
+    for (auto* workload : workloads) {
+        if (!workload) throw std::runtime_error("Native payload workload is null");
+        auto* owner = &workload->impl();
+        if (!workload_ids.insert(owner).second) throw std::runtime_error("Duplicate native payload workload owner");
+        const auto snapshot = std::find_if(
+            storage.workloads.begin(), storage.workloads.end(),
+            [&](const auto& candidate) { return candidate.workload == owner; });
+        if (snapshot == storage.workloads.end()) throw std::runtime_error("Native payload workload identity changed");
+        auto& current = workload->get_programs();
+        if (current.size() != snapshot->placements.size())
+            throw std::runtime_error("Native payload workload placement inventory changed");
+        for (const auto& placement : snapshot->placements) {
+            const auto found = current.find(placement.range);
+            if (found == current.end() || &found->second.impl() != placement.program.get())
+                throw std::runtime_error("Native payload workload Program placement changed");
+            current_programs.insert(placement.program.get());
+            const auto program = placement.program;
+            const auto program_snapshot = find_native_program_snapshot(storage, program.get());
+            if (!program_snapshot) throw std::runtime_error("Native payload Program snapshot is missing");
+            validate_native_program_snapshot(*program_snapshot, found->second.impl());
+        }
+    }
+    if (workload_ids.size() != storage.workloads.size())
+        throw std::runtime_error("Native payload workload collection changed");
+
+    std::set<NativePayloadCoverageKey> expected;
+    for (const auto& workload : storage.workloads) {
+        for (const auto& placement : workload.placements) {
+            const auto& program = *placement.program;
+            const auto* snapshot = find_native_program_snapshot(storage, &program);
+            if (!snapshot) throw std::runtime_error("Native payload Program snapshot is missing");
+            for (const auto& coordinate : placement.range) {
+                auto* device = mesh.impl().get_device(coordinate);
+                if (!device) continue;
+                for (size_t index = 0; index != snapshot->kernels.size(); ++index) {
+                    for (const auto& [_, kernel] : snapshot->kernels[index]) {
+                        auto* native = dynamic_cast<NativeElfKernel*>(kernel.get());
+                        if (!native) throw std::runtime_error("Native payload requires native kernels");
+                        for (const auto& image : native->native_images().images) {
+                            for (size_t window = 0; window != image.noc_windows().size(); ++window) {
+                                for (const auto& issuer : native->logical_cores()) {
+                                    expected.insert(NativePayloadCoverageKey{
+                                        &program, kernel.get(), coordinate[0], coordinate[1], issuer,
+                                        static_cast<uint8_t>(image.role()), window});
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    std::set<NativePayloadCoverageKey> seen;
+    for (size_t row_index = 0; row_index != storage.rows.size(); ++row_index) {
+        const auto& row = storage.rows[row_index];
+        if (!row.program || !row.kernel) throw std::runtime_error("Native payload row has a null owner");
+        const auto program = row.program;
+        const auto* snapshot = find_native_program_snapshot(storage, program.get());
+        if (!snapshot) throw std::runtime_error("Native payload row Program is not in the original workload");
+        validate_native_program_snapshot(*snapshot, *row.program);
+        const auto found_kernel = std::find_if(
+            snapshot->kernels.begin(), snapshot->kernels.end(), [&](const auto& kernels) {
+                return std::any_of(kernels.begin(), kernels.end(), [&](const auto& pair) {
+                    return pair.second.get() == row.kernel.get();
+                });
+            });
+        if (found_kernel == snapshot->kernels.end())
+            throw std::runtime_error("Native payload row kernel is not in the original Program");
+        auto* native = dynamic_cast<NativeElfKernel*>(row.kernel.get());
+        const auto* image = native ? find_payload_image(*native, row.role) : nullptr;
+        if (!image || row.window >= image->noc_windows().size())
+            throw std::runtime_error("Native payload image window is absent");
+        auto* device = mesh.impl().get_device(row.coordinate);
+        if (!device) throw std::runtime_error("Native payload coordinate has no actual Device");
+        bool placed = false;
+        for (const auto& workload : storage.workloads)
+            for (const auto& placement : workload.placements)
+                if (placement.program.get() == program.get() && placement.range.contains(row.coordinate)) placed = true;
+        if (!placed) throw std::runtime_error("Native payload coordinate is outside original placement");
+        if (!row.kernel->is_on_logical_core(row.issuer))
+            throw std::runtime_error("Native payload issuer is not an original kernel core");
+
+        std::optional<AllocatorImpl::L1AllocationPin::Inspection> temporary;
+        const AllocatorImpl::L1AllocationPin::Inspection* inspection = nullptr;
+        if (!supplied.empty()) {
+            if (supplied.size() != storage.rows.size())
+                throw std::runtime_error("Native payload inspection batch has incomplete coverage");
+            inspection = &supplied[row_index];
+        } else {
+            temporary = row.allocation.inspect();
+            if (!temporary) throw std::runtime_error("Native payload allocator pin is stale");
+            inspection = &*temporary;
+        }
+        if (!inspection->live()) throw std::runtime_error("Native payload allocator pin is stale");
+        if (inspection->device() != device) throw std::runtime_error("Native payload pin belongs to another Device");
+        const auto& window = image->noc_windows()[row.window];
+        const uint64_t base = row.arguments[2];
+        if (window.base_alignment == 0 || base % window.base_alignment || base + window.relative_begin < base ||
+            base + window.relative_end < base || base + window.relative_begin < inspection->begin() ||
+            base + window.relative_end > inspection->end())
+            throw std::runtime_error("Native payload window exceeds exact allocation child or alignment");
+        if (window.addressing == TT_NATIVE_NOC_WINDOW_RUNTIME_ENDPOINT) {
+            const auto expected_endpoint = device->virtual_noc0_coordinate(
+                0, device->worker_core_from_logical_core(inspection->core()));
+            if (row.arguments[0] != expected_endpoint.x || row.arguments[1] != expected_endpoint.y)
+                throw std::runtime_error("Native payload tuple endpoint differs from original allocation home");
+        } else if (window.addressing == TT_NATIVE_NOC_WINDOW_ISSUER_LOCAL && inspection->core() != row.issuer) {
+            throw std::runtime_error("Native payload IssuerLocal window requires issuer-local allocation home");
+        }
+        NativePayloadCoverageKey key{
+            program.get(), row.kernel.get(), row.coordinate[0], row.coordinate[1], row.issuer,
+            static_cast<uint8_t>(row.role), row.window};
+        if (!seen.insert(key).second) throw std::runtime_error("Duplicate native payload window binding");
+    }
+    if (seen != expected) throw std::runtime_error("Native payload projection does not cover every image window");
+}
 }  // namespace
+
+std::unique_ptr<ProgramExecution::NativePayloadInspectionBatch::Storage>
+ProgramExecution::NativePayloadProjection::Storage::inspect_outer() const {
+    auto batch = std::make_unique<NativePayloadInspectionBatch::Storage>();
+    batch->owner = this;
+    batch->inspections.reserve(rows.size());
+    for (const auto& row : rows) {
+        auto inspection = row.allocation.inspect();
+        if (!inspection || !inspection->live()) {
+            throw std::runtime_error("Native payload allocator pin is stale");
+        }
+        batch->inspections.push_back(std::move(*inspection));
+    }
+    return batch;
+}
+
+ProgramExecution::NativePayloadProjection::Storage::PreparationMode
+ProgramExecution::NativePayloadProjection::Storage::begin_preparation_locked(
+    ProgramPreparation& preparation) const {
+    if (preparation.cancelled()) {
+        throw std::runtime_error("Managed invocation preparation was cancelled");
+    }
+    if (preparation.owned()) {
+        if (!active_inspections || active_inspections->owner != this ||
+            active_inspections->inspections.size() != rows.size()) {
+            throw std::runtime_error("Managed nested preparation lost its outer payload inspection batch");
+        }
+        if (!preparation.acquire()) {
+            throw std::runtime_error("Managed nested preparation exceeded depth limit");
+        }
+        return PreparationMode::NestedBorrowed;
+    }
+    if (preparation.occupied() || active_inspections != nullptr) {
+        throw std::runtime_error("Managed invocation already has another host preparation owner");
+    }
+    return PreparationMode::OuterNeedsInspect;
+}
+
+void ProgramExecution::NativePayloadProjection::Storage::commit_outer_locked(
+    ProgramPreparation& preparation,
+    const NativePayloadInspectionBatch::Storage& batch) const {
+    if (batch.owner != this || batch.inspections.size() != rows.size()) {
+        throw std::runtime_error("Native payload inspection batch belongs to another projection");
+    }
+    for (const auto& inspection : batch.inspections) {
+        if (!inspection.live()) {
+            throw std::runtime_error("Native payload allocator pin is stale");
+        }
+    }
+    if (preparation.cancelled() || preparation.occupied() || active_inspections != nullptr ||
+        !preparation.acquire()) {
+        throw std::runtime_error("Managed invocation already has another host preparation owner");
+    }
+    active_inspections = &batch;
+}
+
+void ProgramExecution::NativePayloadProjection::Storage::detach_outer_locked(
+    const NativePayloadInspectionBatch::Storage* batch) const noexcept {
+    if (active_inspections == batch) {
+        active_inspections = nullptr;
+    }
+}
+
+void ProgramExecution::NativePayloadProjection::Storage::validate_issue_inspections(
+    std::span<const AllocatorImpl::L1AllocationPin::Inspection> inspections) const {
+    if (inspections.size() != rows.size()) {
+        throw std::runtime_error("Managed issue native payload inspection batch has incomplete coverage");
+    }
+    for (const auto& snapshot : programs) {
+        if (!snapshot.program) {
+            throw std::runtime_error("Managed issue lost its original Program owner");
+        }
+        validate_native_program_snapshot(snapshot, *snapshot.program);
+    }
+    for (size_t index = 0; index != rows.size(); ++index) {
+        const auto& row = rows[index];
+        const auto& inspection = inspections[index];
+        if (!row.program || !row.kernel || !inspection.live()) {
+            throw std::runtime_error("Managed issue lost its original native payload allocation");
+        }
+        if (!row.kernel->is_on_logical_core(row.issuer)) {
+            throw std::runtime_error("Managed issue lost its original native payload issuer");
+        }
+        const auto* native = dynamic_cast<const NativeElfKernel*>(row.kernel.get());
+        const auto* image = native ? find_payload_image(*native, row.role) : nullptr;
+        if (!image || row.window >= image->noc_windows().size()) {
+            throw std::runtime_error("Managed issue lost its original native payload image window");
+        }
+        const auto& window = image->noc_windows()[row.window];
+        const uint64_t base = row.arguments[2];
+        if (window.base_alignment == 0 || base % window.base_alignment ||
+            base + window.relative_begin < base || base + window.relative_end < base ||
+            base + window.relative_begin < inspection.begin() ||
+            base + window.relative_end > inspection.end()) {
+            throw std::runtime_error("Managed issue native payload window exceeds exact allocation child");
+        }
+        const auto offset = window.abi_word_offset;
+        const auto& args = row.kernel->runtime_args(row.issuer);
+        if (offset + 3 > args.size()) {
+            throw std::runtime_error("Managed issue runtime args lost the native payload tuple");
+        }
+        if (!std::equal(row.arguments.begin(), row.arguments.end(), args.begin() + offset)) {
+            throw std::runtime_error("Managed issue runtime args differ from the native payload projection tuple");
+        }
+    }
+}
+
+void ProgramExecution::NativePayloadProjection::Storage::validate_active_issue_locked() const {
+    if (!active_inspections || active_inspections->owner != this) {
+        throw std::runtime_error("Managed issue has no active outer native payload inspection batch");
+    }
+    validate_issue_inspections(active_inspections->inspections);
+}
 
 ProgramExecution::PayloadBindings ProgramExecution::prepare_payload_bindings(
     distributed::MeshDevice& mesh,
@@ -158,6 +527,139 @@ ProgramExecution::PayloadBindings ProgramExecution::prepare_payload_bindings(
     validate_payload_rows(mesh, workloads, requests, storage->workloads, storage->programs);
     storage->rows = std::move(requests);
     return PayloadBindings(std::move(storage));
+}
+
+ProgramExecution::NativePayloadInspectionBatch ProgramExecution::NativePayloadProjection::inspect() const {
+    if (!storage_) throw std::runtime_error("Native payload projection was moved-from");
+    return NativePayloadInspectionBatch(storage_->inspect_outer());
+}
+
+void ProgramExecution::NativePayloadProjection::validate(
+    distributed::MeshDevice& mesh,
+    std::span<distributed::MeshWorkload* const> workloads,
+    const NativePayloadInspectionBatch& batch) const {
+    if (!storage_) throw std::runtime_error("Native payload projection was moved-from");
+    if (!batch.storage_) throw std::runtime_error("Native payload inspection batch was moved-from");
+    if (batch.storage_->owner != storage_.get())
+        throw std::runtime_error("Native payload inspection batch belongs to another projection");
+    if (batch.storage_->inspections.size() != storage_->rows.size())
+        throw std::runtime_error("Native payload inspection batch has incomplete coverage");
+    for (const auto& inspection : batch.storage_->inspections)
+        if (!inspection.live()) throw std::runtime_error("Native payload inspection batch contains a stale pin");
+    // Revalidate all canonical inventory, placement, tuple and window facts,
+    // but deliberately do not call View::inspect(): the supplied batch is the
+    // only strong owner and must remain alive until the caller is outside SDK
+    // locks.
+    validate_native_projection(
+        mesh, workloads, *storage_,
+        std::span<const AllocatorImpl::L1AllocationPin::Inspection>(
+            batch.storage_->inspections.data(), batch.storage_->inspections.size()));
+}
+
+void ProgramExecution::NativePayloadProjection::validate_issue(
+    const NativePayloadInspectionBatch& batch) const {
+    if (!storage_) throw std::runtime_error("Native payload projection was moved-from");
+    if (!batch.storage_) throw std::runtime_error("Native payload inspection batch was moved-from");
+    if (batch.storage_->owner != storage_.get()) {
+        throw std::runtime_error("Native payload inspection batch belongs to another projection");
+    }
+    storage_->validate_issue_inspections(batch.storage_->inspections);
+}
+
+void ProgramExecution::NativePayloadProjection::validate_active_issue() const {
+    if (!storage_) throw std::runtime_error("Native payload projection was moved-from");
+    storage_->validate_active_issue_locked();
+}
+
+ProgramExecution::NativePayloadProjection::Scope::Scope(Scope&& other) noexcept :
+    projection_(std::exchange(other.projection_, nullptr)),
+    preparation_(std::exchange(other.preparation_, nullptr)),
+    lock_ops_(std::exchange(other.lock_ops_, LockOps{})),
+    borrowed_(std::exchange(other.borrowed_, false)),
+    inspections_(std::exchange(other.inspections_, std::nullopt)) {}
+
+ProgramExecution::NativePayloadProjection::Scope::~Scope() {
+    auto released_inspections = std::exchange(inspections_, std::nullopt);
+    if (!borrowed_ || !preparation_ || !lock_ops_.acquire || !lock_ops_.release) {
+        return;
+    }
+    struct ScopedLock {
+        LockOps ops;
+        explicit ScopedLock(LockOps ops) : ops(ops) { ops.acquire(ops.lock); }
+        ~ScopedLock() { ops.release(ops.lock); }
+    } guard(lock_ops_);
+    if (released_inspections && projection_) {
+        projection_->detach_outer_locked(released_inspections->storage_.get());
+    }
+    preparation_->release();
+}
+
+ProgramExecution::NativePayloadProjection::Scope ProgramExecution::NativePayloadProjection::prepare_impl(
+    ProgramPreparation& preparation, Scope::LockOps lock_ops) {
+    if (!storage_) throw std::runtime_error("Native payload projection was moved-from");
+    struct ScopedLock {
+        Scope::LockOps ops;
+        explicit ScopedLock(Scope::LockOps ops) : ops(ops) { ops.acquire(ops.lock); }
+        ~ScopedLock() { ops.release(ops.lock); }
+    };
+    {
+        ScopedLock guard(lock_ops);
+        if (storage_->begin_preparation_locked(preparation) ==
+            Storage::PreparationMode::NestedBorrowed) {
+            return Scope(storage_.get(), &preparation, lock_ops, std::nullopt);
+        }
+    }
+    // Acquire scoped native allocation inspections strictly outside lock.
+    NativePayloadInspectionBatch outer_batch(storage_->inspect_outer());
+    {
+        ScopedLock guard(lock_ops);
+        storage_->commit_outer_locked(preparation, *outer_batch.storage_);
+    }
+    return Scope(storage_.get(), &preparation, lock_ops, std::move(outer_batch));
+}
+
+ProgramExecution::NativePayloadProjection ProgramExecution::prepare_native_payload_projection(
+    distributed::MeshDevice& mesh,
+    std::span<distributed::MeshWorkload* const> workloads,
+    std::vector<NativePayloadRequest> requests) {
+    auto storage = std::make_unique<NativePayloadProjection::Storage>();
+    storage->mesh = &mesh;
+    storage->rows.reserve(requests.size());
+    for (auto& request : requests) {
+        if (!request.program || !request.kernel)
+            throw std::runtime_error("Native payload row has a null owner");
+        storage->rows.push_back(NativePayloadRow{
+            request.program->impl().shared_from_this(),
+            std::move(request.kernel),
+            request.role,
+            request.window,
+            request.coordinate,
+            request.issuer,
+            request.arguments,
+            request.allocation});
+    }
+    std::set<const distributed::MeshWorkloadImpl*> workload_ids;
+    std::set<const ProgramImpl*> program_ids;
+    for (auto* workload : workloads) {
+        if (!workload) throw std::runtime_error("Native payload workload is null");
+        auto* owner = &workload->impl();
+        if (!workload_ids.insert(owner).second)
+            throw std::runtime_error("Duplicate native payload workload owner");
+        NativePayloadWorkloadSnapshot workload_snapshot;
+        workload_snapshot.workload = owner;
+        for (auto& [range, program] : workload->get_programs()) {
+            auto canonical = program.impl().shared_from_this();
+            if (!program_ids.insert(canonical.get()).second)
+                throw std::runtime_error("Duplicate native payload Program owner");
+            workload_snapshot.placements.push_back({range, canonical});
+            storage->programs.push_back(snapshot_native_program(canonical));
+        }
+        if (workload_snapshot.placements.empty())
+            throw std::runtime_error("Native payload workload has no Program placement");
+        storage->workloads.push_back(std::move(workload_snapshot));
+    }
+    validate_native_projection(mesh, workloads, *storage);
+    return NativePayloadProjection(std::move(storage));
 }
 
 struct ProgramExecution::ManagedInvocation::ItemWitnessRound {
@@ -266,9 +768,12 @@ ProgramExecution::FailureScope::~FailureScope() {
 }
 
 ProgramExecution::Preparation::Preparation(Preparation&& other) noexcept :
-    execution_(std::move(other.execution_)), borrowed_(std::exchange(other.borrowed_, false)) {}
+    execution_(std::move(other.execution_)),
+    borrowed_(std::exchange(other.borrowed_, false)),
+    payload_inspections_(std::exchange(other.payload_inspections_, std::nullopt)) {}
 
 ProgramExecution::Preparation::~Preparation() {
+    auto released_inspections = std::exchange(payload_inspections_, std::nullopt);
     if (!execution_ || !borrowed_) {
         return;
     }
@@ -280,6 +785,9 @@ ProgramExecution::Preparation::~Preparation() {
     bool cancel_ready = false;
     {
         auto guard = admission->lock();
+        if (released_inspections && execution_->native_payload) {
+            execution_->native_payload->detach_outer_locked(released_inspections->storage_.get());
+        }
         execution_->preparation.release();
         cancel_ready = execution_->preparation.ready_to_cancel();
         if (!execution_->preparation.occupied() && execution_->state == State::Withdrawn &&
@@ -302,6 +810,7 @@ ProgramExecution::Preparation ProgramExecution::reserve_direct(Program& program,
     auto admission = execution->owner.lock();
     TT_FATAL(admission, "Managed NIU invocation context has closed");
     const auto cores = program_cores(program, std::array{&device});
+    const NativePayloadProjection::Storage* native_payload = nullptr;
     {
         auto guard = admission->lock();
         TT_FATAL(
@@ -310,9 +819,26 @@ ProgramExecution::Preparation ProgramExecution::reserve_direct(Program& program,
         // Revalidate in the same critical section that grants the borrow:
         // close, rebind or an intervening submission cannot authorize it.
         execution->validate_member_locked(*admission, guard, program, std::array{&device}, cores);
-        TT_FATAL(execution->preparation.acquire(), "Managed invocation already has another host preparation owner");
+        if (!execution->native_payload) {
+            TT_FATAL(execution->preparation.acquire(), "Managed invocation already has another host preparation owner");
+            return Preparation(std::move(execution), true);
+        }
+        if (execution->native_payload->begin_preparation_locked(execution->preparation) ==
+            NativePayloadProjection::Storage::PreparationMode::NestedBorrowed) {
+            return Preparation(std::move(execution), true);
+        }
+        native_payload = execution->native_payload.get();
     }
-    return Preparation(std::move(execution), true);
+    NativePayloadInspectionBatch outer_batch(native_payload->inspect_outer());
+    {
+        auto guard = admission->lock();
+        TT_FATAL(
+            execution->origin == Origin::Direct && execution->native_payload.get() == native_payload,
+            "Managed direct preparation changed its payload projection before borrowing");
+        execution->validate_member_locked(*admission, guard, program, std::array{&device}, cores);
+        native_payload->commit_outer_locked(execution->preparation, *outer_batch.storage_);
+    }
+    return Preparation(std::move(execution), true, std::move(outer_batch));
 }
 
 ProgramExecution::Preparation ProgramExecution::reserve_workload(
@@ -323,6 +849,7 @@ ProgramExecution::Preparation ProgramExecution::reserve_workload(
     }
     auto admission = execution->owner.lock();
     TT_FATAL(admission, "Managed workload preparation context has closed");
+    const NativePayloadProjection::Storage* native_payload = nullptr;
     {
         auto guard = admission->lock();
         execution->validate_group_locked(execution->group_key(workload));
@@ -330,9 +857,34 @@ ProgramExecution::Preparation ProgramExecution::reserve_workload(
         TT_FATAL(
             admission->validate_managed_locked(guard, *execution->token, execution->boots, error),
             "Managed workload preparation binding changed: {}", error);
-        TT_FATAL(execution->preparation.acquire(), "Managed invocation already has another host preparation owner");
+        if (!execution->native_payload) {
+            TT_FATAL(execution->preparation.acquire(), "Managed invocation already has another host preparation owner");
+            return Preparation(std::move(execution), true);
+        }
+        if (execution->native_payload->begin_preparation_locked(execution->preparation) ==
+            NativePayloadProjection::Storage::PreparationMode::NestedBorrowed) {
+            return Preparation(std::move(execution), true);
+        }
+        native_payload = execution->native_payload.get();
     }
-    return Preparation(std::move(execution), true);
+    NativePayloadInspectionBatch outer_batch(native_payload->inspect_outer());
+    auto revalidated = validate_workload(mesh, workload);
+    TT_FATAL(
+        revalidated == execution,
+        "Managed workload preparation owner changed before attaching payload inspections");
+    {
+        auto guard = admission->lock();
+        execution->validate_group_locked(execution->group_key(workload));
+        std::string error;
+        TT_FATAL(
+            admission->validate_managed_locked(guard, *execution->token, execution->boots, error),
+            "Managed workload preparation binding changed: {}", error);
+        TT_FATAL(
+            execution->native_payload.get() == native_payload,
+            "Managed workload preparation changed its payload projection");
+        native_payload->commit_outer_locked(execution->preparation, *outer_batch.storage_);
+    }
+    return Preparation(std::move(execution), true, std::move(outer_batch));
 }
 
 ProgramExecution::Cores ProgramExecution::program_cores(Program& program, std::span<IDevice* const> devices) {
@@ -538,17 +1090,23 @@ void ProgramExecution::validate_managed_traffic(
 }
 
 void ProgramExecution::validate_payload_issue_locked() const {
-    if (!payload_bindings) return;
-    for (const auto& row : payload_bindings->rows) {
-        auto* native = dynamic_cast<NativeElfKernel*>(row.kernel.get());
-        const auto* image = native ? find_payload_image(*native, row.role) : nullptr;
-        TT_FATAL(image && row.window < image->noc_windows().size(), "Managed issue lost its original payload image window");
-        const auto offset = image->noc_windows()[row.window].abi_word_offset;
-        auto& args = row.kernel->runtime_args(row.issuer);
-        TT_FATAL(offset + 3 <= args.size(), "Managed issue runtime args lost the original payload tuple");
-        TT_FATAL(
-            std::equal(row.arguments.begin(), row.arguments.end(), args.begin() + offset),
-            "Managed issue runtime args differ from the host payload binding tuple");
+    if (payload_bindings) {
+        for (const auto& row : payload_bindings->rows) {
+            auto* native = dynamic_cast<NativeElfKernel*>(row.kernel.get());
+            const auto* image = native ? find_payload_image(*native, row.role) : nullptr;
+            TT_FATAL(
+                image && row.window < image->noc_windows().size(),
+                "Managed issue lost its original payload image window");
+            const auto offset = image->noc_windows()[row.window].abi_word_offset;
+            auto& args = row.kernel->runtime_args(row.issuer);
+            TT_FATAL(offset + 3 <= args.size(), "Managed issue runtime args lost the original payload tuple");
+            TT_FATAL(
+                std::equal(row.arguments.begin(), row.arguments.end(), args.begin() + offset),
+                "Managed issue runtime args differ from the host payload binding tuple");
+        }
+    }
+    if (native_payload) {
+        native_payload->validate_active_issue_locked();
     }
 }
 
@@ -576,20 +1134,35 @@ std::unique_ptr<ProgramExecution::ManagedInvocation> ProgramExecution::acquire_m
 
 std::unique_ptr<ProgramExecution::ManagedInvocation> ProgramExecution::acquire_managed(
     distributed::MeshDevice& mesh, std::span<distributed::MeshWorkload* const> workloads) {
-    return acquire_managed(mesh, workloads, static_cast<PayloadBindings*>(nullptr));
+    return acquire_managed(mesh, workloads, static_cast<PayloadBindings*>(nullptr), {});
 }
 
 std::unique_ptr<ProgramExecution::ManagedInvocation> ProgramExecution::acquire_managed(
     distributed::MeshDevice& mesh,
     std::span<distributed::MeshWorkload* const> workloads,
     PayloadBindings&& bindings) {
-    return acquire_managed(mesh, workloads, &bindings);
+    return acquire_managed(mesh, workloads, &bindings, {});
 }
 
 std::unique_ptr<ProgramExecution::ManagedInvocation> ProgramExecution::acquire_managed(
     distributed::MeshDevice& mesh,
     std::span<distributed::MeshWorkload* const> workloads,
-    PayloadBindings* payload_bindings) {
+    NativePayloadProjection&& projection,
+    NativePayloadInspectionBatch&& batch) {
+    NativePayloadProjection owned_projection(std::move(projection));
+    NativePayloadInspectionBatch owned_batch(std::move(batch));
+    owned_projection.validate(mesh, workloads, owned_batch);
+    // Retain owned_batch across admission and release it here outside SDK locks
+    // instead of storing permanent strong Inspections on native_payload.
+    return acquire_managed(
+        mesh, workloads, static_cast<PayloadBindings*>(nullptr), std::move(owned_projection.storage_));
+}
+
+std::unique_ptr<ProgramExecution::ManagedInvocation> ProgramExecution::acquire_managed(
+    distributed::MeshDevice& mesh,
+    std::span<distributed::MeshWorkload* const> workloads,
+    PayloadBindings* payload_bindings,
+    std::unique_ptr<NativePayloadProjection::Storage> native_payload) {
     TT_FATAL(!workloads.empty(), "Managed invocation requires a nonempty workload collection");
     std::unique_ptr<PayloadBindings::Storage> payload;
     if (payload_bindings) {
@@ -664,7 +1237,7 @@ std::unique_ptr<ProgramExecution::ManagedInvocation> ProgramExecution::acquire_m
     }
     return acquire_managed(
         context, origin, std::move(cores), std::move(members), std::move(groups), &mesh,
-        std::move(retained_workloads), std::move(payload));
+        std::move(retained_workloads), std::move(payload), std::move(native_payload));
 }
 
 std::unique_ptr<ProgramExecution::ManagedInvocation> ProgramExecution::acquire_managed(
@@ -675,7 +1248,8 @@ std::unique_ptr<ProgramExecution::ManagedInvocation> ProgramExecution::acquire_m
     std::vector<Group> groups,
     distributed::MeshDevice* mesh,
     std::vector<std::shared_ptr<distributed::MeshWorkloadImpl>> workloads,
-    std::unique_ptr<PayloadBindings::Storage> payload) {
+    std::unique_ptr<PayloadBindings::Storage> payload,
+    std::unique_ptr<NativePayloadProjection::Storage> native_payload) {
     TT_FATAL(!members.empty() && !cores.empty(), "Managed NIU invocation requires a nonempty Worker footprint");
     // Validate every member and retained workload before consulting firmware or
     // reserving any physical selector. A malformed later group cannot publish
@@ -740,7 +1314,8 @@ std::unique_ptr<ProgramExecution::ManagedInvocation> ProgramExecution::acquire_m
     // Static algorithm eligibility and actual configured load-region bounds
     // precede reservation/publication. They do not prove NIU bootstrap or clean.
     auto endpoints = freeze_managed_endpoints(context, cores);
-    for (const auto& member : members) validate_managed_traffic(member, boots, endpoints, mesh, payload != nullptr);
+    for (const auto& member : members)
+        validate_managed_traffic(member, boots, endpoints, mesh, payload != nullptr || native_payload != nullptr);
     std::string error;
     auto allocation = context.niu_admission().acquire_managed(boots, requests, error);
     TT_FATAL(allocation, "Managed NIU invocation admission failed: {}", error);
@@ -756,6 +1331,7 @@ std::unique_ptr<ProgramExecution::ManagedInvocation> ProgramExecution::acquire_m
         execution->groups = std::move(groups);
         execution->retained_workloads = std::move(workloads);
         execution->payload_bindings = std::move(payload);
+        execution->native_payload = std::move(native_payload);
         for (const auto& member : execution->members) {
             execution->retained_programs.push_back(member.program.lock());
         }
@@ -913,7 +1489,8 @@ void ProgramExecution::validate_member_locked(
             TT_FATAL(
                 found != kernels.end() && found->second == kernel.lock(), "Managed Program kernel identity changed");
         }
-        validate_managed_traffic(member, boots, managed_endpoints, mesh_owner.lock().get(), payload_bindings != nullptr);
+        validate_managed_traffic(
+            member, boots, managed_endpoints, mesh_owner.lock().get(), payload_bindings != nullptr || native_payload != nullptr);
         TT_FATAL(leaves.at(key).state == State::Reserved, "Managed Program/device member was already submitted");
         validate_leaf_overlap_locked(key);
     }
@@ -2058,7 +2635,8 @@ ProgramExecution::Submission::Submission(
         execution.validate_payload_issue_locked();
         for (auto member : execution.groups.at(group->index).members)
             validate_managed_traffic(execution.members.at(member), execution.boots, execution.managed_endpoints,
-                                     execution.mesh_owner.lock().get(), execution.payload_bindings != nullptr);
+                                     execution.mesh_owner.lock().get(),
+                                     execution.payload_bindings != nullptr || execution.native_payload != nullptr);
         TT_FATAL(execution.preparation.owned(), "Managed issue requires its actual host preparation owner");
         if (execution.origin == Origin::Direct) {
             TT_FATAL(

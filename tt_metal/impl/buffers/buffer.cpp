@@ -509,6 +509,9 @@ BufferImpl::BufferImpl(
         !this->range_lockstep_allocation_ || buffer_type == BufferType::L1,
         "range_lockstep_allocation is only supported for L1 buffers, but this buffer is {}",
         enchantum::to_string(buffer_type));
+    TT_FATAL(
+        !this->per_core_allocation_ || !this->sub_device_id_.has_value(),
+        "per-core allocation with sub-device-scoped allocator is unsupported");
     if (this->sub_device_id_.has_value()) {
         validate_sub_device_id(this->sub_device_id_, this->device_, buffer_type, shard_spec_);
         this->sub_device_manager_id_ = this->device_->get_active_sub_device_manager_id();

@@ -87,6 +87,7 @@ public:
 
     // Getter functions for build envs/keys/states
     const DeviceBuildEnv& get_device_build_env(ChipId device_id);
+    const DeviceBuildEnv* find_device_build_env(ChipId device_id);
 
     // Helper functions to extract build states from the build env.
     const JitBuildState& get_firmware_build_state(

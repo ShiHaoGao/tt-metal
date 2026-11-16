@@ -10,6 +10,14 @@ endif()
 # tt-train source root for use by subdirectories
 set(TT_TRAIN_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR} CACHE INTERNAL "tt-train source root")
 
+# Keep generated training datasets in the active binary tree.  The parent
+# checkout may embed tt-train under an arbitrary source root; using
+# CMAKE_SOURCE_DIR here would write downloaded inputs into the parent source
+# tree and makes standalone/embedded configurations disagree about ownership.
+set(TT_TRAIN_DATA_DIR "${CMAKE_CURRENT_BINARY_DIR}/data" CACHE INTERNAL
+    "tt-train generated dataset directory")
+file(MAKE_DIRECTORY "${TT_TRAIN_DATA_DIR}")
+
 # Add cmake directory to module path for flatbuffers helper
 list(PREPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 

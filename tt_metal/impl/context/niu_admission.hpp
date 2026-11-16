@@ -29,6 +29,7 @@ namespace tt::tt_metal::distributed { class MeshWorkloadImpl; }
 namespace tt::tt_metal::detail {
 class ProgramExecution;
 class ProgramImpl;
+struct NativeFirmwarePublicationTestAccess;
 
 enum class NiuNoc : uint8_t { Noc0, Noc1 };
 
@@ -261,6 +262,7 @@ private:
     friend class RiscFirmwareInitializer;
     friend class dispatch_core_manager;
     friend class internal::ServiceCoreManagerImpl;
+    friend struct detail::NativeFirmwarePublicationTestAccess;
     Guard lock() { return Guard(*this); }
     void validate_guard(const Guard& guard) const;
     std::optional<Token> reserve_ordinary_locked(

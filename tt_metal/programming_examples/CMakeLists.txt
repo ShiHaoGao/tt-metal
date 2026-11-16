@@ -10,13 +10,10 @@ include(${PROJECT_SOURCE_DIR}/cmake/helper_functions.cmake)
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/programming_examples")
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/profiler)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/compiler_managed_l1_dataflow)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/pipeline_warmup_experiments)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/distributed)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/contributed)
 
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/add_2_integers_in_compute)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/add_2_integers_in_compute_two_dm_read)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/add_2_integers_in_riscv)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/eltwise_binary)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/eltwise_sfpu)
@@ -34,19 +31,34 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/sfpu_eltwise_chain)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/custom_sfpi_add)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/custom_sfpi_smoothstep)
 
+# A directly requested example target needs its JIT objects and linker scripts,
+# too; ordinary host SDK targets no longer build them as a side effect.
+function(add_example_jit_dependencies directory)
+    get_property(example_targets DIRECTORY "${directory}" PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(example_target IN LISTS example_targets)
+        get_target_property(example_type ${example_target} TYPE)
+        if(example_type STREQUAL "EXECUTABLE")
+            add_dependencies(${example_target} hw_toolchain)
+        endif()
+    endforeach()
+    get_property(example_directories DIRECTORY "${directory}" PROPERTY SUBDIRECTORIES)
+    foreach(example_directory IN LISTS example_directories)
+        add_example_jit_dependencies("${example_directory}")
+    endforeach()
+endfunction()
+add_example_jit_dependencies("${CMAKE_CURRENT_SOURCE_DIR}")
+
 add_custom_target(
     programming_examples
     DEPENDS
+        hw_toolchain
         profiler_examples
-        compiler_managed_l1_dataflow_examples
-        pipeline_warmup_experiments
         ${PROGRAMMING_EXAMPLES_TEST_TARGETS}
 )
 
 install(
     DIRECTORY
         add_2_integers_in_compute
-        add_2_integers_in_compute_two_dm_read
         add_2_integers_in_riscv
         eltwise_binary
         eltwise_sfpu
@@ -75,7 +87,6 @@ install(
 install(
     DIRECTORY
         add_2_integers_in_compute
-        add_2_integers_in_compute_two_dm_read
         add_2_integers_in_riscv
         eltwise_binary
         eltwise_sfpu
