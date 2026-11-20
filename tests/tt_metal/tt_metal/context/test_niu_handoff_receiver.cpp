@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #include "impl/context/niu_handoff_receiver.hpp"
+#include "hostdev/tensix_boot_state_contract.h"
+#include "internal/tt-1xx/wormhole/go_receipt.h"
 
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -1546,10 +1548,12 @@ TEST(NiuItemWitnessSeriesTest, EndZeroRequiresBothWireAndReceivedFrontiersToBeEm
     check_source_series_zero_frontier<NiuHandoffReceiver>();
 }
 
-class NiuHandoffClusterTransportTest : public ::testing::Test {
+class WorkerClusterTransportTest : public ::testing::Test {
 protected:
+    virtual tt::ARCH architecture() const { return tt::ARCH::BLACKHOLE; }
+
     void SetUp() override {
-        MetalEnvDescriptor descriptor(experimental::get_mock_cluster_desc_name(tt::ARCH::BLACKHOLE, 1).value());
+        MetalEnvDescriptor descriptor(experimental::get_mock_cluster_desc_name(architecture(), 1).value());
         descriptor.set_device_profiler_mode(DeviceProfilerMode::Disabled);
         environment = std::make_unique<MetalEnv>(std::move(descriptor));
         auto& implementation = MetalEnvAccessor(*environment).impl();
@@ -1563,6 +1567,27 @@ protected:
         const auto translated_coord = soc.translate_coord_to(
             physical, tt::CoordSystem::NOC0, tt::CoordSystem::TRANSLATED);
         translated = {translated_coord.x, translated_coord.y};
+    }
+
+    void TearDown() override {
+        cluster_read = {};
+        cluster_write = {};
+        cluster_barrier = {};
+        environment.reset();
+    }
+
+    std::unique_ptr<MetalEnv> environment;
+    const Cluster* cluster = nullptr;
+    const Hal* hal = nullptr;
+    ChipId chip = 0;
+    CoreCoord physical;
+    CoreCoord translated;
+};
+
+class NiuHandoffClusterTransportTest : public WorkerClusterTransportTest {
+protected:
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(WorkerClusterTransportTest::SetUp());
         base = hal->get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::NIU_HANDOFF);
         ASSERT_NE(base, 0u);
         ASSERT_EQ(hal->get_dev_size(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::NIU_HANDOFF),
@@ -1602,20 +1627,7 @@ protected:
         };
     }
 
-    void TearDown() override {
-        cluster_read = {};
-        cluster_write = {};
-        cluster_barrier = {};
-        environment.reset();
-    }
-
     NiuHandoffReadResult read() { return NiuHandoffReceiver::read(*cluster, *hal, chip, physical); }
-    std::unique_ptr<MetalEnv> environment;
-    const Cluster* cluster = nullptr;
-    const Hal* hal = nullptr;
-    ChipId chip = 0;
-    CoreCoord physical;
-    CoreCoord translated;
     uint64_t base = 0;
     Mailbox mailbox;
     using ReadCall = std::tuple<ChipId, size_t, size_t, uint64_t, uint32_t>;
@@ -1624,6 +1636,72 @@ protected:
     std::vector<std::pair<uint32_t, size_t>> writes;
     size_t barriers = 0;
 };
+
+class TensixBootTransportTest : public WorkerClusterTransportTest, public ::testing::WithParamInterface<tt::ARCH> {
+protected:
+    tt::ARCH architecture() const override { return GetParam(); }
+};
+
+class WormholeGoTransportTest : public NiuHandoffClusterTransportTest {
+protected:
+    tt::ARCH architecture() const override { return tt::ARCH::WORMHOLE_B0; }
+};
+
+TEST_F(WormholeGoTransportTest, ReceivesCommittedOriginalWorkerAndRejectsInFlightBoot) {
+    const auto observe = [](const volatile uint32_t& word) -> uint32_t { return word; };
+    const auto source = mailbox.wire.receipt;
+    ::wormhole::go_receipt::initialize(mailbox.wire, observe);
+    EXPECT_FALSE(read().observation);
+    ::wormhole::go_receipt::publish(mailbox.wire.receipt, source, observe);
+    const auto result = read();
+    ASSERT_TRUE(result.observation);
+    EXPECT_EQ(std::memcmp(&result.observation->wire().receipt, &source, sizeof(source)), 0);
+    EXPECT_EQ(calls.back(), (ReadCall{chip, translated.x, translated.y, base + sequence_offset, 4}));
+}
+
+TEST_P(TensixBootTransportTest, ReadsStableTensixResetFromOriginalWorkerAndSeparateRegion) {
+    constexpr uint64_t generation = 0x100000027ULL;
+    tt_tensix_boot_state_region region{};
+    region.control.abi_version = TT_TENSIX_BOOT_STATE_ABI_VERSION;
+    region.control.boot_generation_lo = uint32_t(generation);
+    region.control.boot_generation_hi = uint32_t(generation >> 32);
+    bool change_after_first = false;
+    unsigned reads = 0;
+    const auto boot_address = hal->get_dev_noc_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::TENSIX_BOOT_STATE);
+    ASSERT_NE(boot_address, hal->get_dev_noc_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::NIU_HANDOFF));
+    cluster_read = [&](const Cluster& actual, void* destination, uint32_t bytes, tt_cxy_pair core, uint64_t address) {
+        EXPECT_EQ(&actual, cluster);
+        EXPECT_EQ(core.chip, chip);
+        EXPECT_EQ(core.x, translated.x);
+        EXPECT_EQ(core.y, translated.y);
+        EXPECT_EQ(address, boot_address);
+        EXPECT_EQ(bytes, sizeof(region));
+        std::memcpy(destination, &region, sizeof(region));
+        if (++reads == 1 && change_after_first) region.trisc_drain_ack[1].seq += 2;
+    };
+    // The initializer publishes this generation before any peer has run.
+    EXPECT_FALSE(NiuHandoffReceiver::completed_tensix_reset(*cluster, *hal, chip, physical, generation));
+    EXPECT_EQ(reads, 1u);
+    const auto barrier = [] {};
+    tt::tensix_boot_state::wire::publish_command(region.control, TT_TENSIX_BOOT_CMD_RELEASE, generation, barrier);
+    for (auto& peer : region.trisc_drain_ack)
+        tt::tensix_boot_state::wire::publish_peer_ack(
+            peer, generation, TT_TENSIX_BOOT_DRAIN_PHASE_AFTER_INIT, true, true, barrier);
+    region.control.ready_flag = 1;
+    EXPECT_FALSE(NiuHandoffReceiver::completed_tensix_reset(*cluster, *hal, chip, physical, generation));
+    tt::tensix_boot_state::wire::publish_pack_ack(region.trisc2_pack_ack, generation, true, true, barrier);
+    reads = 0;
+    EXPECT_TRUE(NiuHandoffReceiver::completed_tensix_reset(*cluster, *hal, chip, physical, generation));
+    EXPECT_EQ(reads, 2u);
+    EXPECT_FALSE(NiuHandoffReceiver::completed_tensix_reset(*cluster, *hal, chip, physical, uint32_t(generation)));
+    change_after_first = true;
+    reads = 0;
+    EXPECT_FALSE(NiuHandoffReceiver::completed_tensix_reset(*cluster, *hal, chip, physical, generation));
+    EXPECT_EQ(reads, 2u);
+}
+
+INSTANTIATE_TEST_SUITE_P(WorkerArchitectures, TensixBootTransportTest,
+                         ::testing::Values(tt::ARCH::BLACKHOLE, tt::ARCH::WORMHOLE_B0));
 
 TEST_F(NiuHandoffClusterTransportTest, PublishesRequestToOriginalTranslatedWorkerWithOrderedWrites) {
     auto request = mailbox.wire.request;
@@ -1760,12 +1838,161 @@ Mailbox closed_mailbox(const NiuHandoffExpectedExecution& expected, uint32_t seq
     return mailbox;
 }
 
+TEST(NiuHandoffReceiverTest, IssuerLocalRetiresOnlyControlTrafficAndAllProcessors) {
+    auto expected = Mailbox{}.expected();
+    expected.request.traffic_contract = TT_NATIVE_TRAFFIC_ISSUER_LOCAL_V1;
+    expected.source_valid_noc_mask = 0;
+    RequestTransport transport;
+    EXPECT_EQ(transport.publish(expected.request), NiuHandoffWriteStatus::Published);
+    auto terminal = closed_mailbox(expected, 6);
+    auto check = [&] {
+        return NiuHandoffReceiver::check(*terminal.read().observation, expected);
+    };
+    EXPECT_EQ(check(), NiuHandoffCheck::Match);
+    terminal.wire.receipt.control_observed[1][0] = 1;
+    EXPECT_EQ(check(), NiuHandoffCheck::ControlMismatch);
+    terminal.wire.receipt.control_expected[1][0] = 1;
+    --terminal.wire.receipt.header.completed_processor_mask;
+    EXPECT_EQ(check(), NiuHandoffCheck::StageMismatch);
+    ++terminal.wire.receipt.header.completed_processor_mask;
+    terminal.wire.receipt.source_observed[0][1] = 1;
+    EXPECT_EQ(check(), NiuHandoffCheck::SourceMismatch);
+    terminal.wire.receipt.source_observed[0][1] = 0;
+    terminal.wire.receipt.header.source_valid_noc_mask = expected.source_valid_noc_mask = 3;
+    EXPECT_EQ(check(), NiuHandoffCheck::SourceMismatch);
+}
+
 template <class Journal, class Check>
 void check_handoff_journal(Check&& check) {
     if constexpr (requires { sizeof(Journal); }) {
         check.template operator()<Journal>();
     } else {
         ADD_FAILURE() << "SDK has no boot-owned retained Worker request journal";
+    }
+}
+
+TEST(NiuHandoffJournalTest, IssuerLocalRequiresOriginalContractAndRetiresPayloadWorkerState) {
+    const auto ready = initial_mailbox().read();
+    ASSERT_TRUE(ready.observation);
+    constexpr auto local = TT_NATIVE_TRAFFIC_ISSUER_LOCAL_V1;
+    NiuHandoffJournal journal;
+    EXPECT_FALSE(journal.prepare_request(*ready.observation, 19, 23, true, 0, UINT32_MAX));
+    const auto first = journal.prepare_request(*ready.observation, 19, 23, false, 0, local);
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->request.traffic_contract, local);
+    EXPECT_EQ(first->source_valid_noc_mask, 0u);
+    const auto first_done = closed_mailbox(*first, 6).read();
+    ASSERT_TRUE(first_done.observation);
+    EXPECT_FALSE(journal.prepare_request(*first_done.observation, 19, 24, true, TT_NATIVE_PACK_FRESH, local));
+    ASSERT_TRUE(journal.record_clean(*first_done.observation, *first, {1, 1}));
+    EXPECT_FALSE(journal.prepare_request(*first_done.observation, 19, 24, true, TT_NATIVE_PACK_FRESH,
+                                         TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1));
+    const auto second = journal.prepare_request(*first_done.observation, 19, 24, true, TT_NATIVE_PACK_FRESH, local);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second->request.first_go_sequence, 2u);
+    EXPECT_EQ(second->source_valid_noc_mask, 0u);
+    const auto second_done = closed_mailbox(*second, 10).read();
+    ASSERT_TRUE(second_done.observation);
+    ASSERT_TRUE(journal.record_clean(*second_done.observation, *second, {1, 1}));
+    EXPECT_EQ(journal.missing_worker_states(*second_done.observation, 19, 25, TT_NATIVE_PACK_FRESH, local), 0);
+    EXPECT_EQ(journal.missing_worker_states(*second_done.observation, 19, 25, TT_NATIVE_SRCA_ALIGNED, local),
+              TT_NATIVE_SRCA_ALIGNED);
+}
+
+TEST(NiuHandoffJournalTest, NormalBootDoesNotEstablishEmptyFlagStack) {
+    auto ready = initial_mailbox().read();
+    ASSERT_TRUE(ready.observation);
+    NiuHandoffJournal worker;
+    EXPECT_FALSE(worker.prepare_request(*ready.observation, 19, 23, true, TT_NATIVE_FLAG_STACK_EMPTY));
+    const auto ordinary = worker.prepare_request(*ready.observation, 19, 23, true, TT_NATIVE_SRCA_ALIGNED);
+    ASSERT_TRUE(ordinary);
+    auto done = closed_mailbox(*ordinary, 6).read();
+    ASSERT_TRUE(done.observation);
+    EXPECT_FALSE(worker.missing_worker_states(*done.observation, 19, 24, TT_NATIVE_FLAG_STACK_EMPTY));
+    ASSERT_TRUE(worker.record_clean(*done.observation, *ordinary, {1, 1}));
+    EXPECT_FALSE(worker.missing_worker_states(*ready.observation, 19, 24, TT_NATIVE_FLAG_STACK_EMPTY));
+    EXPECT_FALSE(worker.missing_worker_states(*done.observation, 19, 23, TT_NATIVE_FLAG_STACK_EMPTY));
+    EXPECT_FALSE(worker.missing_worker_states(*done.observation, 18, 24, TT_NATIVE_FLAG_STACK_EMPTY));
+    EXPECT_EQ(worker.missing_worker_states(*done.observation, 19, 24, TT_NATIVE_SRCA_ALIGNED), 0);
+    EXPECT_EQ(worker.missing_worker_states(*done.observation, 19, 24, TT_NATIVE_FLAG_STACK_EMPTY),
+              TT_NATIVE_FLAG_STACK_EMPTY);
+    EXPECT_FALSE(worker.prepare_request(*done.observation, 19, 24, true, TT_NATIVE_FLAG_STACK_EMPTY));
+}
+
+TEST(NiuHandoffJournalTest, AdmissionSeparatesMissingStatesFromInvalidPredecessorsWithoutPreparingTheJournal) {
+    const auto ready = initial_mailbox().read();
+    ASSERT_TRUE(ready.observation);
+    NiuHandoffJournal worker;
+    const uint8_t required = TT_NATIVE_PACK_FRESH | TT_NATIVE_FLAG_STACK_EMPTY;
+    EXPECT_EQ(worker.missing_worker_states(*ready.observation, 19, 23, required), TT_NATIVE_FLAG_STACK_EMPTY);
+    EXPECT_FALSE(worker.missing_worker_states(*ready.observation, 0, 23, required));
+    EXPECT_TRUE(worker.initial());
+    worker.invalidate_worker_state();
+    EXPECT_EQ(worker.missing_worker_states(*ready.observation, 19, 23, required), required);
+    worker.quarantine();
+    EXPECT_FALSE(worker.missing_worker_states(*ready.observation, 19, 23, required));
+}
+
+TEST(NiuHandoffJournalTest, SourceBankEntryFollowsItsOwnCleanWorkerAcrossWarmAndEmptyGo) {
+    auto ready = initial_mailbox().read();
+    ASSERT_TRUE(ready.observation);
+    NiuHandoffJournal worker;
+    const auto first = worker.prepare_request(*ready.observation, 19, 23, true, TT_NATIVE_SRCA_ALIGNED);
+    ASSERT_TRUE(first);
+    auto first_done = closed_mailbox(*first, 6).read();
+    ASSERT_TRUE(first_done.observation);
+    EXPECT_FALSE(worker.prepare_request(*first_done.observation, 19, 24, true, TT_NATIVE_SRCA_ALIGNED));
+    ASSERT_TRUE(worker.record_clean(*first_done.observation, *first, {1, 1}));
+    const auto empty = worker.prepare_request(*first_done.observation, 19, 24, false, 0);
+    ASSERT_TRUE(empty);
+    auto empty_done = closed_mailbox(*empty, 10).read();
+    ASSERT_TRUE(empty_done.observation);
+    ASSERT_TRUE(worker.record_clean(*empty_done.observation, *empty, {1, 1}));
+    auto other_worker = worker;
+    auto ordinary_worker = worker;
+    const auto second = worker.prepare_request(*empty_done.observation, 19, 25, true, TT_NATIVE_SRCA_ALIGNED);
+    ASSERT_TRUE(second);
+    ordinary_worker.invalidate_worker_state();
+    EXPECT_FALSE(ordinary_worker.prepare_request(*empty_done.observation, 19, 25, true, TT_NATIVE_SRCA_ALIGNED));
+    const auto foreign = other_worker.prepare_request(*empty_done.observation, 19, 25, true, 0);
+    ASSERT_TRUE(foreign);
+    auto foreign_done = closed_mailbox(*foreign, 14).read();
+    ASSERT_TRUE(foreign_done.observation);
+    ASSERT_TRUE(other_worker.record_clean(*foreign_done.observation, *foreign, {1, 1}));
+    EXPECT_FALSE(other_worker.prepare_request(*foreign_done.observation, 19, 26, true, TT_NATIVE_SRCA_ALIGNED));
+    worker.quarantine();
+    EXPECT_FALSE(worker.prepare_request(*empty_done.observation, 19, 26, true, TT_NATIVE_SRCA_ALIGNED));
+    NiuHandoffJournal ordinary_first;
+    ordinary_first.invalidate_worker_state();
+    EXPECT_FALSE(ordinary_first.prepare_request(*ready.observation, 19, 23, true, TT_NATIVE_SRCA_ALIGNED));
+}
+
+TEST(NiuHandoffJournalTest, PackAndSrcARequireIndependentLastAndBalancedEffects) {
+    auto boot = initial_mailbox().read();
+    ASSERT_TRUE(boot.observation);
+    for (uint8_t retained : {uint8_t(TT_NATIVE_PACK_FRESH), uint8_t(TT_NATIVE_SRCA_ALIGNED),
+                             uint8_t(TT_NATIVE_PACK_FRESH | TT_NATIVE_SRCA_ALIGNED)}) {
+        NiuHandoffJournal worker;
+        auto first = worker.prepare_request(*boot.observation, 19, 23, true, retained);
+        ASSERT_TRUE(first);
+        auto done = closed_mailbox(*first, 6).read();
+        ASSERT_TRUE(done.observation);
+        ASSERT_FALSE(worker.prepare_request(*done.observation, 19, 24, true, retained));
+        ASSERT_TRUE(worker.record_clean(*done.observation, *first, {1, 1}));
+        auto empty = worker.prepare_request(*done.observation, 19, 24, false);
+        ASSERT_TRUE(empty);
+        auto empty_done = closed_mailbox(*empty, 10).read();
+        ASSERT_TRUE(empty_done.observation);
+        ASSERT_TRUE(worker.record_clean(*empty_done.observation, *empty, {1, 1}));
+        for (uint8_t next : {uint8_t(TT_NATIVE_PACK_FRESH), uint8_t(TT_NATIVE_SRCA_ALIGNED),
+                             uint8_t(TT_NATIVE_PACK_FRESH | TT_NATIVE_SRCA_ALIGNED)}) {
+            auto successor = worker;
+            EXPECT_EQ(successor.prepare_request(*empty_done.observation, 19, 25, true, next).has_value(),
+                      (next & retained) == next);
+            successor = worker;
+            successor.invalidate_worker_state();
+            EXPECT_FALSE(successor.prepare_request(*empty_done.observation, 19, 25, true, next));
+        }
     }
 }
 
@@ -2228,7 +2455,7 @@ TEST(NiuHandoffReceiverTest, RejectsInvalidOrOverflowingRequestBeforeComparingRe
             case 8: request.required_processor_mask = 15; break;
             case 9: request.reserved1 = 1; break;
             case 10: ++request.abi_version; break;
-            case 11: ++request.traffic_contract; break;
+            case 11: request.traffic_contract = UINT32_MAX; break;
             case 12: request.first_go_sequence = 0; break;
             case 13: request.selector_mask_noc0 = 0x7fff; break;
         }

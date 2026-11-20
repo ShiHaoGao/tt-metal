@@ -109,6 +109,13 @@ private:
     const size_t size_segregated_count;                          // Number of size classes
     std::vector<std::vector<size_t>> free_blocks_segregated_by_size_;
 
+    // Every metadata slot can become a free-list entry during reclamation.
+    // Capacity is prepared before publishing a split, so deallocate never grows
+    // a metadata/free-bin vector. Only geometric capacity growth visits all bins.
+    size_t prepared_metadata_capacity_ = 0;
+    void prepare_metadata(size_t additional_blocks);
+    void prepare_allocation(size_t block_index, DeviceAddr alloc_size, size_t offset);
+
     // internal functions
     // Given a block index, mark a chunk (from block start + offset to block start + offset + alloc_size) as allocated
     // Unused space is split into a new free block and retuened to the free list and the segregated list

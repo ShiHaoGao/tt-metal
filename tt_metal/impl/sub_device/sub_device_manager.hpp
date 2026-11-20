@@ -17,6 +17,7 @@
 
 #include "allocator.hpp"
 #include "impl/allocator/persistent_l1_arena.hpp"
+#include "impl/sub_device/sub_device_l1_scope.hpp"
 #include "hal_types.hpp"
 #include "sub_device.hpp"
 #include "sub_device_types.hpp"
@@ -45,6 +46,7 @@ public:
     SubDeviceManager& operator=(SubDeviceManager&& other) noexcept = default;
 
     ~SubDeviceManager();
+    void withdraw_allocations() noexcept;
 
     SubDeviceManagerId id() const;
 
@@ -60,7 +62,9 @@ public:
 
     const std::unique_ptr<AllocatorImpl>& allocator(SubDeviceId sub_device_id) const;
     std::unique_ptr<AllocatorImpl>& sub_device_allocator(SubDeviceId sub_device_id);
-    const std::vector<std::unique_ptr<AllocatorImpl>>& allocators() const { return sub_device_allocators_; }
+    std::vector<AllocatorImpl*> allocation_owners(std::optional<SubDeviceId> subdevice = std::nullopt) const;
+    SubDeviceL1Scope l1_scope(SubDeviceId subdevice, const IDevice& physical) const;
+    void set_scopes_active(bool active) noexcept;
 
     std::shared_ptr<distributed::MeshTraceBuffer>& create_trace(const distributed::MeshTraceId& trace_id);
     void release_trace(const distributed::MeshTraceId& trace_id);
@@ -82,6 +86,7 @@ private:
     void populate_sub_device_ids();
     void populate_num_cores();
     void populate_sub_allocators();
+    void populate_physical_l1_scopes();
     void populate_noc_data();
 
     static std::atomic<uint64_t> next_sub_device_manager_id_;
@@ -102,6 +107,13 @@ private:
     // Empty when local_l1_size_ == 0. Destructors unseal even during MeshDevice
     // tracker teardown, when device_->allocator_impl() is no longer usable.
     std::vector<PersistentL1Arena::Seal> persistent_l1_seals_;
+    struct PhysicalL1Scope {
+        IDevice* physical;
+        SubDeviceId subdevice;
+        std::unique_ptr<AllocatorImpl> allocator;
+        SubDeviceL1Scope scope;
+    };
+    std::vector<PhysicalL1Scope> physical_l1_scopes_;
 
     std::array<uint32_t, NumHalProgrammableCoreTypes> num_cores_{};
 

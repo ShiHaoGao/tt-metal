@@ -120,6 +120,11 @@ public:
 
     void deallocate_buffer(
         DeviceAddr address, AllocatorDependencies::AllocatorID allocator_id = AllocatorDependencies::AllocatorID{0});
+    // Exact reservation extent from the owning algorithm, without dependency
+    // unions, page-geometry reconstruction or cache allocation. Caller locks.
+    std::optional<DeviceAddr> allocation_size(
+        DeviceAddr address, AllocatorDependencies::AllocatorID allocator_id) const;
+
     void deallocate_all();
 
     void clear();
@@ -152,10 +157,15 @@ public:
     DeviceAddr get_allocation_high_water_mark() const;
     DeviceAddr get_deletion_high_water_mark() const;
 
-    // Cross-allocator mirroring: mark a region as allocated/deallocated in a specific sub-allocator.
-    // Used to mirror lockstep allocations from the mesh-level allocator into per-device allocators.
-    void mark_allocated(AllocatorDependencies::AllocatorID allocator_id, DeviceAddr address, DeviceAddr size);
-    void mark_deallocated(AllocatorDependencies::AllocatorID allocator_id, DeviceAddr address);
+    // Absolute active aperture, including bottom-up shrink. Reporting can
+    // subtract typed external occupancy without inferring authority from text.
+    std::pair<DeviceAddr, DeviceAddr> allocation_bounds(
+        AllocatorDependencies::AllocatorID allocator_id = AllocatorDependencies::AllocatorID{0}) const;
+
+    // Normalized half-open ranges owned by the named allocator only. Caller
+    // serializes access; no dependent ranges or snapshot metadata are copied.
+    std::vector<std::pair<DeviceAddr, DeviceAddr>> allocated_ranges(
+        AllocatorDependencies::AllocatorID allocator_id = AllocatorDependencies::AllocatorID{0}) const;
 
     // AllocatorState Methods
     // Extracts the state of the given allocator.
@@ -186,6 +196,7 @@ private:
     // banks using only bank_id. Set to 0 for cores/nodes with only 1 bank.
     std::unordered_map<uint32_t, int64_t> bank_id_to_bank_offset_;
 
+    DeviceAddr allocation_end_{};
     DeviceAddr interleaved_address_limit_{};
     uint32_t alignment_bytes_{};
 

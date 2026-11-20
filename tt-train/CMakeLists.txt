@@ -38,6 +38,24 @@ include(CTest)
 enable_testing()
 add_subdirectory(tests)
 
+# These example entrypoints create a mesh device and dispatch training work.
+# Keep their resource requirement on final targets; rng_simd and reusable
+# ttml/PCH libraries remain outside this explicitly reviewed set.
+foreach(_tt_train_device_example
+    linear_regression
+    linear_regression_ddp
+    linear_regression_tp_dp
+    sample_app
+    mnist_mlp
+    graph_capture
+    nano_gpt
+    llama_inference
+    nano_gpt_aggregator
+    nano_gpt_optimizer
+)
+    add_dependencies(${_tt_train_device_example} hw_toolchain)
+endforeach()
+
 # Convenience target that covers all tt-train build artifacts
 add_custom_target(
     tt-train

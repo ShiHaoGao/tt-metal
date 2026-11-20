@@ -33,6 +33,19 @@ ll_api::memory::Loading decode_loading(uint8_t loading) {
     }
 }
 
+tt_native_architecture native_architecture(tt::ARCH architecture) {
+    switch (architecture) {
+        case tt::ARCH::BLACKHOLE: return TT_NATIVE_ARCH_BLACKHOLE;
+        case tt::ARCH::WORMHOLE_B0: return TT_NATIVE_ARCH_WORMHOLE;
+        default: throw std::invalid_argument("Native ELF requires a supported processor HAL architecture");
+    }
+}
+
+bool supports_traffic_contract(uint8_t architecture, uint32_t contract) {
+    return (architecture == TT_NATIVE_ARCH_BLACKHOLE && contract == TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1) ||
+           (architecture == TT_NATIVE_ARCH_WORMHOLE && contract == TT_NATIVE_TRAFFIC_ISSUER_LOCAL_V1);
+}
+
 tt_native_image_record read_contract(ll_api::ElfFile& elf, uint8_t kind) {
     const auto bytes = elf.GetMetadataSection(TT_NATIVE_IMAGE_SECTION);
     if (bytes.size() != sizeof(tt_native_image_record)) {
@@ -69,7 +82,7 @@ std::optional<tt_niu_handoff_record> read_niu_handoff(ll_api::ElfFile& elf, uint
     std::memcpy(&result, bytes.data(), sizeof(result));
     if (result.magic != TT_NIU_HANDOFF_MAGIC || result.version != TT_NIU_HANDOFF_VERSION ||
         result.record_bytes != sizeof(result) || result.role != role ||
-        result.architecture != TT_NATIVE_ARCH_BLACKHOLE || result.architecture != architecture ||
+        result.architecture != architecture ||
         result.noc_count != TT_NIU_HANDOFF_NOC_COUNT || result.selectors_per_noc != TT_NIU_HANDOFF_SELECTOR_COUNT ||
         result.layout_version != TT_NIU_HANDOFF_LAYOUT_VERSION || result.protocol != TT_NIU_HANDOFF_PROTOCOL ||
         result.l1_bytes != TT_NIU_HANDOFF_L1_BYTES || result.counter_bytes != TT_NIU_HANDOFF_COUNTER_BYTES ||
@@ -79,7 +92,7 @@ std::optional<tt_niu_handoff_record> read_niu_handoff(ll_api::ElfFile& elf, uint
         result.request_bytes != TT_NIU_HANDOFF_REQUEST_BYTES ||
         result.receipt_offset != TT_NIU_HANDOFF_RECEIPT_OFFSET ||
         result.receipt_bytes != TT_NIU_HANDOFF_RECEIPT_BYTES ||
-        result.traffic_contract != TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1) {
+        !supports_traffic_contract(architecture, result.traffic_contract)) {
         throw std::invalid_argument("unsupported NIU handoff capability");
     }
     const uint64_t region_end = uint64_t(result.l1_base) + result.l1_bytes;
@@ -90,6 +103,26 @@ std::optional<tt_niu_handoff_record> read_niu_handoff(ll_api::ElfFile& elf, uint
         throw std::invalid_argument("invalid NIU handoff address ranges");
     }
     return result;
+}
+
+std::optional<tt_native_srca_record> read_srca_contract(ll_api::ElfFile& elf, const tt_native_image_record& image) {
+    const auto bytes = elf.GetMetadataSection(TT_NATIVE_SRCA_SECTION, ll_api::ElfFile::MetadataSize::Nonempty);
+    if (bytes.empty()) return std::nullopt;
+    if (bytes.size() != sizeof(tt_native_srca_record))
+        throw std::invalid_argument("native worker-state declaration has the wrong size");
+    tt_native_srca_record record{};
+    std::memcpy(&record, bytes.data(), sizeof(record));
+    // A declaration records what a complete role group needs and preserves.
+    // The actual physical boot and original clean terminal own those states.
+    const uint8_t allowed = TT_NATIVE_FLAG_STACK_EMPTY | TT_NATIVE_PACK_FRESH |
+        (image.architecture == TT_NATIVE_ARCH_BLACKHOLE ? TT_NATIVE_SRCA_ALIGNED : 0);
+    if (record.magic != TT_NATIVE_SRCA_MAGIC || record.version != TT_NATIVE_SRCA_VERSION ||
+        record.record_bytes != sizeof(record) || record.role != image.role ||
+        record.architecture != image.architecture ||
+        !record.entry || (record.entry & ~allowed) || record.exit != record.entry ||
+        std::all_of(std::begin(record.group), std::end(record.group), [](uint8_t byte) { return byte == 0; }))
+        throw std::invalid_argument("unsupported native worker-state declaration");
+    return record;
 }
 
 struct NativeNocDeclaration {
@@ -128,15 +161,20 @@ std::optional<NativeNocDeclaration> read_noc_contract(ll_api::ElfFile& elf, uint
         {},
         {}};
     const auto& result = declaration.record;
+    const bool issuer_local = result.traffic_contract == TT_NATIVE_TRAFFIC_ISSUER_LOCAL_V1;
     if (result.magic != TT_NATIVE_NOC_MAGIC || result.version != TT_NATIVE_NOC_ABI_VERSION || result.role != role ||
-        result.architecture != TT_NATIVE_ARCH_BLACKHOLE || result.architecture != architecture || result.reserved ||
+        result.architecture != architecture || !supports_traffic_contract(architecture, result.traffic_contract) ||
+        result.reserved ||
         result.endpoint_count > TT_NATIVE_NOC_MAX_ENDPOINTS || result.window_count > TT_NATIVE_NOC_MAX_WINDOWS ||
         result.window_record_bytes != TT_NATIVE_NOC_WINDOW_BYTES ||
         (result.payload_contract != TT_NATIVE_NOC_PAYLOAD_UNCLASSIFIED &&
          result.payload_contract != TT_NATIVE_NOC_PAYLOAD_WORKER_L1_NONPOSTED) ||
-        result.traffic_contract != TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1 ||
         ((result.l1_begin != 0 || result.l1_end != 0) && (result.l1_begin == 0 || result.l1_begin >= result.l1_end))) {
         throw std::invalid_argument("unsupported native algorithm NoC contract");
+    }
+    if (issuer_local && (result.l1_begin || result.l1_end || result.endpoint_count ||
+                         result.payload_contract != TT_NATIVE_NOC_PAYLOAD_UNCLASSIFIED)) {
+        throw std::invalid_argument("unsupported issuer-local native algorithm NoC contract");
     }
     const size_t windows_offset =
         TT_NATIVE_NOC_HEADER_BYTES + size_t(result.endpoint_count) * sizeof(tt_native_noc_endpoint);
@@ -178,6 +216,7 @@ std::optional<NativeNocDeclaration> read_noc_contract(ll_api::ElfFile& elf, uint
             (window.addressing != TT_NATIVE_NOC_WINDOW_ISSUER_LOCAL &&
              window.addressing != TT_NATIVE_NOC_WINDOW_RUNTIME_ENDPOINT) ||
             window.noc_mask > 3 || (window.addressing == TT_NATIVE_NOC_WINDOW_RUNTIME_ENDPOINT && !window.noc_mask) ||
+            (issuer_local && (window.addressing != TT_NATIVE_NOC_WINDOW_ISSUER_LOCAL || window.noc_mask)) ||
             window.reserved) {
             throw std::invalid_argument("native algorithm has an invalid relative L1 window");
         }
@@ -253,6 +292,7 @@ struct FirmwareBundle::Impl {
 
 struct KernelElfImage::Impl {
     Image image;
+    std::optional<tt_native_srca_record> srca_contract;
     std::optional<NativeNocDeclaration> noc_contract;
     FirmwareBundle firmware;
     std::string label;
@@ -336,6 +376,7 @@ KernelElfImage KernelElfImage::from_bytes(
     elf.ReadImage(image.bytes, label);
     validate_executable(image.bytes, elf);
     image.contract = read_contract(elf, TT_NATIVE_IMAGE_KERNEL);
+    owner->srca_contract = read_srca_contract(elf, image.contract);
     owner->noc_contract = read_noc_contract(elf, image.contract.role, image.contract.architecture);
     const auto role = static_cast<TensixKernelRole>(image.contract.role);
     const auto& available = firmware.contract(role);
@@ -381,6 +422,26 @@ KernelElfImage KernelElfImage::from_bytes(
 TensixKernelRole KernelElfImage::role() const { return static_cast<TensixKernelRole>(impl_->image.contract.role); }
 std::span<const std::byte> KernelElfImage::image_bytes() const { return impl_->image.bytes; }
 const tt_native_image_record& KernelElfImage::contract() const { return impl_->image.contract; }
+std::optional<tt_native_srca_record> KernelElfImage::srca_contract() const { return impl_->srca_contract; }
+uint8_t KernelElfImage::worker_state_requirements(std::span<const KernelElfImage> images) {
+    std::optional<tt_native_srca_record> group;
+    uint32_t roles = 0;
+    for (const auto& image : images) {
+        const auto declaration = image.srca_contract();
+        if (!declaration) continue;
+        const auto bit = 1u << declaration->role;
+        if (roles & bit || (group && (group->architecture != declaration->architecture ||
+                                    group->entry != declaration->entry ||
+                                    !std::ranges::equal(group->group, declaration->group))))
+            throw std::invalid_argument("native worker-state group has duplicate or incompatible role images");
+        roles |= bit;
+        group = declaration;
+    }
+    if (!group) return 0;
+    if (images.size() != TT_NATIVE_ROLE_COUNT || roles != (1u << TT_NATIVE_ROLE_COUNT) - 1)
+        throw std::invalid_argument("native worker-state group is missing a cooperating role");
+    return group->entry;
+}
 std::optional<tt_native_noc_record> KernelElfImage::noc_contract() const {
     if (!impl_->noc_contract) {
         return std::nullopt;
@@ -409,13 +470,7 @@ const ll_api::memory& native_detail::NativeImageAccess::memory(const FirmwareBun
     return image.impl_->images[index(role)].memory;
 }
 void native_detail::NativeImageAccess::validate_target(const KernelElfImage& image, const Hal& hal) {
-    uint8_t architecture;
-    switch (hal.get_arch()) {
-        case tt::ARCH::BLACKHOLE: architecture = TT_NATIVE_ARCH_BLACKHOLE; break;
-        case tt::ARCH::WORMHOLE_B0: architecture = TT_NATIVE_ARCH_WORMHOLE; break;
-        default: throw std::invalid_argument("Native ELF requires a supported processor HAL architecture");
-    }
-    if (image.contract().architecture != architecture) {
+    if (image.contract().architecture != native_architecture(hal.get_arch())) {
         throw std::invalid_argument("Native ELF architecture differs from processor HAL");
     }
     const auto role = index(image.role());
@@ -437,7 +492,7 @@ void native_detail::NativeImageAccess::validate_niu_handoff(const FirmwareBundle
         return;
     }
     constexpr auto core = HalProgrammableCoreType::TENSIX;
-    if (hal.get_arch() != tt::ARCH::BLACKHOLE ||
+    if (capability->architecture != native_architecture(hal.get_arch()) ||
         capability->l1_base != hal.get_dev_addr(core, HalL1MemAddrType::NIU_HANDOFF) ||
         capability->l1_bytes != hal.get_dev_size(core, HalL1MemAddrType::NIU_HANDOFF) ||
         capability->dynamic_counter_base != hal.get_dev_addr(core, HalL1MemAddrType::NOC_DYNAMIC_COUNTERS) ||

@@ -1290,11 +1290,14 @@ void RiscFirmwareInitializer::initialize_firmware(
                     empty_handoff.data(), empty_handoff.size(), device_id, start_core, end_core.value(),
                     hal_.get_dev_addr(core_type, HalL1MemAddrType::NIU_HANDOFF));
             }
-            const uint64_t boot_generation =
-                experimental::native_detail::LoadedFirmware::allocate_boot_cookie();
-            native_boot_generations_[device_id] = boot_generation;
             const auto boot_state_size = hal_.get_dev_size(core_type, HalL1MemAddrType::TENSIX_BOOT_STATE);
             if (boot_state_size) {
+                // This generation identifies the reset protocol, independently
+                // of the NIU handoff cookie assigned to a loaded deployment.
+                static std::atomic<uint64_t> next_tensix_boot_generation{1};
+                const auto boot_generation =
+                    experimental::native_detail::next_handoff_identity(next_tensix_boot_generation);
+                native_boot_generations_[device_id] = boot_generation;
                 TT_FATAL(
                     boot_state_size == sizeof(tt_tensix_boot_state_region),
                     "Unexpected TENSIX_BOOT_STATE size {}",
@@ -1774,12 +1777,10 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
         auto ledger = std::make_shared<detail::NiuLedger>();
         native_niu_ledgers_.emplace(device_id, ledger);
         const auto gen_it = native_boot_generations_.find(device_id);
-        const uint64_t boot_cookie =
-            gen_it != native_boot_generations_.end()
-                ? gen_it->second
-                : experimental::native_detail::LoadedFirmware::allocate_boot_cookie();
+        const uint64_t tensix_generation = gen_it == native_boot_generations_.end() ? 0 : gen_it->second;
         native_firmware_[device_id] = std::shared_ptr<const experimental::native_detail::LoadedFirmware>(
-            new experimental::native_detail::LoadedFirmware(*native, std::move(ledger), boot_cookie));
+            new experimental::native_detail::LoadedFirmware(*native, std::move(ledger),
+                experimental::native_detail::LoadedFirmware::allocate_boot_cookie(), tensix_generation));
     }
 }
 

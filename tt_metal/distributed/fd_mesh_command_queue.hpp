@@ -19,6 +19,10 @@
 #include "tt_metal/impl/program/dispatch.hpp"
 #include "tt_metal/impl/program/program_execution.hpp"
 
+namespace tt::tt_metal {
+class CommonDeviceRetirementTestPeer;
+}
+
 // Forward declaration of the FDMeshCQTestAccessor class
 // This is used to access the system memory manager from cq test fixtures
 namespace tt::tt_metal::tt_dispatch_tests::Common {
@@ -46,6 +50,7 @@ private:
     friend class tt_dispatch_tests::Common::FDMeshCQTestAccessor;
     friend class SubDeviceSetupCacheTestAccessor;
     friend class MeshEventCompletion;
+    friend class ::tt::tt_metal::CommonDeviceRetirementTestPeer;
 
     enum class EventRecord { Normal, Drain, Reset };
     void populate_read_descriptor_queue();
@@ -341,6 +346,7 @@ public:
     int get_prefetcher_cache_sizeB() const;
 
     bool in_use() override { return in_use_.load(); }
+    void validate_detached_retirement() override;
 };
 
 }  // namespace tt::tt_metal::distributed

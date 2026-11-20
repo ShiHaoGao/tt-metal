@@ -271,6 +271,21 @@ FDMeshCommandQueue::FDMeshCommandQueue(
     completion_queue_reader_thread_ = std::thread(&FDMeshCommandQueue::read_completion_queue, this);
 }
 
+void FDMeshCommandQueue::validate_detached_retirement() {
+    TT_FATAL(
+        !thread_exception_state_.load(std::memory_order_acquire) &&
+            !should_handle_exception_.load(std::memory_order_acquire),
+        "Cannot retire a poisoned detached FD queue");
+    TT_FATAL(!in_use_.load(std::memory_order_acquire), "Detached FD queue must be drained before physical close");
+    TT_FATAL(
+        num_outstanding_reads_.load(std::memory_order_acquire) == 0 && niu_executions_.empty(),
+        "Detached FD queue still owns unfinished reads or executions");
+    TT_FATAL(completion_queue_reads_.empty(), "Detached FD queue still owns completion records");
+    for (const auto& [device, descriptors] : read_descriptors_) {
+        TT_FATAL(descriptors->empty(), "Detached FD queue still owns read descriptors for device {}", device);
+    }
+}
+
 FDMeshCommandQueue::~FDMeshCommandQueue() {
     {
         std::lock_guard owner_lock(event_owner_->mutex);
@@ -1582,6 +1597,7 @@ void FDMeshCommandQueue::enqueue_trace(const MeshTraceId& trace_id, bool blockin
     TT_FATAL(!thread_exception_state_.load(std::memory_order_acquire), "Cannot replay through a poisoned FD queue");
     in_use_ = true;
     auto trace_inst = mesh_device_->get_mesh_trace(trace_id);
+    TT_FATAL(trace_inst != nullptr, "Cannot replay an unknown mesh trace");
     auto descriptor = trace_inst->desc;
     auto niu_execution = ::tt::tt_metal::detail::ProgramExecution::reserve_replay(
         *mesh_device_, descriptor->niu_footprints_, descriptor->sub_device_ids);

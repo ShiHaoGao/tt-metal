@@ -22,6 +22,7 @@
 #include <tt-metalium/core_coord.hpp>
 #include <tt-metalium/mesh_buffer.hpp>
 #include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/mesh_device_view.hpp>
 #include <tt-metalium/sub_device.hpp>
 #include <umd/device/types/arch.hpp>
 #include "impl/buffers/buffer_impl.hpp"
@@ -459,7 +460,7 @@ TEST(CommonCoreAllocation, MockBufferCommonModePadsUnalignedPageSizePerSelectedB
                 ADD_FAILURE() << "Expected one L1 bank for each selected core";
                 return std::vector<Regions>{};
             }
-            result.push_back(device->allocator_impl()->get_l1_allocated_ranges(AllocatorID{bank_ids.front() + 1}));
+            result.push_back(device->allocator_impl()->get_l1_allocated_ranges(L1BankId{bank_ids.front()}));
         }
         return result;
     };
@@ -590,7 +591,7 @@ TEST(CommonCoreAllocation, MockMeshBufferLaterDeviceFailureReleasesEarlierDevice
                 ADD_FAILURE() << "Expected one L1 bank for each selected core";
                 return std::vector<Regions>{};
             }
-            result.push_back(device->allocator_impl()->get_l1_allocated_ranges(AllocatorID{ids.front() + 1}));
+            result.push_back(device->allocator_impl()->get_l1_allocated_ranges(L1BankId{ids.front()}));
         }
         return result;
     };
@@ -681,7 +682,7 @@ TEST(CommonCoreAllocation, MockMeshBufferLaterDeviceFailureReleasesEarlierDevice
     }
 }
 
-TEST(CommonCoreAllocation, MeshBufferPerCoreAllocationRejectsSubDeviceAllocatorOwnership) {
+TEST(CommonCoreAllocation, MeshBufferPerCoreSubDeviceSupportsCommonAndRejectsIndependent) {
     ScopedEnvironmentVariable allocator_mode("TT_METAL_ALLOCATOR_MODE_HYBRID", "1");
     ASSERT_TRUE(allocator_mode.valid());
 
@@ -753,15 +754,27 @@ TEST(CommonCoreAllocation, MeshBufferPerCoreAllocationRejectsSubDeviceAllocatorO
         std::optional<std::string> rejection;
         try {
             auto buffer = distributed::MeshBuffer::create(mesh_config, local_config, mesh_device.get());
+            if (mode == AddressMode::Common) {
+                EXPECT_TRUE(buffer->is_allocated());
+                auto* child = buffer->get_device_buffer(distributed::MeshCoordinate(0, 0));
+                ASSERT_NE(child, nullptr);
+                auto lease = mesh_device->impl().sub_device_l1_scope(SubDeviceId{0}, distributed::MeshCoordinate(0, 0)).acquire();
+                EXPECT_EQ(child->impl().allocator_, &lease.allocator());
+                EXPECT_NE(child->impl().allocator_, device->allocator_impl().get());
+            } else {
+                ADD_FAILURE() << "Independent sub-device MeshBuffer escaped rejection";
+            }
             buffer->deallocate();
-            ADD_FAILURE() << "per-core MeshBuffer accepted a sub-device allocator";
         } catch (const std::exception& error) {
             rejection = error.what();
         }
-        ASSERT_TRUE(rejection.has_value());
-        EXPECT_NE(
-            rejection->find("per-core allocation with sub-device-scoped allocator is unsupported"),
-            std::string::npos);
+        if (mode == AddressMode::Common) {
+            EXPECT_FALSE(rejection.has_value());
+        } else {
+            ASSERT_TRUE(rejection.has_value());
+            EXPECT_NE(rejection->find("per-core allocation with sub-device-scoped allocator is unsupported"),
+                      std::string::npos);
+        }
         expect_unchanged(device_allocator, device_ranges_before);
         expect_unchanged(sub_device_allocator, sub_device_ranges_before);
         EXPECT_EQ(mesh_device->get_active_sub_device_manager_id(), manager);
@@ -771,6 +784,116 @@ TEST(CommonCoreAllocation, MeshBufferPerCoreAllocationRejectsSubDeviceAllocatorO
     EXPECT_EQ(mesh_device->get_active_sub_device_manager_id(), alternate_manager);
     mesh_device->load_sub_device_manager(manager);
     EXPECT_EQ(mesh_device->get_active_sub_device_manager_id(), manager);
+}
+
+TEST(CommonCoreAllocation, MeshBufferPerCoreSubDeviceRejectsBeforeRemoteOnlyReturn) {
+    ScopedEnvironmentVariable allocator_mode("TT_METAL_ALLOCATOR_MODE_HYBRID", "1");
+    ASSERT_TRUE(allocator_mode.valid());
+    const auto mock_cluster = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1);
+    ASSERT_TRUE(mock_cluster.has_value());
+    MetalEnv mock_env{MetalEnvDescriptor(*mock_cluster)};
+    auto mesh_device = mock_env.create_mesh_device(distributed::MeshDeviceConfig(mock_env.get_system_mesh().shape()));
+    ASSERT_EQ(mesh_device->num_devices(), 1u);
+    auto* device = mesh_device->impl().get_devices().front();
+    const auto original_shape = mesh_device->shape();
+    const auto original_fabric_ids = mesh_device->get_view().get_fabric_node_ids();
+    const CoreRangeSet grid(CoreCoord{0, 0});
+    const auto manager = mesh_device->create_sub_device_manager({SubDevice(std::array{grid})}, 4 * kMockPageSize);
+    const auto alternate_manager =
+        mesh_device->create_sub_device_manager({SubDevice(std::array{grid})}, 4 * kMockPageSize);
+    mesh_device->load_sub_device_manager(manager);
+
+    struct AllocatorSnapshot {
+        std::unordered_set<Buffer*> buffers;
+        Statistics l1;
+    };
+    const std::array<Allocator*, 3> allocators{
+        device->allocator().get(), mesh_device->allocator().get(), mesh_device->allocator(SubDeviceId{0}).get()};
+    std::vector<AllocatorSnapshot> before;
+    for (auto* allocator : allocators) {
+        ASSERT_NE(allocator, nullptr);
+        before.push_back({allocator->get_allocated_buffers(), allocator->get_statistics(BufferType::L1)});
+    }
+
+    // A normal single-rank MockEnv is all-local. Exercise the actual empty-local
+    // entry branch with an all-remote view of the same nonempty shape/fabric IDs.
+    // The underlying view object is non-const; restore it before manager/teardown
+    // operations, including unwinding after a failed assertion or exception.
+    // Retain the mesh owner; ScopedDevices owns the local devices, not the view.
+    struct ScopedRemoteOnlyView {
+        std::shared_ptr<distributed::MeshDevice> owner;
+        distributed::MeshDeviceView& view;
+        distributed::MeshDeviceView saved;
+        explicit ScopedRemoteOnlyView(const std::shared_ptr<distributed::MeshDevice>& mesh) :
+            owner(mesh), view(const_cast<distributed::MeshDeviceView&>(owner->get_view())), saved(view) {
+            view = distributed::MeshDeviceView(
+                saved.shape(),
+                std::vector<distributed::MaybeRemote<IDevice*>>(
+                    saved.num_devices(), distributed::MaybeRemote<IDevice*>::remote()),
+                saved.get_fabric_node_ids());
+        }
+        ~ScopedRemoteOnlyView() { view = std::move(saved); }
+    };
+
+    using AddressMode = experimental::per_core_allocation::AddressMode;
+    for (const auto mode : {AddressMode::Common, AddressMode::Independent}) {
+        SCOPED_TRACE(mode == AddressMode::Common ? "Common" : "Independent");
+        BufferShardingArgs args(
+            ShardSpecBuffer(
+                grid,
+                std::array<uint32_t, 2>{32, 32},
+                ShardOrientation::ROW_MAJOR,
+                std::array<uint32_t, 2>{32, 32},
+                std::array<uint32_t, 2>{1, 1}),
+            TensorMemoryLayout::HEIGHT_SHARDED);
+        experimental::per_core_allocation::set_per_core_allocation(args, mode);
+        const distributed::DeviceLocalBufferConfig local_config{
+            .page_size = kMockPageSize,
+            .buffer_type = BufferType::L1,
+            .sharding_args = args,
+            .sub_device_id = SubDeviceId{0},
+        };
+        const distributed::MeshBufferConfig mesh_config = distributed::ReplicatedBufferConfig{.size = kMockPageSize};
+        std::optional<std::string> rejection;
+        {
+            ScopedRemoteOnlyView remote_view(mesh_device);
+            ASSERT_EQ(mesh_device->get_view().num_devices(), 1u);
+            ASSERT_TRUE(mesh_device->get_view().get_devices().empty());
+            ASSERT_TRUE(mesh_device->is_remote_only());
+            try {
+                // Release an erroneously accepted object while its remote view
+                // is still installed; acceptance is always a test failure.
+                auto accepted = distributed::MeshBuffer::create(mesh_config, local_config, mesh_device.get());
+                ADD_FAILURE() << "per-core + sub_device_id escaped rejection on a remote-only mesh";
+            } catch (const std::exception& error) {
+                rejection = error.what();
+            }
+        }
+        EXPECT_TRUE(rejection.has_value());
+        if (rejection) {
+            EXPECT_NE(
+                rejection->find("per-core allocation with sub-device-scoped allocator is unsupported"),
+                std::string::npos);
+        }
+        EXPECT_EQ(mesh_device->shape(), original_shape);
+        EXPECT_EQ(mesh_device->get_view().get_fabric_node_ids(), original_fabric_ids);
+        ASSERT_EQ(mesh_device->impl().get_devices(), std::vector<IDevice*>{device});
+        EXPECT_FALSE(mesh_device->is_remote_only());
+        EXPECT_TRUE(device->is_initialized());
+        for (size_t index = 0; index < allocators.size(); ++index) {
+            EXPECT_EQ(allocators[index]->get_allocated_buffers(), before[index].buffers);
+            const auto after = allocators[index]->get_statistics(BufferType::L1);
+            EXPECT_EQ(after.total_allocatable_size_bytes, before[index].l1.total_allocatable_size_bytes);
+            EXPECT_EQ(after.total_allocated_bytes, before[index].l1.total_allocated_bytes);
+            EXPECT_EQ(after.total_free_bytes, before[index].l1.total_free_bytes);
+            EXPECT_EQ(after.largest_free_block_bytes, before[index].l1.largest_free_block_bytes);
+        }
+        EXPECT_EQ(mesh_device->get_active_sub_device_manager_id(), manager);
+        EXPECT_NO_THROW(mesh_device->load_sub_device_manager(alternate_manager));
+        EXPECT_EQ(mesh_device->get_active_sub_device_manager_id(), alternate_manager);
+        EXPECT_NO_THROW(mesh_device->load_sub_device_manager(manager));
+        EXPECT_EQ(mesh_device->get_active_sub_device_manager_id(), manager);
+    }
 }
 
 TEST(CommonCoreAllocation, MeshBufferUsesSubDeviceMeshAllocatorWithinItsCapacity) {

@@ -28,11 +28,4 @@ include(${PROJECT_SOURCE_DIR}/cmake/helper_functions.cmake)
 CREATE_EAGER_TEST_EXE("${TT_EAGER_TESTS_OPS}")
 CREATE_EAGER_TEST_EXE("${TT_EAGER_TESTS_TENSORS}")
 
-# Every eager C++ executable above creates a MeshDevice and dispatches TTNN
-# work. Keep the dependency on the final executable rather than the shared
-# interface/object layers so host-only consumers do not inherit JIT generation.
-foreach(_eager_test_target IN LISTS EAGER_TEST_TARGETS)
-    add_dependencies(${_eager_test_target} hw_toolchain)
-endforeach()
-
 add_custom_target(eager_tests DEPENDS ${EAGER_TEST_TARGETS})

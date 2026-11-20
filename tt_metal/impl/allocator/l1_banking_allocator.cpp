@@ -116,6 +116,17 @@ void AllocatorImpl::init_compute_and_storage_l1_bank_manager() {
     TT_ASSERT(bank_id_to_bank_offset.size() == num_l1_banks);
     TT_ASSERT(small_bank_id_to_bank_offset.size() == num_l1_small_banks);
 
+    // Public bank keys may be sparse for a subdevice. Only actual banks own
+    // private free lists: slot zero is lockstep, slots 1..N are dense.
+    l1_bank_ids_.reserve(bank_id_to_logical_core_.size());
+    for (const auto& [global_bank, core] : bank_id_to_logical_core_) {
+        l1_bank_ids_.push_back(L1BankId{global_bank});
+    }
+    std::sort(l1_bank_ids_.begin(), l1_bank_ids_.end(), [](L1BankId a, L1BankId b) { return *a < *b; });
+    for (size_t slot = 0; slot < l1_bank_ids_.size(); ++slot) {
+        l1_allocator_ids_.emplace(*l1_bank_ids_[slot], BankManager::AllocatorDependencies::AllocatorID{static_cast<uint32_t>(slot + 1)});
+    }
+
     // There is only l1_bank_size bytes available for L1 buffers to be allocated in
     uint64_t l1_bank_size = config_->worker_l1_size - config_->l1_unreserved_base;
     uint64_t interleaved_address_limit = static_cast<uint64_t>(config_->worker_l1_size - l1_bank_size);

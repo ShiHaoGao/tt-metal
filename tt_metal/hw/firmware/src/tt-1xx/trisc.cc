@@ -11,9 +11,14 @@
 #include "hostdev/rta_constants.h"
 #include "hostdev/worker_stream_state_contract.h"
 #include "internal/native_firmware_contract.h"
-#if defined(ARCH_BLACKHOLE)
+#ifdef ARCH_WORMHOLE
+#include "internal/tt-1xx/wormhole/pack_boot.h"
+#endif
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 #include "dev_mem_map.h"
 #include "hostdev/tensix_boot_state_contract.h"
+#endif
+#if defined(ARCH_BLACKHOLE)
 #include "internal/tensix_boot_state.h"
 #endif
 
@@ -218,6 +223,124 @@ __attribute__((noinline, optimize("Os"))) void run_blackhole_tensix_boot_peer() 
 }  // namespace
 #endif
 
+#if defined(ARCH_WORMHOLE) && COMPILE_FOR_TRISC == 2
+// Called only by BRISC's synchronous boot request after all four physical
+// packers have been reset and prior output fragments have been discarded.
+__attribute__((noinline, optimize("Os"))) static void initialize_wormhole_pack() {
+    TTI_SETC16(CFG_STATE_ID_StateID_ADDR32, 0);
+    auto* cfg = get_cfg_pointer();  // Firmware reset_cfg_state_id selected state 0.
+    cfg[ADDR_MOD_PACK_SEC0_YsrcIncr_ADDR32] = 0;
+    cfg[PCK0_ADDR_BASE_REG_1_Base_ADDR32] = 0;
+    constexpr unsigned packConfig[] = {THCON_SEC0_REG1_Row_start_section_size_ADDR32,
+                                       THCON_SEC0_REG8_Row_start_section_size_ADDR32,
+                                       THCON_SEC1_REG1_Row_start_section_size_ADDR32,
+                                       THCON_SEC1_REG8_Row_start_section_size_ADDR32};
+#pragma GCC unroll 0
+    for (unsigned p : packConfig) {
+        cfg[p] = 0;
+        cfg[p + 1] = (MEM_ZEROS_BASE >> 4) - 1;
+        // Known uncompressed FP16 to FP16, no header subtraction, L1 input
+        // override, or output FIFO. Flush itself overrides input count to 0.
+        cfg[p + 2] = THCON_SEC0_REG1_Disable_zero_compress_MASK | (1u << THCON_SEC0_REG1_In_data_format_SHAMT) |
+                     (1u << THCON_SEC0_REG1_Out_data_format_SHAMT);
+        cfg[p + 3] = 0;
+    }
+
+    // The physical packers are clean and no other issuer can reach the
+    // coprocessor. Use a GPR transition emitted by this thread *behind* the
+    // pack wait. It is a completion witness even if PCBuf overrides TTSync.
+    constexpr unsigned witness = 63;
+    regfile[witness] = 0;
+    while (regfile[witness] != 0) {}
+    TTI_STALLWAIT(0x1ff, 1u << 13);  // Process all preceding config/GPR stores.
+    TTI_NOP;
+    TTI_SETADCXY(0b100, 0, 0, 0, 0, 0b1011);
+    TTI_SETADCZW(0b100, 0, 0, 0, 0, 0b1111);
+    TTI_PACR(0, 0, 0xf, 0, 0, 1, 1);
+    TTI_STALLWAIT(0x1ff, 0x78);  // C3-C6 are the four Wormhole packers.
+    TTI_NOP;
+    TTI_SETDMAREG(0, 1, 0, witness * 2);
+    while (regfile[witness] != 1) {}
+    tensix_sync();
+    regfile[witness] = 0;
+    while (regfile[witness] != 0) {}
+}
+#endif
+
+#ifndef ARCH_BLACKHOLE
+static void initialize_worker_registers() {
+#pragma GCC unroll 0
+    for (int i = 0; i < 64; ++i) regfile[i] = 0;
+    reset_cfg_state_id();
+    get_cfg_pointer()[PRNG_SEED_Seed_Val_ADDR32] = 0;
+    riscv_wait(600);
+}
+#endif
+
+#if defined(ARCH_WORMHOLE)
+namespace {
+namespace boot_wire = tt::tensix_boot_state::wire;
+namespace pack_boot = wormhole::pack_boot;
+
+[[noreturn]] void reject_wormhole_peer() {
+    WAYPOINT("WPKR");
+    while (true) invalidate_l1_cache();
+}
+
+__attribute__((noinline, optimize("Os"))) void wait_wormhole_command(
+    const volatile tt_tensix_boot_state_region& region, uint64_t generation, uint32_t expected) {
+    while (true) {
+        uint32_t command;
+        uint64_t observed;
+        if (boot_wire::try_read_command(region.control, command, observed, [] { invalidate_l1_cache(); })) {
+            if (command != TT_TENSIX_BOOT_CMD_NONE && observed != generation) reject_wormhole_peer();
+            if (command == expected) return;
+        }
+    }
+}
+
+__attribute__((noinline, optimize("Os"))) void park_wormhole_peer(uint8_t marker, uint32_t expectedToken) {
+    *trisc_run = marker;
+    // Complete the L1 marker before the real blocking PCBuf read. The value
+    // dependency avoids the Wormhole TTSync / PCBuf overlapping-load erratum.
+    uint8_t observed = *trisc_run;
+    asm volatile("addi x0, %0, 0" :: "r"(observed) : "memory");
+    uint32_t token = ckernel::pc_buf_base[0];
+    if (token != expectedToken) reject_wormhole_peer();
+}
+
+__attribute__((noinline, optimize("Os"))) void drain_wormhole_peer(uint8_t marker, uint32_t token) {
+    // C0..7 cover Scalar, both Unpackers, four Packers and Matrix. C12..14
+    // cover the shared mover, this RISC's MMIO stores and the vector pipeline.
+    TTI_STALLWAIT(0x1ff, 0x70ff);
+    TTI_NOP;
+    tensix_sync();
+    park_wormhole_peer(marker, token);
+}
+
+__attribute__((noinline, optimize("Os"))) void initialize_wormhole_peer() {
+    auto& region = *reinterpret_cast<volatile tt_l1_ptr tt_tensix_boot_state_region*>(MEM_TENSIX_BOOT_STATE_BASE);
+    const uint64_t generation = boot_wire::read_boot_generation(region, [] { invalidate_l1_cache(); });
+    if (!generation) {
+        initialize_worker_registers();
+        return;
+    }
+    wait_wormhole_command(region, generation, TT_TENSIX_BOOT_CMD_DRAIN_BEFORE_INIT);
+    drain_wormhole_peer(RUN_SYNC_MSG_BOOT_DRAINED_BEFORE, pack_boot::peerInitToken);
+    wait_wormhole_command(region, generation, TT_TENSIX_BOOT_CMD_DRAIN_AFTER_INIT);
+    initialize_worker_registers();
+    constexpr uint32_t nextToken = COMPILE_FOR_TRISC == 2 ? pack_boot::packToken : pack_boot::releaseToken;
+    drain_wormhole_peer(RUN_SYNC_MSG_BOOT_DRAINED_AFTER, nextToken);
+#if COMPILE_FOR_TRISC == 2
+    wait_wormhole_command(region, generation, TT_TENSIX_BOOT_CMD_PACK_GENESIS);
+    initialize_wormhole_pack();
+    park_wormhole_peer(RUN_SYNC_MSG_BOOT_PACK_COMPLETE, pack_boot::releaseToken);
+#endif
+    wait_wormhole_command(region, generation, TT_TENSIX_BOOT_CMD_RELEASE);
+}
+}  // namespace
+#endif
+
 void init_sync_registers() {
     // Only BRISC's admitted SDK/boot reset request enters this function. Keep
     // the architecture's original operand-to-stream mapping. Read each MMIO
@@ -241,21 +364,10 @@ int main(int argc, char* argv[]) {
 
 #if defined(ARCH_BLACKHOLE)
     run_blackhole_tensix_boot_peer();
+#elif defined(ARCH_WORMHOLE)
+    initialize_wormhole_peer();
 #else
-    // Initialize GPRs to all 0s
-#pragma GCC unroll 0
-    for (int i = 0; i < 64; i++) {
-        regfile[i] = 0;
-    }
-
-    reset_cfg_state_id();
-
-    {
-        // #31901: initialize PRNG seed to 0 to avoid nondeterministic behavior
-        volatile uint tt_reg_ptr* cfg = get_cfg_pointer();
-        cfg[PRNG_SEED_Seed_Val_ADDR32] = 0;
-        riscv_wait(600);
-    }
+    initialize_worker_registers();
 #endif
     my_logical_x_ = mailboxes->core_info.absolute_logical_x;
     my_logical_y_ = mailboxes->core_info.absolute_logical_y;

@@ -21,6 +21,9 @@ function(CREATE_EAGER_TEST_EXE TESTLIST)
             set(TEST_TARGET ${TEST_NAME})
         endif()
         add_executable(${TEST_TARGET} ${TEST_SRC_PATH})
+        # Eager executable source lists dispatch device programs. Keep their
+        # generated resources on the final target, outside shared interfaces.
+        add_dependencies(${TEST_TARGET} hw_toolchain)
         TT_ENABLE_UNITY_BUILD(${TEST_TARGET})
 
         target_link_libraries(

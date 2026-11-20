@@ -49,9 +49,10 @@ private:
     LoadedFirmware(
         FirmwareBundle bundle,
         std::shared_ptr<::tt::tt_metal::detail::NiuLedger> niu_ledger,
-        uint64_t boot_cookie = allocate_boot_cookie()) :
+        uint64_t boot_cookie = allocate_boot_cookie(),
+        uint64_t tensix_boot_generation = 0) :
         bundle_(std::move(bundle)), niu_ledger_(std::move(niu_ledger)),
-        boot_cookie_(boot_cookie) {
+        boot_cookie_(boot_cookie), tensix_boot_generation_(tensix_boot_generation) {
         if (boot_cookie_ == 0)
             throw std::invalid_argument("LoadedFirmware requires a nonzero boot cookie");
     }
@@ -61,6 +62,9 @@ private:
     // cleanup algorithms to firmware consumers.
     std::shared_ptr<::tt::tt_metal::detail::NiuLedger> niu_ledger_;
     uint64_t boot_cookie_;
+    // Host half of the separate reset protocol. Only a same-generation
+    // BRISC/peer completion read from the original worker can realize it.
+    const uint64_t tensix_boot_generation_;
     inline static std::atomic<uint64_t> next_boot_cookie_{1};
     mutable std::atomic<bool> live_{true};
     friend class ::tt::tt_metal::RiscFirmwareInitializer;

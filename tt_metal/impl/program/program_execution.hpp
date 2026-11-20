@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <span>
 #include <vector>
 #include <thread>
@@ -84,6 +85,23 @@ private:
 // actual SDK submission/wait receivers below can advance its state.
 class ProgramExecution final : public std::enable_shared_from_this<ProgramExecution> {
 public:
+    class MissingWorkerState final : public std::runtime_error {
+    public:
+        const ChipId chip;
+        const CoreCoord physical_worker;
+        const uint64_t boot_cookie;
+        const uint64_t firmware_generation;
+        const uint64_t invocation_id;
+        const uint8_t missing_states;
+
+    private:
+        friend class ProgramExecution;
+        MissingWorkerState(ChipId chip, CoreCoord worker, uint64_t cookie, uint64_t generation,
+                           uint64_t invocation, uint8_t missing) :
+            std::runtime_error("Managed invocation requires unavailable physical worker state"),
+            chip(chip), physical_worker(worker), boot_cookie(cookie), firmware_generation(generation),
+            invocation_id(invocation), missing_states(missing) {}
+    };
     // A source-owned native payload row.  The allocator view is deliberately
     // non-owning; acquisition creates a scoped Inspection batch before any
     // firmware or NIU admission side effect.
@@ -528,6 +546,7 @@ private:
     enum class State { Reserved, Issued, Stopped, SelectorsClean, Quarantined, Withdrawn };
     enum class GroupState { Reserved, Issued, Stopped, Clean };
     using Cores = std::map<ChipId, std::set<CoreCoord>>;
+    using WorkerStates = std::map<ChipId, std::map<CoreCoord, uint8_t>>;
     using Endpoints = std::map<ChipId, std::vector<tt_native_noc_endpoint>>;
     using LeafKey = std::pair<size_t, ChipId>;
     struct GroupKey {
@@ -538,6 +557,7 @@ private:
         GroupKey group{0};
         std::weak_ptr<ProgramImpl> program;
         Cores cores;
+        WorkerStates worker_states;
         std::map<ChipId, IDevice*> devices;
         std::vector<std::vector<CoreCoord>> logical;
         std::map<std::pair<size_t, uint64_t>, std::weak_ptr<Kernel>> kernels;
@@ -560,6 +580,7 @@ private:
         Cores footprint;
         std::map<ChipId, uint64_t> epochs;
         std::map<ChipId, std::map<CoreCoord, NiuHandoffExpectedExecution>> expected;
+        WorkerStates worker_states;
     };
     struct NativeBackingTerminal {
         NativeBackingTerminal(
@@ -621,6 +642,7 @@ private:
     // Storage is complete only in program_execution.cpp.
     void release_payload_bindings() noexcept;
     void prepare_handoff();
+    void validate_worker_state_admission(MetalContext& context) const;
     std::vector<ManagedInvocation::CompletionBinding> completion_bindings() const;
     class Submission final {
     public:

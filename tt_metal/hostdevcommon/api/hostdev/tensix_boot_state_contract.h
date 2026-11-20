@@ -10,8 +10,9 @@
 extern "C" {
 #endif
 
-// Each producer owns a disjoint 32-byte L1 line so BRISC and TRISC0..2 never
-// share a dirty L1 cacheline/row while publishing cold-boot seqlock updates.
+// Each receipt owns a disjoint 32-byte line. Blackhole peers commit their own
+// lines. On Wormhole BRISC commits each peer's report only after observing
+// that peer's actual empty PCBuf park and coprocessor idle in hardware.
 typedef struct __attribute__((aligned(TT_TENSIX_BOOT_STATE_ALIGNMENT))) tt_tensix_boot_control_line {
     uint32_t abi_version;
     uint32_t boot_generation_lo;
@@ -78,6 +79,30 @@ struct PackAckWire final {
     bool completed = false;
     bool parked = false;
 };
+
+// Receive an immutable host snapshot of the worker's terminal boot mailbox.
+// The host transport must also receive the same bytes twice while the boot
+// owner is retained. This proves reset completion, never Source payload.
+inline bool completed_reset(const tt_tensix_boot_state_region& region, uint64_t generation) {
+    const auto same_generation = [generation](uint32_t lo, uint32_t hi) {
+        return (uint64_t(hi) << 32 | lo) == generation;
+    };
+    const auto committed = [](uint32_t seq) { return seq != 0 && (seq & 1u) == 0; };
+    const auto& control = region.control;
+    if (generation == 0 || control.abi_version != TT_TENSIX_BOOT_STATE_ABI_VERSION ||
+        !same_generation(control.boot_generation_lo, control.boot_generation_hi) ||
+        !committed(control.cmd_seq) || control.cmd_code != TT_TENSIX_BOOT_CMD_RELEASE ||
+        !same_generation(control.cmd_generation_lo, control.cmd_generation_hi) || control.ready_flag != 1)
+        return false;
+    for (const auto& ack : region.trisc_drain_ack) {
+        if (!committed(ack.seq) || !same_generation(ack.generation_lo, ack.generation_hi) ||
+            ack.phase != TT_TENSIX_BOOT_DRAIN_PHASE_AFTER_INIT || ack.drained != 1 || ack.parked != 1)
+            return false;
+    }
+    const auto& pack = region.trisc2_pack_ack;
+    return committed(pack.seq) && same_generation(pack.generation_lo, pack.generation_hi) &&
+           pack.completed == 1 && pack.parked == 1;
+}
 
 inline void hardware_barrier() {
 #if defined(__riscv)

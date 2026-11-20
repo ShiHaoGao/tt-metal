@@ -19,8 +19,14 @@
 
 namespace tt::tt_metal {
 
+struct PersistentL1Arena::Liveness {
+    explicit Liveness(PersistentL1Arena* value) : arena(value) {}
+    std::mutex mutex;
+    PersistentL1Arena* arena;
+};
+
 PersistentL1Arena::PersistentL1Arena(DeviceAddr base, DeviceAddr limit, const CoreRangeSet& worker_grid) :
-    liveness_(std::make_shared<PersistentL1Arena*>(this)), base_(base), limit_(limit) {
+    liveness_(std::make_shared<Liveness>(this)), base_(base), limit_(limit) {
     TT_FATAL(base_ <= limit_, "Persistent L1 arena has invalid bounds [{}, {})", base_, limit_);
     if (!worker_grid.empty()) {
         const CoreRange bbox = worker_grid.bounding_box();
@@ -32,12 +38,9 @@ PersistentL1Arena::PersistentL1Arena(DeviceAddr base, DeviceAddr limit, const Co
 }
 
 PersistentL1Arena::~PersistentL1Arena() {
-    // Outstanding Seals may still be alive (cached Programs are destroyed after the
-    // owning device tears the allocator down). Null the token first so their destructors
-    // observe a dead arena even while this one is still unwinding.
-    if (liveness_) {
-        *liveness_ = nullptr;
-    }
+    // The same token serializes late seal release with arena destruction.
+    std::lock_guard lock(liveness_->mutex);
+    liveness_->arena = nullptr;
 }
 
 size_t PersistentL1Arena::seal_index(const CoreCoord& core) const {
@@ -179,55 +182,52 @@ std::vector<std::pair<DeviceAddr, DeviceAddr>> PersistentL1Arena::occupied_range
 }
 
 PersistentL1Arena::Seal PersistentL1Arena::seal(const CoreRangeSet& cores) {
-    increment_seals(cores);
-    return Seal(liveness_, cores);
-}
-
-void PersistentL1Arena::increment_seals(const CoreRangeSet& cores) {
-    std::lock_guard lock(mutex_);
-    for (const CoreCoord& core : corerange_to_cores(cores)) {
-        uint32_t& refcount = seal_refcounts_[seal_index(core)];
-        TT_FATAL(
-            refcount < std::numeric_limits<uint32_t>::max(), "Persistent L1 seal refcount overflow on {}", core.str());
-        ++refcount;
+    // Every allocation and index check precedes the first refcount mutation.
+    const auto core_list = corerange_to_cores(cores);
+    std::vector<size_t> indices;
+    indices.reserve(core_list.size());
+    for (const auto& core : core_list) {
+        indices.push_back(seal_index(core));
     }
-}
-
-void PersistentL1Arena::decrement_seals(const CoreRangeSet& cores) {
     std::lock_guard lock(mutex_);
-    for (const CoreCoord& core : corerange_to_cores(cores)) {
-        uint32_t& refcount = seal_refcounts_[seal_index(core)];
-        TT_FATAL(refcount > 0, "Persistent L1 core {} is not sealed", core.str());
-        --refcount;
+    for (const auto index : indices) {
+        TT_FATAL(seal_refcounts_[index] < std::numeric_limits<uint32_t>::max(), "Persistent L1 seal refcount overflow");
     }
+    for (const auto index : indices) {
+        ++seal_refcounts_[index];
+    }
+    return Seal(liveness_, std::move(indices));
 }
 
-PersistentL1Arena::Seal::Seal(const std::shared_ptr<PersistentL1Arena*>& arena, CoreRangeSet cores) :
-    arena_(arena), cores_(std::move(cores)) {}
+PersistentL1Arena::Seal::Seal(std::shared_ptr<Liveness> arena, std::vector<size_t> indices) noexcept :
+    arena_(std::move(arena)), indices_(std::move(indices)) {}
 
-PersistentL1Arena::Seal::Seal(Seal&& other) noexcept : arena_(std::move(other.arena_)), cores_(std::move(other.cores_)) {
-    other.arena_.reset();
-}
+PersistentL1Arena::Seal::Seal(Seal&& other) noexcept = default;
 
 PersistentL1Arena::Seal& PersistentL1Arena::Seal::operator=(Seal&& other) noexcept {
     if (this != &other) {
-        std::swap(arena_, other.arena_);
-        std::swap(cores_, other.cores_);
+        reset();
+        arena_ = std::move(other.arena_);
+        indices_ = std::move(other.indices_);
     }
     return *this;
 }
 
-PersistentL1Arena::Seal::~Seal() {
-    auto arena = arena_.lock();
+void PersistentL1Arena::Seal::reset() noexcept {
+    if (arena_) {
+        // Lock order is liveness then arena. Arena operations never take liveness.
+        std::lock_guard lifetime_lock(arena_->mutex);
+        if (auto* arena = arena_->arena) {
+            std::lock_guard lock(arena->mutex_);
+            for (const auto index : indices_) {
+                --arena->seal_refcounts_[index];
+            }
+        }
+    }
     arena_.reset();
-    if (!arena || *arena == nullptr) {
-        return;
-    }
-    try {
-        (*arena)->decrement_seals(cores_);
-    } catch (...) {
-        log_warning(tt::LogMetal, "Persistent L1 seal release failed on cores {}", cores_.str());
-    }
+    indices_.clear();
 }
+
+PersistentL1Arena::Seal::~Seal() { reset(); }
 
 }  // namespace tt::tt_metal

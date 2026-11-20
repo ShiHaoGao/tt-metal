@@ -66,6 +66,8 @@ public:
     // Immutable algorithm declaration only. It does not create a firmware
     // capability, boot, NIU reservation, or completion receipt.
     std::optional<tt_native_noc_record> noc_contract() const;
+    std::optional<tt_native_srca_record> srca_contract() const;
+    static uint8_t worker_state_requirements(std::span<const KernelElfImage> physical_roles);
     // Borrowed immutable view retained by this image's shared owner.
     std::span<const tt_native_noc_endpoint> noc_endpoints() const;
     // Relative algorithm declarations retained by the same original image.

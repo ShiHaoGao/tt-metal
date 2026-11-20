@@ -30,11 +30,45 @@ namespace tt::tt_metal::detail {
 namespace {
 std::atomic<uint64_t> next_invocation_identity{1};
 
+uint32_t firmware_traffic_contract(const experimental::native_detail::LoadedFirmware& boot) {
+    const auto capability = boot.bundle().niu_handoff();
+    TT_FATAL(capability, "Managed execution requires the loaded firmware's NIU handoff contract");
+    return capability->traffic_contract;
+}
+
 void validate_managed_reload(const ProgramImpl& program) {
     for (const auto& cores : program.logical_cores())
         for (const auto& core : cores)
             TT_FATAL(program.get_reload_table_addr(CoreRangeSet(CoreRange(core, core))) == 0,
                      "Managed reload requires an owned actual GO/stage journal");
+}
+
+void validate_ordinary_source(ProgramImpl& program) {
+    const auto core_types = program.logical_cores().size();
+    for (size_t index = 0; index != core_types; ++index)
+        for (const auto& [handle, kernel] : program.get_kernels(index))
+            if (kernel->is_native())
+                for (const auto& image : kernel->native_images().images)
+                    TT_FATAL(!image.srca_contract(), "Native worker-state entry requires its managed physical Worker handoff");
+}
+
+// Read the cooperating algorithms that will actually be issued to this
+// logical worker. Unlabelled/mixed/duplicate roles cannot join a declaration.
+uint8_t worker_state_requirements(ProgramImpl& program, size_t core_type, CoreCoord core) {
+    std::vector<experimental::KernelElfImage> roles;
+    bool foreign_kernel = false;
+    for (const auto& [handle, kernel] : program.get_kernels(core_type)) {
+        if (!kernel->is_on_logical_core(core)) continue;
+        if (!kernel->is_native()) {
+            foreign_kernel = true;
+            continue;
+        }
+        const auto& images = kernel->native_images().images;
+        roles.insert(roles.end(), images.begin(), images.end());
+    }
+    const auto required = experimental::KernelElfImage::worker_state_requirements(roles);
+    TT_FATAL(!required || !foreign_kernel, "Native worker-state group shares its physical worker with an unqualified kernel");
+    return required;
 }
 }  // namespace
 
@@ -953,6 +987,7 @@ std::shared_ptr<ProgramExecution> ProgramExecution::reserve(Program& program, st
         execution->validate_member_locked(*admission, guard, program, devices, cores);
         return execution;
     }
+    validate_ordinary_source(program.impl());
     auto result = std::shared_ptr<ProgramExecution>(
         new ProgramExecution(context, Origin::Direct, program_cores(program, devices)));
     for (auto* device : devices) {
@@ -1003,6 +1038,16 @@ ProgramExecution::Member ProgramExecution::freeze_member(Program& program, std::
     for (size_t index = 0; index != member.logical.size(); ++index) {
         for (const auto& [handle, kernel] : program.impl().get_kernels(index)) {
             member.kernels.emplace(std::make_pair(index, handle), kernel);
+        }
+        for (const auto& core : member.logical[index]) {
+            const auto requirements = worker_state_requirements(program.impl(), index, core);
+            if (!requirements) continue;
+            for (auto* device : devices) {
+                auto& ctx = MetalContext::instance(extract_context_id(device));
+                TT_FATAL(ctx.hal().get_core_type(index) == CoreType::WORKER, "Worker-state declaration requires Tensix");
+                const auto& soc = ctx.get_cluster().get_soc_desc(device->id());
+                member.worker_states[device->id()].emplace(soc.get_physical_tensix_core_from_logical(core), requirements);
+            }
         }
     }
     return member;
@@ -1348,6 +1393,7 @@ std::unique_ptr<ProgramExecution::ManagedInvocation> ProgramExecution::acquire_m
                 execution->leaves.emplace(LeafKey{index, chip}, Leaf{State::Reserved, workers});
             }
         }
+        execution->validate_worker_state_admission(context);
         // Reserve the lifetime registry before publishing any Program binding.
         auto admission = execution->owner.lock();
         auto guard = admission->lock();
@@ -1504,8 +1550,9 @@ std::shared_ptr<ProgramExecution> ProgramExecution::validate_workload(
     distributed::MeshDevice& mesh, distributed::MeshWorkload& workload) {
     TT_FATAL(workload.pimpl_, "Cannot prepare a moved-from workload");
     if (!workload.pimpl_->managed_niu_bound_) {
-        for (const auto& [range, program] : workload.get_programs()) {
+        for (auto& [range, program] : workload.get_programs()) {
             TT_FATAL(!program.impl().managed_niu_bound_, "Managed Program moved to another workload owner");
+            validate_ordinary_source(program.impl());
         }
         return nullptr;
     }
@@ -2338,6 +2385,63 @@ void ProgramExecution::validate_request_locked(
     }
 }
 
+void ProgramExecution::validate_worker_state_admission(MetalContext& context) const {
+    WorkerStates required;
+    for (const auto& member : members) {
+        for (const auto& [chip, workers] : member.worker_states) {
+            for (const auto& [worker, states] : workers) required[chip][worker] |= states;
+        }
+    }
+    if (required.empty()) return;
+
+    auto admission = owner.lock();
+    TT_FATAL(admission && token && state == State::Reserved && invocation_identity,
+             "Worker-state admission requires the original managed reservation");
+    const auto epochs = [&](const NiuAdmission::Guard& guard) {
+        std::string error;
+        TT_FATAL(admission->validate_managed_locked(guard, *token, boots, error),
+                 "Worker-state admission lost its managed reservation: {}", error);
+        std::map<ChipId, uint64_t> result;
+        for (const auto& [chip, workers] : required) {
+            const auto epoch = admission->device_epochs_.find(chip);
+            result.emplace(chip, epoch == admission->device_epochs_.end() ? 0 : epoch->second);
+        }
+        return result;
+    };
+    const auto original_epochs = epochs(admission->lock());
+    std::vector<HandoffObservation> predecessors;
+    for (const auto& [chip, workers] : required) {
+        for (const auto& [worker, states] : workers) {
+            TT_FATAL(NiuHandoffReceiver::completed_tensix_reset(
+                         context.get_cluster(), context.hal(), chip, worker, boots.at(chip)->tensix_boot_generation_),
+                     "Worker-state admission requires the original physical Worker's completed reset generation");
+            auto result = NiuHandoffReceiver::read(context.get_cluster(), context.hal(), chip, worker);
+            TT_FATAL(result.status == NiuHandoffReadStatus::Observed && result.observation,
+                     "Worker-state admission has no stable predecessor mailbox");
+            predecessors.push_back({chip, worker, std::move(*result.observation)});
+        }
+    }
+    const auto guard = admission->lock();
+    TT_FATAL(original_epochs == epochs(guard), "Worker-state admission belongs to another Device epoch");
+    const NiuHandoffJournal initial;
+    for (const auto& [chip, worker, mailbox] : predecessors) {
+        const auto& journals = *admission->boots_.at(chip).handoffs;
+        const auto previous = journals.find(worker);
+        if (previous != journals.end() && !previous->second.journal.initial()) {
+            std::string error;
+            TT_FATAL(admission->validate_worker_clean_locked(guard, previous->second, error),
+                     "Worker-state admission lost its original clean terminal: {}", error);
+        }
+        const auto& journal = previous == journals.end() ? initial : previous->second.journal;
+        const auto& boot = *boots.at(chip);
+        const auto missing = journal.missing_worker_states(
+            mailbox, boot.boot_cookie(), invocation_identity, required.at(chip).at(worker), firmware_traffic_contract(boot));
+        TT_FATAL(missing.has_value(), "Worker-state admission requires the actual boot or retained clean predecessor");
+        if (*missing) throw MissingWorkerState(
+            chip, worker, boot.boot_cookie(), boot.tensix_boot_generation_, invocation_identity, *missing);
+    }
+}
+
 void ProgramExecution::prepare_handoff() {
     if (!managed) return;
     auto admission = owner.lock();
@@ -2354,7 +2458,7 @@ void ProgramExecution::prepare_handoff() {
         }
         TT_FATAL(token && !retained_programs.empty() && groups.size() == 1 && invocation_identity,
                  "Managed handoff request requires its original single-group invocation journal");
-        frozen = std::make_shared<HandoffSnapshot>(HandoffSnapshot{*token, boots, footprint, {}, {}});
+        frozen = std::make_shared<HandoffSnapshot>(HandoffSnapshot{*token, boots, footprint, {}, {}, {}});
         for (const auto& [chip, workers] : footprint) {
             const auto epoch = admission->device_epochs_.find(chip);
             frozen->epochs.emplace(chip, epoch == admission->device_epochs_.end() ? 0 : epoch->second);
@@ -2363,9 +2467,13 @@ void ProgramExecution::prepare_handoff() {
         for (const auto& member : members) {
             for (const auto& [chip, workers] : member.cores) {
                 auto& assigned = payload[chip];
-                for (const auto& worker : workers)
+                const auto declared = member.worker_states.find(chip);
+                for (const auto& worker : workers) {
                     TT_FATAL(assigned.insert(worker).second,
                              "Managed overlapping members require an owned multi-GO handoff journal");
+                    if (declared != member.worker_states.end() && declared->second.contains(worker))
+                        frozen->worker_states[chip].emplace(worker, declared->second.at(worker));
+                }
             }
         }
         original_program = retained_programs.front();
@@ -2384,6 +2492,11 @@ void ProgramExecution::prepare_handoff() {
     std::vector<HandoffObservation> predecessors;
     for (const auto& [chip, workers] : frozen->footprint) {
         for (const auto& worker : workers) {
+            const auto required = frozen->worker_states.find(chip);
+            if (required != frozen->worker_states.end() && required->second.contains(worker))
+                TT_FATAL(NiuHandoffReceiver::completed_tensix_reset(cluster, hal, chip, worker,
+                             frozen->boots.at(chip)->tensix_boot_generation_),
+                         "Managed worker-state handoff lost the original physical Worker's completed reset generation");
             auto result = NiuHandoffReceiver::read(cluster, hal, chip, worker);
             TT_FATAL(
                 result.status == NiuHandoffReadStatus::Observed && result.observation,
@@ -2403,19 +2516,22 @@ void ProgramExecution::prepare_handoff() {
             NiuHandoffJournal initial;
             NiuHandoffJournal* journal = &initial;
             if (previous != journals.end()) {
-                std::string error;
-                TT_FATAL(
-                    admission->validate_worker_clean_locked(guard, previous->second, error),
-                    "Managed handoff successor lost its original live clean terminal: {}",
-                    error);
+                if (!previous->second.journal.initial()) {
+                    std::string error;
+                    TT_FATAL(admission->validate_worker_clean_locked(guard, previous->second, error),
+                             "Managed handoff successor lost its original live clean terminal: {}", error);
+                }
                 journal = &previous->second.journal;
             }
             const auto sources = payload.find(chip);
+            const bool has_payload = sources != payload.end() && sources->second.contains(worker);
+            const auto required = frozen->worker_states.find(chip);
+            uint8_t requirements = 0;
+            if (required != frozen->worker_states.end() && required->second.contains(worker))
+                requirements = required->second.at(worker);
             auto expected = journal->prepare_request(
-                predecessor.mailbox,
-                boot->boot_cookie(),
-                invocation_identity,
-                sources != payload.end() && sources->second.contains(worker));
+                predecessor.mailbox, boot->boot_cookie(), invocation_identity, has_payload, requirements,
+                firmware_traffic_contract(*boot));
             TT_FATAL(
                 expected,
                 "Managed handoff requires its actual boot initial state or retained clean Worker journal; "

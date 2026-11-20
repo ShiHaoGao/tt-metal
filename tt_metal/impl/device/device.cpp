@@ -63,6 +63,7 @@
 #include "tt_metal/impl/dispatch/hardware_command_queue.hpp"
 #include "tt_metal/impl/dispatch/topology.hpp"
 #include "tt_metal/impl/sub_device/sub_device_manager.hpp"
+#include "tt_metal/impl/device/device_manager.hpp"
 #include "tt_metal/fabric/fabric_init.hpp"
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <umd/device/coordinates/coordinate_manager.hpp>
@@ -578,6 +579,9 @@ bool Device::initialize(
     bool minimal) {
     context_->niu_admission().validate_device_open(this->id_);
     context_->validate_worker_stream_state_access();
+    if (auto& manager = context_->device_manager()) {
+        manager->prepare_physical_initialization(*this);
+    }
     ZoneScoped;
     // Every initialization call should enable program cache
     this->program_cache_.enable();
@@ -686,7 +690,11 @@ bool Device::initialize(
         }
     }
 
+    generation_ = std::make_shared<DeviceGeneration>();
     this->initialized_ = true;
+    if (auto& manager = context_->device_manager()) {
+        manager->register_physical_generation(*this);
+    }
     this->initialize_smc_dispatch_telemetry_control();
 
     return true;
@@ -699,6 +707,12 @@ bool Device::close() {
         TT_THROW("Cannot close device {} that has not been initialized!", this->id_);
     }
 
+    // Firmware termination still uses these original HW queues, sysmem and
+    // allocator. A failed retirement leaves those resources intact and blocks
+    // reinitialization through the manager's failed generation.
+    if (auto& manager = context_->device_manager()) {
+        manager->retire_firmware(generation_handle());
+    }
     this->invalidate_smc_dispatch_telemetry_control();
 
     tt::tt_metal::MetalContext::instance(this->get_context_id())
@@ -714,6 +728,9 @@ bool Device::close() {
     // programs while this device's allocator and statistics provider are valid.
     this->detach_programs();
 
+    if (default_allocator_) {
+        default_allocator_->withdraw_allocations();
+    }
     default_allocator_.reset();
 
     this->ethernet_cores_.clear();

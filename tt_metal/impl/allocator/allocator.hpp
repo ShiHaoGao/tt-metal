@@ -10,6 +10,8 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <tt_stl/span.hpp>
+#include <tt_stl/strong_type.hpp>
 
 #include <tt-metalium/allocator.hpp>
 #include <tt-metalium/buffer.hpp>
@@ -20,8 +22,12 @@
 #include "impl/allocator/allocator_types.hpp"
 #include "impl/allocator/bank_manager.hpp"
 #include "impl/allocator/persistent_l1_arena.hpp"
+#include "impl/sub_device/sub_device_l1_scope.hpp"
 
 namespace tt::tt_metal {
+
+using L1BankId = ttsl::StrongType<uint32_t, struct L1BankIdTag>;
+using L1Ranges = std::vector<std::pair<DeviceAddr, DeviceAddr>>;
 
 namespace distributed {
 class MeshDeviceImpl;
@@ -33,6 +39,67 @@ class AllocatorImpl {
     struct L1PinOwner;
 
 public:
+    // Stable registration outlives its allocator without retaining the Device.
+    class AllocationRegistration final {
+        struct State;
+
+    public:
+        class Release final {
+        public:
+            Release(Release&&) noexcept;
+            Release& operator=(Release&&) noexcept;
+            ~Release() noexcept;
+            Release(const Release&) = delete;
+            Release& operator=(const Release&) = delete;
+            AllocatorImpl* allocator() const noexcept { return allocator_; }
+            bool device_access() const noexcept { return device_access_; }
+            bool owns_allocation() const noexcept;
+
+        private:
+            friend class AllocationRegistration;
+            friend class AllocatorImpl;
+            explicit Release(std::shared_ptr<L1PinOwner> owner, std::shared_ptr<State> registration = {}) noexcept;
+            void release_device_tickets() noexcept;
+            void reset() noexcept;
+            std::shared_ptr<L1PinOwner> owner_;
+            std::shared_ptr<State> registration_;
+            size_t device_ticket_count_ = 0;
+            AllocatorImpl* allocator_ = nullptr;
+            bool device_access_ = false;
+        };
+        Release acquire_release() const noexcept;
+        bool live() const noexcept;
+        void retire() noexcept;
+
+    private:
+        friend class AllocatorImpl;
+        friend struct L1PinOwner;
+        explicit AllocationRegistration(std::shared_ptr<State> state);
+        std::shared_ptr<State> state_;
+    };
+
+    class MirrorReservation final {
+        struct State;
+
+    public:
+        MirrorReservation(MirrorReservation&&) noexcept;
+        MirrorReservation& operator=(MirrorReservation&&) noexcept;
+        ~MirrorReservation() noexcept;
+        MirrorReservation(const MirrorReservation&) = delete;
+        MirrorReservation& operator=(const MirrorReservation&) = delete;
+
+    private:
+        friend class AllocatorImpl;
+        friend struct L1PinOwner;
+        explicit MirrorReservation(std::shared_ptr<State> state);
+        void reset() noexcept;
+        std::shared_ptr<State> state_;
+    };
+
+    void register_buffer(Buffer& buffer);
+    void mirror_l1(const std::shared_ptr<Buffer>& backing, const std::shared_ptr<Buffer>& child);
+    void withdraw_allocations() noexcept;
+
     // Retains one original registered per-core L1 allocation and exact core
     // subrange. This grants no issue, completion, visibility or retirement.
     class L1AllocationPin final {
@@ -120,6 +187,7 @@ public:
     virtual ~AllocatorImpl();
 
     DeviceAddr allocate_buffer(Buffer* buffer);
+    DeviceAddr allocate_scoped_l1(Buffer& buffer, const SubDeviceL1Scope::Lease& lease);
 
     // Set/clear device allocators for HYBRID mode mesh-level lockstep allocation.
     // When set, allocate_buffer() queries these allocators' per-bank ranges
@@ -219,15 +287,10 @@ public:
     // Overrides the current state with the given state, deallocating all of existing buffers.
     void override_state(const AllocatorState& state);
 
-    // Get allocated ranges from this allocator's L1 per-bank sub-allocator.
-    // Used at mesh-level allocation time to query device per-bank state.
-    std::vector<std::pair<DeviceAddr, DeviceAddr>> get_l1_allocated_ranges(
-        BankManager::AllocatorDependencies::AllocatorID allocator_id) const;
-
-    // Mirror a lockstep allocation (from the mesh-level allocator) into this allocator's lockstep sub-allocator.
-    // This marks the region as occupied so per-bank allocators avoid it.
-    void mirror_lockstep_allocation(DeviceAddr address, DeviceAddr size);
-    void unmirror_lockstep_allocation(DeviceAddr address);
+    // Physical bank identities remain global keys; HYBRID slots are private.
+    ttsl::Span<const L1BankId> l1_bank_ids() const { return l1_bank_ids_; }
+    L1Ranges get_l1_allocated_ranges() const;
+    L1Ranges get_l1_allocated_ranges(L1BankId bank) const;
 
     // Device-global L1 arena for allocations that outlive individual programs.
     PersistentL1Arena& persistent_l1() { return persistent_l1_; }
@@ -247,6 +310,8 @@ protected:
 
 private:
     friend class distributed::MeshDeviceImpl;
+    friend class SubDeviceL1Scope;
+    friend struct AllocatorFaultObservation;
     friend std::unordered_set<size_t> get_all_unsafe_tracked_ids();
 
     void register_active_trace(SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id);
@@ -265,6 +330,12 @@ private:
 
     // The same allocator lock outlives withdrawal just long enough for opaque
     // pins to release without calling through a destroyed allocator.
+    std::vector<std::pair<DeviceAddr, DeviceAddr>> mirror_ranges_locked(
+        std::optional<CoreCoord> core = std::nullopt) const;
+    L1Ranges l1_ranges_locked(std::optional<L1BankId> bank = std::nullopt) const;
+    BankManager::AllocatorDependencies::AllocatorID l1_allocator_id(L1BankId bank) const;
+    std::vector<L1BankId> l1_bank_ids_;
+    std::unordered_map<uint32_t, BankManager::AllocatorDependencies::AllocatorID> l1_allocator_ids_;
     std::shared_ptr<L1PinOwner> l1_pin_owner_;
     std::mutex& mutex_;
 

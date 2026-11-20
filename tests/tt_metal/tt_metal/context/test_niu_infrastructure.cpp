@@ -18,6 +18,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
@@ -34,6 +35,7 @@
 #include <tt-metalium/tt_metal.hpp>
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/mesh_device_view.hpp>
 #include <tt-metalium/mesh_workload.hpp>
 #include <tt-metalium/mesh_command_queue.hpp>
 #include <tt-metalium/mesh_buffer.hpp>
@@ -59,6 +61,14 @@
 #include "impl/program/program_execution.hpp"
 #include "impl/threading/thread_pool.hpp"
 #include "llrt/tt_cluster.hpp"
+
+#include "impl/memory_tracking/memory_stats_shm.hpp"
+#include "impl/memory_tracking/shm_tracking_processor.hpp"
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <mutex>
+#include <new>
 
 namespace {
 thread_local size_t unexpected_handoff_reads = 0;
@@ -1582,6 +1592,1687 @@ TEST_F(L1AllocationPinTest, DirectChildPinRejectsWholeMeshReleaseBeforeAnyOtherD
     EXPECT_TRUE(other->is_allocated());
     EXPECT_TRUE(pin.live());
 }
+
+// Draft insertion into test_niu_infrastructure.cpp, inside its existing namespace.
+// Reuses the real minimal MockMesh fixture; no firmware, pin, or retirement is fabricated.
+class MeshOwnedL1AllocationPinTest : public L1AllocationPinTest, public ::testing::WithParamInterface<bool> {
+protected:
+    using Pin = AllocatorImpl::L1AllocationPin;
+
+    struct AllocationSnapshot {
+        AllocatorImpl* allocator;
+        std::unordered_set<Buffer*> buffers;
+        Statistics statistics;
+        std::vector<std::pair<DeviceAddr, DeviceAddr>> lockstep_ranges;
+    };
+
+    void SetUp() override {
+        L1AllocationPinTest::SetUp();
+        if (HasFatalFailure()) {
+            return;
+        }
+        if (GetParam()) {
+            const auto manager = mesh->create_sub_device_manager(
+                {SubDevice(std::array{CoreRangeSet(CoreRange({0, 0}, {1, 0}))})}, 4 * 1024);
+            mesh->load_sub_device_manager(manager);
+            sub_device_id = SubDeviceId{0};
+        }
+    }
+
+    distributed::DeviceLocalBufferConfig local_config() const {
+        BufferShardingArgs args(
+            ShardSpecBuffer(
+                CoreRangeSet(CoreRange({0, 0}, {1, 0})),
+                std::array<uint32_t, 2>{32, 32},
+                ShardOrientation::ROW_MAJOR,
+                std::array<uint32_t, 2>{32, 32},
+                std::array<uint32_t, 2>{2, 1}),
+            TensorMemoryLayout::HEIGHT_SHARDED);
+        return distributed::DeviceLocalBufferConfig{
+            .page_size = 1024,
+            .buffer_type = BufferType::L1,
+            .sharding_args = args,
+            .sub_device_id = sub_device_id,
+        };
+    }
+
+    std::shared_ptr<distributed::MeshBuffer> allocate_mesh() {
+        return distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{2048}, local_config(), mesh.get());
+    }
+
+    AllocatorImpl& owner() { return sub_device_id ? *mesh->allocator_impl(*sub_device_id) : *mesh->allocator_impl(); }
+
+    std::vector<AllocationSnapshot> snapshot() {
+        std::vector<AllocatorImpl*> allocators{&owner()};
+        if (&owner() != mesh->allocator_impl().get()) {
+            allocators.push_back(mesh->allocator_impl().get());
+        }
+        for (auto* device : mesh->get_devices()) {
+            allocators.push_back(device->allocator_impl().get());
+        }
+        std::vector<AllocationSnapshot> result;
+        for (auto* allocator : allocators) {
+            result.push_back(
+                AllocationSnapshot{
+                    allocator,
+                    allocator->get_allocated_buffers(),
+                    allocator->get_statistics(BufferType::L1),
+                    allocator->get_l1_allocated_ranges()});
+        }
+        return result;
+    }
+
+    void expect_unchanged(const std::vector<AllocationSnapshot>& before) {
+        for (const auto& original : before) {
+            SCOPED_TRACE(original.allocator);
+            EXPECT_EQ(original.allocator->get_allocated_buffers(), original.buffers);
+            const auto current = original.allocator->get_statistics(BufferType::L1);
+            EXPECT_EQ(current.total_allocatable_size_bytes, original.statistics.total_allocatable_size_bytes);
+            EXPECT_EQ(current.total_allocated_bytes, original.statistics.total_allocated_bytes);
+            EXPECT_EQ(current.total_free_bytes, original.statistics.total_free_bytes);
+            EXPECT_EQ(current.largest_free_block_bytes, original.statistics.largest_free_block_bytes);
+            EXPECT_EQ(original.allocator->get_l1_allocated_ranges(), original.lockstep_ranges);
+        }
+    }
+
+    std::optional<SubDeviceId> sub_device_id;
+};
+
+TEST_P(MeshOwnedL1AllocationPinTest, RegisteredBackingOwnerPinsExactPhysicalChildSubrange) {
+    auto allocation = allocate_mesh();
+    auto* backing = allocation->get_backing_buffer();
+    ASSERT_NE(backing, nullptr);
+    ASSERT_EQ(backing->device(), mesh.get());
+    ASSERT_EQ(backing->allocator(), owner().view().get());
+    ASSERT_TRUE(owner().get_allocated_buffers().contains(backing));
+    const distributed::MeshCoordinate coordinate{0, 1};
+    auto* child = allocation->get_device_buffer(coordinate);
+    ASSERT_NE(child, nullptr);
+    ASSERT_NE(child, backing);
+    ASSERT_FALSE(experimental::per_core_allocation::is_per_core_allocation(*child));
+    ASSERT_EQ(child->aligned_size_per_bank(), 1024u);
+    const auto base = child->address();
+    const auto before = snapshot();
+    std::optional<Pin> pin;
+    ASSERT_NO_THROW(pin.emplace(owner().pin_l1(allocation, coordinate, CoreCoord{1, 0}, BufferRegion{64, 128})));
+    ASSERT_TRUE(pin->live());
+    EXPECT_EQ(&pin->buffer(), child);
+    EXPECT_EQ(pin->allocation_id(), child->unique_id());
+    EXPECT_NE(pin->allocation_id(), backing->unique_id());
+    EXPECT_EQ(pin->device(), mesh->impl().get_device(coordinate));
+    EXPECT_NE(pin->device(), mesh.get());
+    EXPECT_EQ(pin->core(), CoreCoord(1, 0));
+    EXPECT_EQ(pin->begin(), base + 64);
+    EXPECT_EQ(pin->end(), base + 192);
+    auto inspection = pin->view().inspect();
+    ASSERT_TRUE(inspection.has_value());
+    EXPECT_TRUE(inspection->live());
+    EXPECT_EQ(&inspection->buffer(), child);
+    EXPECT_EQ(inspection->allocation_id(), child->unique_id());
+    EXPECT_EQ(inspection->device(), mesh->impl().get_device(coordinate));
+    EXPECT_EQ(inspection->core(), CoreCoord(1, 0));
+    EXPECT_EQ(inspection->begin(), base + 64);
+    EXPECT_EQ(inspection->end(), base + 192);
+    expect_unchanged(before);
+}
+
+TEST_P(MeshOwnedL1AllocationPinTest, PhysicalAllocatorCannotSilentlyRedispatchBackingOwnership) {
+    auto allocation = allocate_mesh();
+    ASSERT_NE(allocation->get_backing_buffer(), nullptr);
+    const auto before = snapshot();
+    for (const auto& coordinate : {distributed::MeshCoordinate{0, 0}, distributed::MeshCoordinate{0, 1}}) {
+        auto* physical = mesh->impl().get_device(coordinate);
+        EXPECT_THROW(
+            physical->allocator_impl()->pin_l1(allocation, coordinate, CoreCoord{0, 0}, BufferRegion{0, 32}),
+            std::runtime_error);
+        EXPECT_TRUE(allocation->is_allocated());
+        EXPECT_TRUE(allocation->get_device_buffer(coordinate)->is_allocated());
+        expect_unchanged(before);
+    }
+    if (sub_device_id) {
+        EXPECT_THROW(
+            mesh->allocator_impl()->pin_l1(
+                allocation, distributed::MeshCoordinate{0, 0}, CoreCoord{0, 0}, BufferRegion{0, 32}),
+            std::runtime_error);
+        expect_unchanged(before);
+    }
+    EXPECT_NO_THROW(allocation->deallocate());
+}
+
+TEST_P(MeshOwnedL1AllocationPinTest, MultipleCoordinatesRetainTheirOwnPhysicalIdentitiesUntilLastToken) {
+    const auto initial = snapshot();
+    auto allocation = allocate_mesh();
+    const distributed::MeshCoordinate first_coordinate{0, 0};
+    const distributed::MeshCoordinate second_coordinate{0, 1};
+    auto* first_child = allocation->get_device_buffer(first_coordinate);
+    auto* second_child = allocation->get_device_buffer(second_coordinate);
+    std::optional<Pin> first;
+    std::optional<Pin> second;
+    ASSERT_NO_THROW(first.emplace(owner().pin_l1(allocation, first_coordinate, CoreCoord{0, 0}, BufferRegion{32, 64})));
+    ASSERT_NO_THROW(
+        second.emplace(owner().pin_l1(allocation, second_coordinate, CoreCoord{1, 0}, BufferRegion{256, 128})));
+    EXPECT_EQ(&first->buffer(), first_child);
+    EXPECT_EQ(&second->buffer(), second_child);
+    EXPECT_EQ(first->device(), mesh->impl().get_device(first_coordinate));
+    EXPECT_EQ(second->device(), mesh->impl().get_device(second_coordinate));
+    EXPECT_NE(first->device(), second->device());
+    EXPECT_EQ(first->allocation_id(), first_child->unique_id());
+    EXPECT_EQ(second->allocation_id(), second_child->unique_id());
+    EXPECT_NE(first->allocation_id(), second->allocation_id());
+    EXPECT_EQ(first->begin(), first_child->address() + 32);
+    EXPECT_EQ(second->begin(), second_child->address() + 256);
+    std::optional<Pin> moved(std::move(*first));
+    first.reset();
+    EXPECT_TRUE(moved->live());
+    moved.reset();
+    EXPECT_TRUE(second->live());
+    EXPECT_THROW(allocation->deallocate(), std::runtime_error);
+    EXPECT_TRUE(first_child->is_allocated());
+    EXPECT_TRUE(second_child->is_allocated());
+    second.reset();
+    EXPECT_NO_THROW(allocation->deallocate());
+    expect_unchanged(initial);
+}
+
+TEST_P(MeshOwnedL1AllocationPinTest, ExplicitMeshAndBackingReleaseRejectBeforeAnySideEffect) {
+    auto allocation = allocate_mesh();
+    auto unrelated = allocate_mesh();
+    const distributed::MeshCoordinate coordinate{0, 1};
+    auto* backing = allocation->get_backing_buffer();
+    auto* child = allocation->get_device_buffer(coordinate);
+    std::optional<Pin> pin;
+    ASSERT_NO_THROW(pin.emplace(owner().pin_l1(allocation, coordinate, CoreCoord{0, 0}, BufferRegion{0, 32})));
+    const auto before = snapshot();
+    EXPECT_THROW(allocation->deallocate(), std::runtime_error);
+    expect_unchanged(before);
+    EXPECT_THROW(backing->impl().deallocate(*backing), std::runtime_error);
+    expect_unchanged(before);
+    EXPECT_THROW(owner().deallocate_buffer(backing), std::runtime_error);
+    expect_unchanged(before);
+    EXPECT_TRUE(allocation->is_allocated());
+    EXPECT_TRUE(backing->is_allocated());
+    EXPECT_TRUE(child->is_allocated());
+    EXPECT_TRUE(allocation->get_device_buffer(distributed::MeshCoordinate{0, 0})->is_allocated());
+    EXPECT_TRUE(pin->live());
+    EXPECT_NO_THROW(unrelated->deallocate());
+    EXPECT_FALSE(unrelated->is_allocated());
+    EXPECT_TRUE(pin->live());
+}
+
+TEST_P(MeshOwnedL1AllocationPinTest, OwnerBulkReleaseAndClearRejectWithoutDroppingUnrelatedReservations) {
+    auto allocation = allocate_mesh();
+    auto unrelated = allocate_mesh();
+    std::optional<Pin> pin;
+    ASSERT_NO_THROW(pin.emplace(
+        owner().pin_l1(allocation, distributed::MeshCoordinate{0, 1}, CoreCoord{0, 0}, BufferRegion{0, 32})));
+    const auto before = snapshot();
+    EXPECT_THROW(owner().deallocate_buffers(), std::runtime_error);
+    expect_unchanged(before);
+    EXPECT_THROW(owner().clear(), std::runtime_error);
+    expect_unchanged(before);
+    EXPECT_TRUE(allocation->get_backing_buffer()->is_allocated());
+    EXPECT_TRUE(unrelated->get_backing_buffer()->is_allocated());
+    EXPECT_TRUE(pin->live());
+    EXPECT_NO_THROW(unrelated->deallocate());
+    EXPECT_TRUE(pin->live());
+}
+
+TEST_P(MeshOwnedL1AllocationPinTest, MoveConstructionAndBothAssignmentDirectionsPreservePinnedOwners) {
+    auto allocation = allocate_mesh();
+    auto other = allocate_mesh();
+    const distributed::MeshCoordinate coordinate{0, 1};
+    auto* original_backing = allocation->get_backing_buffer();
+    auto* original_child = allocation->get_device_buffer(coordinate);
+    auto* other_backing = other->get_backing_buffer();
+    auto* other_child = other->get_device_buffer(coordinate);
+    std::optional<Pin> pin;
+    ASSERT_NO_THROW(pin.emplace(owner().pin_l1(allocation, coordinate, CoreCoord{0, 0}, BufferRegion{0, 32})));
+    const auto before = snapshot();
+    EXPECT_THROW({ distributed::MeshBuffer moved(std::move(*allocation)); }, std::runtime_error);
+    expect_unchanged(before);
+    EXPECT_THROW(*other = std::move(*allocation), std::runtime_error);
+    expect_unchanged(before);
+    EXPECT_THROW(*allocation = std::move(*other), std::runtime_error);
+    expect_unchanged(before);
+    EXPECT_EQ(allocation->get_backing_buffer(), original_backing);
+    EXPECT_EQ(allocation->get_device_buffer(coordinate), original_child);
+    EXPECT_EQ(other->get_backing_buffer(), other_backing);
+    EXPECT_EQ(other->get_device_buffer(coordinate), other_child);
+    EXPECT_TRUE(pin->live());
+    pin.reset();
+    EXPECT_NO_THROW(*other = std::move(*allocation));
+    EXPECT_FALSE(allocation->is_allocated());
+    EXPECT_EQ(other->get_device_buffer(coordinate), original_child);
+    ASSERT_NO_THROW(pin.emplace(owner().pin_l1(other, coordinate, CoreCoord{0, 0}, BufferRegion{0, 32})));
+    EXPECT_EQ(&pin->buffer(), original_child);
+    EXPECT_TRUE(pin->live());
+}
+
+TEST_P(MeshOwnedL1AllocationPinTest, LastTokenRetainsBackingAndChildrenThenRestoresCapacity) {
+    const auto initial = snapshot();
+    auto allocation = allocate_mesh();
+    const auto allocated = snapshot();
+    std::weak_ptr<distributed::MeshBuffer> retained_mesh = allocation;
+    std::weak_ptr<Buffer> retained_backing = allocation->get_backing_buffer()->shared_from_this();
+    std::weak_ptr<Buffer> first_child =
+        allocation->get_device_buffer(distributed::MeshCoordinate{0, 0})->shared_from_this();
+    std::weak_ptr<Buffer> second_child =
+        allocation->get_device_buffer(distributed::MeshCoordinate{0, 1})->shared_from_this();
+    std::optional<Pin> first;
+    std::optional<Pin> last;
+    ASSERT_NO_THROW(first.emplace(
+        owner().pin_l1(allocation, distributed::MeshCoordinate{0, 0}, CoreCoord{0, 0}, BufferRegion{0, 32})));
+    ASSERT_NO_THROW(last.emplace(
+        owner().pin_l1(allocation, distributed::MeshCoordinate{0, 1}, CoreCoord{1, 0}, BufferRegion{64, 32})));
+    allocation.reset();
+    EXPECT_FALSE(retained_mesh.expired());
+    EXPECT_FALSE(retained_backing.expired());
+    EXPECT_FALSE(first_child.expired());
+    EXPECT_FALSE(second_child.expired());
+    if (sub_device_id) {
+        EXPECT_THROW(mesh->load_sub_device_manager(mesh->get_default_sub_device_manager_id()), std::runtime_error);
+    }
+    expect_unchanged(allocated);
+    first.reset();
+    EXPECT_TRUE(last->live());
+    EXPECT_FALSE(retained_mesh.expired());
+    EXPECT_FALSE(retained_backing.expired());
+    expect_unchanged(allocated);
+    EXPECT_NO_THROW(last.reset());
+    EXPECT_TRUE(retained_mesh.expired());
+    EXPECT_TRUE(retained_backing.expired());
+    EXPECT_TRUE(first_child.expired());
+    EXPECT_TRUE(second_child.expired());
+    expect_unchanged(initial);
+    auto retry = allocate_mesh();
+    EXPECT_TRUE(retry->is_allocated());
+    EXPECT_NO_THROW(retry->deallocate());
+    expect_unchanged(initial);
+    if (sub_device_id) {
+        EXPECT_NO_THROW(mesh->load_sub_device_manager(mesh->get_default_sub_device_manager_id()));
+        EXPECT_EQ(mesh->get_active_sub_device_manager_id(), mesh->get_default_sub_device_manager_id());
+    }
+}
+
+TEST_P(MeshOwnedL1AllocationPinTest, LastInspectionOwnsTheAllocationAfterTheOriginalTokenIsReleased) {
+    const auto initial = snapshot();
+    auto allocation = allocate_mesh();
+    std::weak_ptr<distributed::MeshBuffer> retained_mesh = allocation;
+    std::weak_ptr<Buffer> retained_backing = allocation->get_backing_buffer()->shared_from_this();
+    std::optional<Pin> pin;
+    ASSERT_NO_THROW(pin.emplace(
+        owner().pin_l1(allocation, distributed::MeshCoordinate{0, 1}, CoreCoord{0, 0}, BufferRegion{32, 64})));
+    const auto view = pin->view();
+    auto inspection = view.inspect();
+    ASSERT_TRUE(inspection.has_value());
+    allocation.reset();
+    pin.reset();
+    EXPECT_TRUE(inspection->live());
+    EXPECT_FALSE(retained_mesh.expired());
+    EXPECT_FALSE(retained_backing.expired());
+    EXPECT_NO_THROW(inspection.reset());
+    EXPECT_TRUE(retained_mesh.expired());
+    EXPECT_TRUE(retained_backing.expired());
+    EXPECT_FALSE(view.inspect().has_value());
+    expect_unchanged(initial);
+}
+
+TEST_P(MeshOwnedL1AllocationPinTest, InvalidCoreRangeAndNonOwningViewRequestsLeaveNoPinOrReservation) {
+    auto allocation = allocate_mesh();
+    auto view = distributed::MeshBuffer::create(
+        distributed::ReplicatedBufferConfig{2048}, local_config(), mesh.get(), allocation->address());
+    ASSERT_EQ(view->get_backing_buffer(), nullptr);
+    const distributed::MeshCoordinate coordinate{0, 0};
+    const auto before = snapshot();
+    EXPECT_THROW(owner().pin_l1(view, coordinate, CoreCoord{0, 0}, BufferRegion{0, 32}), std::runtime_error);
+    expect_unchanged(before);
+    EXPECT_THROW(owner().pin_l1(allocation, coordinate, CoreCoord{2, 0}, BufferRegion{0, 32}), std::runtime_error);
+    expect_unchanged(before);
+    EXPECT_THROW(owner().pin_l1(allocation, coordinate, CoreCoord{0, 0}, BufferRegion{0, 0}), std::runtime_error);
+    expect_unchanged(before);
+    EXPECT_THROW(owner().pin_l1(allocation, coordinate, CoreCoord{0, 0}, BufferRegion{1024, 1}), std::runtime_error);
+    expect_unchanged(before);
+    EXPECT_THROW(
+        owner().pin_l1(allocation, coordinate, CoreCoord{0, 0}, BufferRegion{UINT64_MAX, 2}), std::runtime_error);
+    expect_unchanged(before);
+    EXPECT_TRUE(allocation->get_backing_buffer()->is_allocated());
+    EXPECT_TRUE(allocation->get_device_buffer(coordinate)->is_allocated());
+    EXPECT_NO_THROW(view->deallocate());
+    EXPECT_NO_THROW(allocation->deallocate());
+    const auto released = snapshot();
+    EXPECT_THROW(owner().pin_l1(allocation, coordinate, CoreCoord{0, 0}, BufferRegion{0, 32}), std::runtime_error);
+    expect_unchanged(released);
+}
+
+// Additional ordinary MeshDevice-owned pin cases. Insert before the original
+// MeshOwnedL1AllocationPinTest instantiation; preserve its first nine tests.
+TEST_P(MeshOwnedL1AllocationPinTest, RemoteCoordinateRejectsBeforePinOrReservationChanges) {
+    const auto initial = snapshot();
+    auto capture_all_allocators = [&] {
+        auto result = initial;
+        for (auto& entry : result) {
+            entry.buffers = entry.allocator->get_allocated_buffers();
+            entry.statistics = entry.allocator->get_statistics(BufferType::L1);
+            entry.lockstep_ranges = entry.allocator->get_l1_allocated_ranges();
+        }
+        return result;
+    };
+    // Existing SDK view construction exercises a valid remote coordinate with
+    // one real local owner. ScopedDevices continues owning both actual Devices.
+    // This is a software branch test, not multi-rank execution qualification.
+    struct ScopedMixedView {
+        std::shared_ptr<distributed::MeshDevice> owner;
+        distributed::MeshDeviceView& view;
+        distributed::MeshDeviceView saved;
+        explicit ScopedMixedView(const std::shared_ptr<distributed::MeshDevice>& mesh) :
+            owner(mesh), view(const_cast<distributed::MeshDeviceView&>(owner->get_view())), saved(view) {
+            view = distributed::MeshDeviceView(
+                saved.shape(),
+                std::vector<distributed::MaybeRemote<IDevice*>>{
+                    distributed::MaybeRemote<IDevice*>::local(owner->impl().get_device({0, 0})),
+                    distributed::MaybeRemote<IDevice*>::remote()},
+                saved.get_fabric_node_ids());
+        }
+        ~ScopedMixedView() { view = std::move(saved); }
+    };
+    {
+        // Build the real allocation with the valid single-rank topology. Only
+        // pin admission observes the temporary remote coordinate; constructing
+        // a new mesh allocation in that view would require real MPI co-owners.
+        auto allocation = allocate_mesh();
+        ASSERT_NE(allocation->get_backing_buffer(), nullptr);
+        ASSERT_TRUE(owner().get_allocated_buffers().contains(allocation->get_backing_buffer()));
+        {
+            ScopedMixedView mixed(mesh);
+            ASSERT_TRUE(mesh->impl().is_local(distributed::MeshCoordinate{0, 0}));
+            ASSERT_FALSE(mesh->impl().is_local(distributed::MeshCoordinate{0, 1}));
+            const auto before = capture_all_allocators();
+            EXPECT_THROW(
+                owner().pin_l1(allocation, distributed::MeshCoordinate{0, 1}, CoreCoord{0, 0}, BufferRegion{0, 32}),
+                std::runtime_error);
+            expect_unchanged(before);
+            EXPECT_TRUE(allocation->is_allocated());
+            EXPECT_TRUE(allocation->get_device_buffer(distributed::MeshCoordinate{0, 0})->is_allocated());
+        }
+        // Restore before cleanup, including on fatal failure, so every actual
+        // local reservation is released through its original owning view.
+        EXPECT_NO_THROW(allocation->deallocate());
+    }
+    expect_unchanged(initial);
+    EXPECT_TRUE(mesh->impl().is_local(distributed::MeshCoordinate{0, 1}));
+}
+
+TEST_P(MeshOwnedL1AllocationPinTest, ForeignCallerControlBlockRetainsTheActualFactoryOwner) {
+    const auto initial = snapshot();
+    auto allocation = allocate_mesh();
+    const distributed::MeshCoordinate coordinate{0, 1};
+    auto* child = allocation->get_device_buffer(coordinate);
+    std::weak_ptr<distributed::MeshBuffer> retained = allocation;
+    std::weak_ptr<Buffer> retained_backing = allocation->get_backing_buffer()->shared_from_this();
+    // This caller owns a different control block for the same real SDK object.
+    std::shared_ptr<distributed::MeshBuffer> caller(allocation.get(), [](distributed::MeshBuffer*) {});
+    std::weak_ptr<distributed::MeshBuffer> caller_control = caller;
+    std::optional<Pin> pin;
+    const auto before = snapshot();
+    ASSERT_NO_THROW(pin.emplace(owner().pin_l1(caller, coordinate, CoreCoord{0, 0}, BufferRegion{32, 64})));
+    EXPECT_EQ(&pin->buffer(), child);
+    EXPECT_EQ(pin->allocation_id(), child->unique_id());
+    EXPECT_EQ(pin->begin(), child->address() + 32);
+    expect_unchanged(before);
+    caller.reset();
+    EXPECT_TRUE(caller_control.expired());
+    allocation.reset();
+    EXPECT_FALSE(retained.expired());
+    EXPECT_FALSE(retained_backing.expired());
+    EXPECT_TRUE(pin->live());
+    EXPECT_NO_THROW(pin.reset());
+    EXPECT_TRUE(retained.expired());
+    EXPECT_TRUE(retained_backing.expired());
+    expect_unchanged(initial);
+}
+
+TEST_P(MeshOwnedL1AllocationPinTest, CallerCreatedMovedOwnerAndNullMeshCannotIssuePins) {
+    const auto initial = snapshot();
+    auto allocation = allocate_mesh();
+    const distributed::MeshCoordinate coordinate{0, 1};
+    auto* backing = allocation->get_backing_buffer();
+    auto* child = allocation->get_device_buffer(coordinate);
+    auto moved = std::make_shared<distributed::MeshBuffer>(std::move(*allocation));
+    std::shared_ptr<distributed::MeshBuffer> caller(moved.get(), [](distributed::MeshBuffer*) {});
+    ASSERT_FALSE(allocation->is_allocated());
+    ASSERT_TRUE(moved->is_allocated());
+    const auto before = snapshot();
+    EXPECT_THROW(owner().pin_l1(moved, coordinate, CoreCoord{0, 0}, BufferRegion{0, 32}), std::runtime_error);
+    expect_unchanged(before);
+    EXPECT_THROW(owner().pin_l1(caller, coordinate, CoreCoord{0, 0}, BufferRegion{0, 32}), std::runtime_error);
+    expect_unchanged(before);
+    EXPECT_THROW(
+        owner().pin_l1(std::shared_ptr<distributed::MeshBuffer>{}, coordinate, CoreCoord{0, 0}, BufferRegion{0, 32}),
+        std::runtime_error);
+    expect_unchanged(before);
+    EXPECT_EQ(moved->get_backing_buffer(), backing);
+    EXPECT_EQ(moved->get_device_buffer(coordinate), child);
+    EXPECT_TRUE(backing->is_allocated());
+    EXPECT_TRUE(child->is_allocated());
+    caller.reset();
+    EXPECT_NO_THROW(moved->deallocate());
+    expect_unchanged(initial);
+}
+
+// Subdevice allocation itself requires sharded L1. Exercise the two unsupported
+// pin types with actual default-owner allocations so rejection reaches pin_l1.
+class MeshOwnedL1PinTypeRejectionTest : public L1AllocationPinTest {
+protected:
+    struct Snapshot {
+        AllocatorImpl* allocator;
+        std::unordered_set<Buffer*> buffers;
+        std::array<Statistics, 2> statistics;
+        std::vector<std::pair<DeviceAddr, DeviceAddr>> ranges;
+    };
+    std::vector<Snapshot> snapshot() {
+        std::vector<AllocatorImpl*> allocators{mesh->allocator_impl().get()};
+        for (auto* device : mesh->get_devices()) {
+            allocators.push_back(device->allocator_impl().get());
+        }
+        std::vector<Snapshot> result;
+        for (auto* allocator : allocators) {
+            result.push_back(
+                {allocator,
+                 allocator->get_allocated_buffers(),
+                 {allocator->get_statistics(BufferType::L1), allocator->get_statistics(BufferType::DRAM)},
+                 allocator->get_l1_allocated_ranges()});
+        }
+        return result;
+    }
+    void expect_unchanged(const std::vector<Snapshot>& before) {
+        for (const auto& entry : before) {
+            SCOPED_TRACE(entry.allocator);
+            EXPECT_EQ(entry.allocator->get_allocated_buffers(), entry.buffers);
+            size_t index = 0;
+            for (const auto type : {BufferType::L1, BufferType::DRAM}) {
+                const auto current = entry.allocator->get_statistics(type);
+                const auto& original = entry.statistics[index++];
+                EXPECT_EQ(current.total_allocatable_size_bytes, original.total_allocatable_size_bytes);
+                EXPECT_EQ(current.total_allocated_bytes, original.total_allocated_bytes);
+                EXPECT_EQ(current.total_free_bytes, original.total_free_bytes);
+                EXPECT_EQ(current.largest_free_block_bytes, original.largest_free_block_bytes);
+            }
+            EXPECT_EQ(entry.allocator->get_l1_allocated_ranges(), entry.ranges);
+        }
+    }
+    void expect_type_rejected(BufferType type, BufferShardingArgs args) {
+        const auto initial = snapshot();
+        const distributed::DeviceLocalBufferConfig local{
+            .page_size = 1024,
+            .buffer_type = type,
+            .sharding_args = std::move(args),
+        };
+        auto allocation = distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{2048}, local, mesh.get());
+        auto* backing = allocation->get_backing_buffer();
+        ASSERT_NE(backing, nullptr);
+        ASSERT_EQ(backing->device(), mesh.get());
+        ASSERT_TRUE(mesh->allocator_impl()->get_allocated_buffers().contains(backing));
+        ASSERT_EQ(backing->buffer_type(), type);
+        const auto before = snapshot();
+        EXPECT_THROW(
+            mesh->allocator_impl()->pin_l1(
+                allocation, distributed::MeshCoordinate{0, 1}, CoreCoord{0, 0}, BufferRegion{0, 32}),
+            std::runtime_error);
+        expect_unchanged(before);
+        EXPECT_TRUE(backing->is_allocated());
+        EXPECT_TRUE(allocation->is_allocated());
+        EXPECT_NO_THROW(allocation->deallocate());
+        expect_unchanged(initial);
+    }
+};
+
+TEST_F(MeshOwnedL1PinTypeRejectionTest, ShardedDramRejectsBeforePinOrReservationChanges) {
+    ASSERT_TRUE(mesh->allocator_impl()->has_bank(BufferType::DRAM, CoreCoord{0, 0}));
+    ASSERT_TRUE(mesh->allocator_impl()->has_bank(BufferType::DRAM, CoreCoord{1, 0}));
+    BufferShardingArgs args(
+        ShardSpecBuffer(
+            CoreRangeSet(CoreRange({0, 0}, {1, 0})),
+            std::array<uint32_t, 2>{32, 32},
+            ShardOrientation::ROW_MAJOR,
+            std::array<uint32_t, 2>{32, 32},
+            std::array<uint32_t, 2>{2, 1}),
+        TensorMemoryLayout::HEIGHT_SHARDED);
+    expect_type_rejected(BufferType::DRAM, std::move(args));
+}
+
+TEST_F(MeshOwnedL1PinTypeRejectionTest, InterleavedL1RejectsWithoutInventingAnExactCoreRange) {
+    BufferShardingArgs args(std::nullopt, TensorMemoryLayout::INTERLEAVED);
+    ASSERT_FALSE(is_sharded(args.buffer_layout()));
+    expect_type_rejected(BufferType::L1, std::move(args));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    BackingOwner,
+    MeshOwnedL1AllocationPinTest,
+    ::testing::Values(false, true),
+    [](const ::testing::TestParamInfo<bool>& info) { return info.param ? "Subdevice" : "Default"; });
+
+// Independent insertion after the first-slice pin tests in test_niu_infrastructure.cpp.
+// The parent mesh retains physical Devices while the owning submesh is withdrawn.
+class MeshOwnedL1PinLifetimeTest : public L1AllocationPinTest, public ::testing::WithParamInterface<bool> {
+protected:
+    void drain_before_physical_close() {
+        // Subdevice-manager loading can issue real CQ configuration work.
+        // Complete it while the original physical devices are still live;
+        // the withdrawal assertions below continue to exercise pin/backing drain.
+        for (auto* owner : {owned_mesh.get(), mesh.get()}) {
+            for (uint8_t cq = 0; cq < owner->num_hw_cqs(); ++cq) {
+                owner->impl().mesh_command_queue_base(cq).wait_for_completion(false);
+            }
+            for (uint8_t cq = 0; cq < owner->num_hw_cqs(); ++cq) {
+                auto& queue = owner->impl().mesh_command_queue_base(cq);
+                queue.finish_and_reset_in_use();
+                ASSERT_FALSE(queue.in_use());
+            }
+        }
+    }
+
+    using Pin = AllocatorImpl::L1AllocationPin;
+    using Inspection = Pin::Inspection;
+
+    void SetUp() override {
+        L1AllocationPinTest::SetUp();
+        if (HasFatalFailure()) {
+            return;
+        }
+        owned_mesh = make_owner_mesh();
+    }
+
+    void TearDown() override {
+        // Keep actual physical Device ownership with the parent until every
+        // withdrawn child mesh and late allocation in this fixture is gone.
+        if (owned_mesh) {
+            for (auto* device : mesh->get_devices()) {
+                if (!device->is_initialized()) {
+                    for (auto* member : mesh->get_devices()) {
+                        if (member->is_initialized()) {
+                            EXPECT_TRUE(member->close());
+                        }
+                    }
+                    break;
+                }
+            }
+            EXPECT_TRUE(owned_mesh->close());
+            owned_mesh.reset();
+        }
+        L1AllocationPinTest::TearDown();
+    }
+
+    std::shared_ptr<distributed::MeshDevice> make_owner_mesh() {
+        auto result = mesh->create_submesh(distributed::MeshShape{1, 2});
+        if (GetParam()) {
+            const auto manager = result->create_sub_device_manager(
+                {SubDevice(std::array{CoreRangeSet(CoreRange({0, 0}, {1, 0}))})}, 4 * 1024);
+            result->load_sub_device_manager(manager);
+        }
+        return result;
+    }
+
+    AllocatorImpl& allocator(distributed::MeshDevice& device) {
+        return GetParam() ? *device.allocator_impl(SubDeviceId{0}) : *device.allocator_impl();
+    }
+
+    std::shared_ptr<distributed::MeshBuffer> allocate(distributed::MeshDevice& device) {
+        const BufferShardingArgs sharding(
+            ShardSpecBuffer(
+                CoreRangeSet(CoreRange({0, 0}, {1, 0})),
+                std::array<uint32_t, 2>{32, 32},
+                ShardOrientation::ROW_MAJOR,
+                std::array<uint32_t, 2>{32, 32},
+                std::array<uint32_t, 2>{2, 1}),
+            TensorMemoryLayout::HEIGHT_SHARDED);
+        const distributed::DeviceLocalBufferConfig local{
+            .page_size = 1024,
+            .buffer_type = BufferType::L1,
+            .sharding_args = sharding,
+            .sub_device_id = GetParam() ? std::optional<SubDeviceId>{SubDeviceId{0}} : std::nullopt,
+        };
+        return distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{2048}, local, &device);
+    }
+
+    std::vector<std::vector<std::pair<DeviceAddr, DeviceAddr>>> physical_ranges() {
+        std::vector<std::vector<std::pair<DeviceAddr, DeviceAddr>>> result;
+        for (auto* device : mesh->get_devices()) {
+            result.push_back(device->allocator_impl()->get_l1_allocated_ranges());
+        }
+        return result;
+    }
+
+    // Observes an actual owning Buffer destructor and pauses that destructor.
+    // There is no IGraphHooks interception or deallocation/allocation bypass.
+    struct BackingDeallocationBarrier final : IGraphProcessor {
+        explicit BackingDeallocationBarrier(Buffer* backing) :
+            backing(backing), resume(released.get_future().share()) {}
+        bool is_capture_processor() const override { return false; }
+        void track_deallocate(Buffer* buffer) override {
+            if (buffer != backing || observed.exchange(true, std::memory_order_acq_rel)) {
+                return;
+            }
+            entered.set_value();
+            if (resume.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+                timed_out.store(true, std::memory_order_release);
+            }
+        }
+        Buffer* const backing;
+        std::promise<void> entered;
+        std::promise<void> released;
+        std::shared_future<void> resume;
+        std::atomic<bool> observed{false};
+        std::atomic<bool> timed_out{false};
+    };
+
+    void expect_close_drains_last_release(bool last_owner_is_inspection) {
+        auto allocation = allocate(*owned_mesh);
+        std::weak_ptr<distributed::MeshBuffer> retained_mesh = allocation;
+        std::weak_ptr<Buffer> retained_backing = allocation->get_backing_buffer()->shared_from_this();
+        auto barrier = std::make_shared<BackingDeallocationBarrier>(allocation->get_backing_buffer());
+        auto entered = barrier->entered.get_future();
+        std::optional<Pin> pin;
+        std::optional<Inspection> inspection;
+        ASSERT_NO_THROW(pin.emplace(
+            allocator(*owned_mesh)
+                .pin_l1(allocation, distributed::MeshCoordinate{0, 1}, CoreCoord{0, 0}, BufferRegion{0, 32})));
+        if (last_owner_is_inspection) {
+            inspection = pin->view().inspect();
+            ASSERT_TRUE(inspection.has_value());
+            pin.reset();
+        }
+        // A separate real allocation witnesses revocation of this same owner.
+        // Its strong pin remains alive, so an empty View cannot mean that the
+        // witness State expired. No Inspection survives a full expression.
+        auto witness_allocation = allocate(*owned_mesh);
+        std::optional<Pin> witness_pin;
+        ASSERT_NO_THROW(witness_pin.emplace(
+            allocator(*owned_mesh)
+                .pin_l1(witness_allocation, distributed::MeshCoordinate{0, 0}, CoreCoord{0, 0}, BufferRegion{0, 32})));
+        const auto witness_view = witness_pin->view();
+        ASSERT_TRUE(witness_pin->live());
+        ASSERT_TRUE(witness_view.inspect().has_value());
+        allocation.reset();
+        auto release = std::async(
+            std::launch::async, [pin = std::move(pin), inspection = std::move(inspection), barrier]() mutable {
+                auto& tracker = GraphTracker::instance();
+                tracker.push_processor(barrier);
+                inspection.reset();
+                pin.reset();
+                tracker.pop_processor();
+            });
+        const auto entered_status = entered.wait_for(std::chrono::seconds(5));
+        EXPECT_EQ(entered_status, std::future_status::ready);
+        if (entered_status != std::future_status::ready) {
+            barrier->released.set_value();
+            EXPECT_EQ(release.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+            EXPECT_NO_THROW(release.get());
+            return;
+        }
+        std::promise<void> close_started;
+        auto started = close_started.get_future();
+        auto close = std::async(std::launch::async, [&, owner = owned_mesh] {
+            close_started.set_value();
+            return owner->close();
+        });
+        EXPECT_EQ(started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        const auto withdrawal_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        bool withdrawal_observed = false;
+        do {
+            // The temporary Inspection, when present, is destroyed here before
+            // yielding. Holding the first allocation's Inspection would prevent
+            // its last release from reaching the already observed destructor.
+            if (!witness_view.inspect().has_value()) {
+                withdrawal_observed = true;
+                break;
+            }
+            std::this_thread::yield();
+        } while (std::chrono::steady_clock::now() < withdrawal_deadline);
+        EXPECT_TRUE(withdrawal_observed) << "Owner close did not revoke the independently retained real pin";
+        EXPECT_FALSE(witness_pin->live());
+        // Revocation has been observed while the first real backing destructor
+        // remains paused. Close must still be draining that active release.
+        EXPECT_FALSE(barrier->timed_out.load(std::memory_order_acquire));
+        EXPECT_EQ(close.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+        // No fatal assertion may bypass release and joining after threads start.
+        barrier->released.set_value();
+        EXPECT_EQ(release.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        EXPECT_NO_THROW(release.get());
+        EXPECT_EQ(close.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        EXPECT_TRUE(close.get());
+        EXPECT_FALSE(barrier->timed_out.load(std::memory_order_acquire));
+        EXPECT_TRUE(retained_mesh.expired());
+        EXPECT_TRUE(retained_backing.expired());
+        EXPECT_FALSE(witness_view.inspect().has_value());
+        EXPECT_NO_THROW(witness_pin.reset());
+        EXPECT_NO_THROW(witness_allocation.reset());
+        for (auto* device : mesh->get_devices()) {
+            EXPECT_TRUE(device->is_initialized());
+        }
+    }
+
+    void expect_late_release_preserves_reused_mirror(bool retain_pin) {
+        const auto initial_ranges = physical_ranges();
+        auto old_allocation = allocate(*owned_mesh);
+        const auto old_address = old_allocation->address();
+        std::weak_ptr<Buffer> old_backing = old_allocation->get_backing_buffer()->shared_from_this();
+        std::optional<Pin> old_pin;
+        std::optional<Inspection> old_inspection;
+        if (retain_pin) {
+            ASSERT_NO_THROW(old_pin.emplace(
+                allocator(*owned_mesh)
+                    .pin_l1(old_allocation, distributed::MeshCoordinate{0, 1}, CoreCoord{0, 0}, BufferRegion{32, 64})));
+            old_inspection = old_pin->view().inspect();
+            ASSERT_TRUE(old_inspection.has_value());
+        }
+        ASSERT_TRUE(owned_mesh->close());
+        for (auto* device : mesh->get_devices()) {
+            ASSERT_TRUE(device->is_initialized());
+        }
+        if (retain_pin) {
+            EXPECT_FALSE(old_pin->live());
+            EXPECT_FALSE(old_inspection->live());
+            EXPECT_FALSE(old_pin->view().inspect().has_value());
+        }
+
+        auto replacement_mesh = make_owner_mesh();
+        auto replacement = allocate(*replacement_mesh);
+        ASSERT_EQ(replacement->address(), old_address)
+            << "A fresh identical owner must exercise reuse of the old reservation address";
+        auto* replacement_backing = replacement->get_backing_buffer();
+        auto& replacement_allocator = allocator(*replacement_mesh);
+        const auto before_buffers = replacement_allocator.get_allocated_buffers();
+        const auto before_statistics = replacement_allocator.get_statistics(BufferType::L1);
+        const auto before_ranges = physical_ranges();
+        for (const auto& ranges : before_ranges) {
+            EXPECT_TRUE(std::any_of(ranges.begin(), ranges.end(), [old_address](const auto& range) {
+                return range.first == old_address;
+            }));
+        }
+        EXPECT_NO_THROW(old_pin.reset());
+        EXPECT_EQ(physical_ranges(), before_ranges);
+        EXPECT_NO_THROW(old_inspection.reset());
+        EXPECT_EQ(physical_ranges(), before_ranges);
+        EXPECT_NO_THROW(old_allocation.reset());
+        EXPECT_TRUE(old_backing.expired());
+        EXPECT_EQ(physical_ranges(), before_ranges);
+        EXPECT_EQ(replacement_allocator.get_allocated_buffers(), before_buffers);
+        const auto after_statistics = replacement_allocator.get_statistics(BufferType::L1);
+        EXPECT_EQ(after_statistics.total_allocated_bytes, before_statistics.total_allocated_bytes);
+        EXPECT_EQ(after_statistics.total_free_bytes, before_statistics.total_free_bytes);
+        EXPECT_TRUE(replacement->is_allocated());
+        EXPECT_TRUE(replacement_backing->is_allocated());
+        for (const auto& coordinate : {distributed::MeshCoordinate{0, 0}, distributed::MeshCoordinate{0, 1}}) {
+            EXPECT_TRUE(replacement->get_device_buffer(coordinate)->is_allocated());
+        }
+        EXPECT_NO_THROW(replacement->deallocate());
+        EXPECT_EQ(physical_ranges(), initial_ranges);
+        EXPECT_TRUE(replacement_mesh->close());
+    }
+
+    std::shared_ptr<distributed::MeshDevice> owned_mesh;
+};
+
+TEST_P(MeshOwnedL1PinLifetimeTest, OwnerCloseInvalidatesExistingPinInspectionAndViewBeforeLateDestruction) {
+    auto allocation = allocate(*owned_mesh);
+    std::weak_ptr<distributed::MeshBuffer> retained = allocation;
+    std::weak_ptr<Buffer> backing = allocation->get_backing_buffer()->shared_from_this();
+    std::optional<Pin> pin;
+    ASSERT_NO_THROW(pin.emplace(
+        allocator(*owned_mesh)
+            .pin_l1(allocation, distributed::MeshCoordinate{0, 1}, CoreCoord{1, 0}, BufferRegion{64, 128})));
+    const auto view = pin->view();
+    auto inspection = view.inspect();
+    ASSERT_TRUE(inspection.has_value());
+    ASSERT_TRUE(pin->live());
+    ASSERT_TRUE(inspection->live());
+    ASSERT_TRUE(owned_mesh->close());
+    for (auto* device : mesh->get_devices()) {
+        EXPECT_TRUE(device->is_initialized());
+    }
+    EXPECT_FALSE(pin->live());
+    EXPECT_FALSE(inspection->live());
+    EXPECT_FALSE(view.inspect().has_value());
+    EXPECT_TRUE(owned_mesh->close());
+    EXPECT_NO_THROW(pin.reset());
+    EXPECT_NO_THROW(inspection.reset());
+    EXPECT_NO_THROW(allocation.reset());
+    EXPECT_TRUE(retained.expired());
+    EXPECT_TRUE(backing.expired());
+}
+
+TEST_P(MeshOwnedL1PinLifetimeTest, PhysicalDeviceCloseInvalidatesMeshOwnedPinAndOldInspection) {
+    auto allocation = allocate(*owned_mesh);
+    const distributed::MeshCoordinate coordinate{0, 1};
+    auto* physical = mesh->impl().get_device(coordinate);
+    const auto members = mesh->get_devices();
+    std::optional<Pin> pin;
+    ASSERT_NO_THROW(
+        pin.emplace(allocator(*owned_mesh).pin_l1(allocation, coordinate, CoreCoord{0, 0}, BufferRegion{0, 32})));
+    const auto view = pin->view();
+    auto inspection = view.inspect();
+    ASSERT_TRUE(inspection.has_value());
+    ASSERT_NO_FATAL_FAILURE(drain_before_physical_close());
+    ASSERT_TRUE(physical->close());
+    EXPECT_FALSE(pin->live());
+    EXPECT_FALSE(inspection->live());
+    EXPECT_FALSE(view.inspect().has_value());
+    // Uniform physical member state is an existing MeshDevice teardown
+    // prerequisite. Do not query a mixed-state MeshDevice through Buffer.
+    for (auto* member : members) {
+        if (member != physical && member->is_initialized()) {
+            EXPECT_TRUE(member->close());
+        }
+    }
+    EXPECT_NO_THROW(pin.reset());
+    EXPECT_NO_THROW(inspection.reset());
+    EXPECT_NO_THROW(allocation.reset());
+}
+
+TEST_P(MeshOwnedL1PinLifetimeTest, OwnerCloseDrainsFinalPinBackingDeallocationOutsideAllocatorLock) {
+    expect_close_drains_last_release(false);
+}
+
+TEST_P(MeshOwnedL1PinLifetimeTest, OwnerCloseDrainsFinalInspectionBackingDeallocationOutsideAllocatorLock) {
+    expect_close_drains_last_release(true);
+}
+
+TEST_P(MeshOwnedL1PinLifetimeTest, WithdrawnOwnerLateBufferReleaseDoesNotUnmirrorNewAllocationAtSameAddress) {
+    expect_late_release_preserves_reused_mirror(false);
+}
+
+TEST_P(MeshOwnedL1PinLifetimeTest, WithdrawnPinAndInspectionLateReleasePreserveReusedMirrorReservation) {
+    expect_late_release_preserves_reused_mirror(true);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    BackingOwner,
+    MeshOwnedL1PinLifetimeTest,
+    ::testing::Values(false, true),
+    [](const ::testing::TestParamInfo<bool>& info) { return info.param ? "Subdevice" : "Default"; });
+
+class MeshL1MirrorTest : public L1AllocationPinTest {
+protected:
+    using Ranges = std::vector<std::pair<DeviceAddr, DeviceAddr>>;
+
+    struct Snapshot {
+        AllocatorImpl* allocator;
+        std::unordered_set<Buffer*> buffers;
+        Statistics statistics;
+        Ranges ranges;
+        std::vector<Ranges> banks;
+        std::vector<std::optional<DeviceAddr>> lowest;
+    };
+
+    struct Reservation {
+        CoreCoord core;
+        DeviceAddr address;
+        DeviceAddr size;
+    };
+
+    void SetUp() override {
+        L1AllocationPinTest::SetUp();
+        if (HasFatalFailure()) {
+            return;
+        }
+        for (auto* device : mesh->get_devices()) {
+            auto initial = snapshot(*device->allocator_impl(), true);
+            ASSERT_TRUE(initial.ranges.empty());
+            ASSERT_EQ(initial.statistics.total_allocated_bytes, 0u);
+            ASSERT_EQ(initial.statistics.total_free_bytes, initial.statistics.total_allocatable_size_bytes);
+            ASSERT_EQ(initial.statistics.largest_free_block_bytes, initial.statistics.total_free_bytes);
+            for (const auto& bank : initial.banks) {
+                ASSERT_TRUE(bank.empty());
+            }
+            initial_physical.push_back(std::move(initial));
+        }
+    }
+
+    void TearDown() override {
+        // Loading a subdevice manager marks its mock CQ in use. Drain every
+        // parent/child queue before resetting any shared physical event epoch,
+        // then close the real child owners without overlapping CQ ownership.
+        std::vector<distributed::MeshCommandQueueBase*> queues;
+        const auto append_queues = [&queues](distributed::MeshDevice& owner) {
+            for (uint8_t cq = 0; cq < owner.num_hw_cqs(); ++cq) {
+                queues.push_back(&owner.impl().mesh_command_queue_base(cq));
+            }
+        };
+        if (mesh) {
+            append_queues(*mesh);
+        }
+        for (const auto& child : children) {
+            append_queues(*child);
+        }
+        for (auto* queue : queues) {
+            queue->wait_for_completion(false);
+        }
+        for (auto* queue : queues) {
+            queue->finish_and_reset_in_use();
+            EXPECT_FALSE(queue->in_use());
+        }
+        for (auto it = children.rbegin(); it != children.rend(); ++it) {
+            EXPECT_TRUE((*it)->close());
+        }
+        children.clear();
+        L1AllocationPinTest::TearDown();
+    }
+
+    static Ranges normalize(Ranges ranges) {
+        std::sort(ranges.begin(), ranges.end());
+        Ranges result;
+        for (const auto& [begin, end] : ranges) {
+            if (result.empty() || begin > result.back().second) {
+                result.emplace_back(begin, end);
+            } else {
+                result.back().second = std::max(result.back().second, end);
+            }
+        }
+        return result;
+    }
+
+    Snapshot snapshot(AllocatorImpl& allocator, bool physical = false) {
+        Snapshot result{
+            &allocator,
+            allocator.get_allocated_buffers(),
+            allocator.get_statistics(BufferType::L1),
+            allocator.get_l1_allocated_ranges(),
+            {},
+            {}};
+        if (physical) {
+            for (const auto bank : allocator.l1_bank_ids()) {
+                result.banks.push_back(allocator.get_l1_allocated_ranges(bank));
+                result.lowest.push_back(allocator.get_lowest_occupied_l1_address(*bank));
+            }
+        }
+        return result;
+    }
+
+    std::vector<Snapshot> physical_snapshot() {
+        std::vector<Snapshot> result;
+        for (auto* device : mesh->get_devices()) {
+            result.push_back(snapshot(*device->allocator_impl(), true));
+        }
+        return result;
+    }
+
+    void expect_unchanged(const Snapshot& expected) {
+        SCOPED_TRACE(expected.allocator);
+        const auto current = snapshot(*expected.allocator, !expected.banks.empty());
+        EXPECT_EQ(current.buffers, expected.buffers);
+        EXPECT_EQ(current.statistics.total_allocatable_size_bytes, expected.statistics.total_allocatable_size_bytes);
+        EXPECT_EQ(current.statistics.total_allocated_bytes, expected.statistics.total_allocated_bytes);
+        EXPECT_EQ(current.statistics.total_free_bytes, expected.statistics.total_free_bytes);
+        EXPECT_EQ(current.statistics.largest_free_block_bytes, expected.statistics.largest_free_block_bytes);
+        EXPECT_EQ(current.ranges, expected.ranges);
+        EXPECT_EQ(current.banks, expected.banks);
+        EXPECT_EQ(current.lowest, expected.lowest);
+    }
+
+    void expect_unchanged(const std::vector<Snapshot>& expected) {
+        for (const auto& original : expected) {
+            expect_unchanged(original);
+        }
+    }
+
+    void load_groups(distributed::MeshDevice& owner, const std::vector<CoreCoord>& cores) {
+        std::vector<SubDevice> groups;
+        for (const auto& core : cores) {
+            groups.emplace_back(std::array{CoreRangeSet(CoreRange(core))});
+        }
+        const auto manager = owner.create_sub_device_manager(groups, 4 * 1024);
+        owner.load_sub_device_manager(manager);
+    }
+
+    std::shared_ptr<distributed::MeshDevice> make_owner(
+        const distributed::MeshShape& shape, const distributed::MeshCoordinate& offset) {
+        auto child = mesh->create_submesh(shape, offset);
+        children.push_back(child);
+        load_groups(*child, {{0, 0}});
+        return child;
+    }
+
+    std::shared_ptr<distributed::MeshBuffer> allocate(
+        distributed::MeshDevice& owner, SubDeviceId subdevice, CoreCoord core, uint32_t bytes) {
+        const uint32_t pages = bytes / 1024;
+        const BufferShardingArgs sharding(
+            ShardSpecBuffer(
+                CoreRangeSet(CoreRange(core)),
+                std::array<uint32_t, 2>{pages, 1},
+                ShardOrientation::ROW_MAJOR,
+                std::array<uint32_t, 2>{1, 1},
+                std::array<uint32_t, 2>{pages, 1}),
+            TensorMemoryLayout::HEIGHT_SHARDED);
+        const distributed::DeviceLocalBufferConfig local{
+            .page_size = 1024,
+            .buffer_type = BufferType::L1,
+            .sharding_args = sharding,
+            .bottom_up = true,
+            .sub_device_id = subdevice,
+        };
+        return distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{bytes}, local, &owner);
+    }
+
+    void expect_physical_reservations(const std::vector<Reservation>& reservations) {
+        for (const auto& initial : initial_physical) {
+            auto& allocator = *initial.allocator;
+            SCOPED_TRACE(&allocator);
+            // Children are non-owning projections, never new Buffer allocation owners.
+            EXPECT_EQ(allocator.get_allocated_buffers(), initial.buffers);
+            Ranges global;
+            std::vector<Ranges> banks(initial.banks.size());
+            for (const auto& reservation : reservations) {
+                const auto& ids = allocator.get_bank_ids_from_logical_core(BufferType::L1, reservation.core);
+                ASSERT_EQ(ids.size(), 1u);
+                ASSERT_LT(ids.front(), banks.size());
+                const auto range = std::pair{reservation.address, reservation.address + reservation.size};
+                global.push_back(range);
+                banks[ids.front()].push_back(range);
+            }
+            global = normalize(std::move(global));
+            EXPECT_EQ(allocator.get_l1_allocated_ranges(), global);
+            for (const auto bank : allocator.l1_bank_ids()) {
+                SCOPED_TRACE(*bank);
+                const auto expected = normalize(std::move(banks.at(*bank)));
+                EXPECT_EQ(allocator.get_l1_allocated_ranges(bank), expected);
+                const std::optional<DeviceAddr> lowest =
+                    expected.empty() ? std::nullopt : std::make_optional(expected.front().first);
+                EXPECT_EQ(allocator.get_lowest_occupied_l1_address(*bank), lowest);
+            }
+
+            // The agreed reporting contract is the union in the active L1 aperture;
+            // overlapping addresses on disjoint cores consume reporting bytes once.
+            const DeviceAddr base = allocator.get_base_allocator_addr(HalMemType::L1);
+            const DeviceAddr limit = base + initial.statistics.total_allocatable_size_bytes;
+            DeviceAddr cursor = base;
+            size_t allocated = 0;
+            size_t largest_free = 0;
+            for (const auto& [begin, end] : global) {
+                ASSERT_GE(begin, cursor);
+                ASSERT_LE(end, limit);
+                largest_free = std::max(largest_free, static_cast<size_t>(begin - cursor));
+                allocated += end - begin;
+                cursor = end;
+            }
+            largest_free = std::max(largest_free, static_cast<size_t>(limit - cursor));
+            const auto stats = allocator.get_statistics(BufferType::L1);
+            EXPECT_EQ(stats.total_allocatable_size_bytes, initial.statistics.total_allocatable_size_bytes);
+            EXPECT_EQ(stats.total_allocated_bytes, allocated);
+            EXPECT_EQ(stats.total_free_bytes, initial.statistics.total_allocatable_size_bytes - allocated);
+            EXPECT_EQ(stats.largest_free_block_bytes, largest_free);
+        }
+    }
+
+    std::vector<Snapshot> initial_physical;
+    std::vector<std::shared_ptr<distributed::MeshDevice>> children;
+};
+
+class DisjointSubdeviceL1MirrorTest : public MeshL1MirrorTest, public ::testing::WithParamInterface<bool> {
+protected:
+    void SetUp() override {
+        MeshL1MirrorTest::SetUp();
+        if (!HasFatalFailure()) {
+            load_groups(*mesh, {{0, 0}, {1, 0}});
+        }
+    }
+};
+
+TEST_P(DisjointSubdeviceL1MirrorTest, EqualStartDifferentSizesRetainTheSurvivorOnEachPhysicalCore) {
+    auto& first_owner = *mesh->allocator_impl(SubDeviceId{0});
+    auto& second_owner = *mesh->allocator_impl(SubDeviceId{1});
+    const auto initial_first = snapshot(first_owner);
+    const auto initial_second = snapshot(second_owner);
+    const auto initial_default = snapshot(*mesh->allocator_impl());
+    auto first = allocate(*mesh, SubDeviceId{0}, {0, 0}, 1024);
+    auto second = allocate(*mesh, SubDeviceId{1}, {1, 0}, 2048);
+    ASSERT_NE(first->get_backing_buffer(), nullptr);
+    ASSERT_NE(second->get_backing_buffer(), nullptr);
+    ASSERT_EQ(first->get_backing_buffer()->aligned_size_per_bank(), 1024u);
+    ASSERT_EQ(second->get_backing_buffer()->aligned_size_per_bank(), 2048u);
+    ASSERT_EQ(first->address(), second->address());
+    const auto base = first->address();
+    EXPECT_TRUE(first_owner.get_allocated_buffers().contains(first->get_backing_buffer()));
+    EXPECT_TRUE(second_owner.get_allocated_buffers().contains(second->get_backing_buffer()));
+    ASSERT_NO_FATAL_FAILURE(expect_physical_reservations({{{0, 0}, base, 1024}, {{1, 0}, base, 2048}}));
+    if (GetParam()) {
+        const auto survivor = snapshot(first_owner);
+        second.reset();
+        expect_unchanged(survivor);
+        expect_unchanged(initial_second);
+        ASSERT_NO_FATAL_FAILURE(expect_physical_reservations({{{0, 0}, base, 1024}}));
+        first.reset();
+    } else {
+        const auto survivor = snapshot(second_owner);
+        first.reset();
+        expect_unchanged(survivor);
+        expect_unchanged(initial_first);
+        ASSERT_NO_FATAL_FAILURE(expect_physical_reservations({{{1, 0}, base, 2048}}));
+        second.reset();
+    }
+    expect_unchanged(initial_first);
+    expect_unchanged(initial_second);
+    expect_unchanged(initial_default);
+    expect_unchanged(initial_physical);
+}
+
+TEST_P(DisjointSubdeviceL1MirrorTest, PartiallyOverlappingRangesRetainTheSurvivorAndItsRealPrefix) {
+    auto& first_owner = *mesh->allocator_impl(SubDeviceId{0});
+    auto& second_owner = *mesh->allocator_impl(SubDeviceId{1});
+    const auto initial_first = snapshot(first_owner);
+    const auto initial_second = snapshot(second_owner);
+    const auto initial_default = snapshot(*mesh->allocator_impl());
+    // Every range comes from an owning factory. The prefix places the second
+    // target one page later without an explicit-address view or raw bank hook.
+    auto prefix = allocate(*mesh, SubDeviceId{1}, {1, 0}, 1024);
+    const auto prefix_only = snapshot(second_owner);
+    auto first = allocate(*mesh, SubDeviceId{0}, {0, 0}, 2048);
+    auto second = allocate(*mesh, SubDeviceId{1}, {1, 0}, 2048);
+    const auto base = first->address();
+    ASSERT_EQ(prefix->address(), base);
+    ASSERT_EQ(second->address(), base + 1024);
+    ASSERT_EQ(first->get_backing_buffer()->aligned_size_per_bank(), 2048u);
+    ASSERT_EQ(second->get_backing_buffer()->aligned_size_per_bank(), 2048u);
+    ASSERT_NO_FATAL_FAILURE(
+        expect_physical_reservations({{{0, 0}, base, 2048}, {{1, 0}, base, 1024}, {{1, 0}, base + 1024, 2048}}));
+    if (GetParam()) {
+        const auto survivor = snapshot(first_owner);
+        second.reset();
+        expect_unchanged(survivor);
+        expect_unchanged(prefix_only);
+        ASSERT_NO_FATAL_FAILURE(expect_physical_reservations({{{0, 0}, base, 2048}, {{1, 0}, base, 1024}}));
+        first.reset();
+    } else {
+        const auto survivor = snapshot(second_owner);
+        first.reset();
+        expect_unchanged(survivor);
+        expect_unchanged(initial_first);
+        ASSERT_NO_FATAL_FAILURE(expect_physical_reservations({{{1, 0}, base, 1024}, {{1, 0}, base + 1024, 2048}}));
+        second.reset();
+    }
+    expect_unchanged(prefix_only);
+    ASSERT_NO_FATAL_FAILURE(expect_physical_reservations({{{1, 0}, base, 1024}}));
+    prefix.reset();
+    expect_unchanged(initial_first);
+    expect_unchanged(initial_second);
+    expect_unchanged(initial_default);
+    expect_unchanged(initial_physical);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ReleaseOrder,
+    DisjointSubdeviceL1MirrorTest,
+    ::testing::Values(false, true),
+    [](const ::testing::TestParamInfo<bool>& info) { return info.param ? "SecondThenFirst" : "FirstThenSecond"; });
+
+TEST_F(MeshL1MirrorTest, DifferentLiveBackingOnTheSameCoreRejectsWithoutChangingEitherOwner) {
+    load_groups(*mesh, {{0, 0}});
+    auto other = make_owner(distributed::MeshShape{1, 2}, distributed::MeshCoordinate{0, 0});
+    auto& target_owner = *mesh->allocator_impl(SubDeviceId{0});
+    auto& other_owner = *other->allocator_impl(SubDeviceId{0});
+    ASSERT_EQ(
+        target_owner.get_base_allocator_addr(HalMemType::L1), other_owner.get_base_allocator_addr(HalMemType::L1));
+    auto existing = allocate(*other, SubDeviceId{0}, {0, 0}, 4096);
+    const auto target_before = snapshot(target_owner);
+    const auto other_before = snapshot(other_owner);
+    const auto target_default = snapshot(*mesh->allocator_impl());
+    const auto other_default = snapshot(*other->allocator_impl());
+    const auto physical_before = physical_snapshot();
+    std::shared_ptr<distributed::MeshBuffer> rejected;
+    EXPECT_THROW(rejected = allocate(*mesh, SubDeviceId{0}, {0, 0}, 4096), std::exception);
+    EXPECT_EQ(rejected, nullptr);
+    expect_unchanged(target_before);
+    expect_unchanged(other_before);
+    expect_unchanged(target_default);
+    expect_unchanged(other_default);
+    expect_unchanged(physical_before);
+    EXPECT_TRUE(existing->get_backing_buffer()->is_allocated());
+    rejected.reset();
+    existing.reset();
+    expect_unchanged(initial_physical);
+}
+
+TEST_F(MeshL1MirrorTest, ConflictOnTheSecondPhysicalDeviceRollsBackEarlierMirrorsAndBacking) {
+    load_groups(*mesh, {{0, 0}});
+    auto other = make_owner(distributed::MeshShape{1, 1}, distributed::MeshCoordinate{0, 1});
+    ASSERT_EQ(other->get_devices().size(), 1u);
+    ASSERT_EQ(other->get_devices().front(), mesh->get_device(distributed::MeshCoordinate{0, 1}));
+    auto& target_owner = *mesh->allocator_impl(SubDeviceId{0});
+    auto& other_owner = *other->allocator_impl(SubDeviceId{0});
+    const auto base = target_owner.get_base_allocator_addr(HalMemType::L1);
+    ASSERT_EQ(base, other_owner.get_base_allocator_addr(HalMemType::L1));
+    auto prefix = allocate(*other, SubDeviceId{0}, {0, 0}, 1024);
+    auto blocker = allocate(*other, SubDeviceId{0}, {0, 0}, 2048);
+    ASSERT_EQ(prefix->address(), base);
+    ASSERT_EQ(blocker->address(), base + 1024);
+    prefix.reset();
+    const auto target_before = snapshot(target_owner);
+    const auto other_before = snapshot(other_owner);
+    const auto target_default = snapshot(*mesh->allocator_impl());
+    const auto other_default = snapshot(*other->allocator_impl());
+    const auto physical_before = physical_snapshot();
+    // The 4 KiB target fills its entire subdevice aperture. Its first local
+    // coordinate is free, while the second overlaps the real blocker's middle.
+    // There is no legal alternate address for placement to choose.
+    std::shared_ptr<distributed::MeshBuffer> rejected;
+    EXPECT_THROW(rejected = allocate(*mesh, SubDeviceId{0}, {0, 0}, 4096), std::exception);
+    EXPECT_EQ(rejected, nullptr);
+    expect_unchanged(target_before);
+    expect_unchanged(other_before);
+    expect_unchanged(target_default);
+    expect_unchanged(other_default);
+    expect_unchanged(physical_before);
+    EXPECT_TRUE(blocker->get_backing_buffer()->is_allocated());
+    rejected.reset();
+    blocker.reset();
+    expect_unchanged(initial_physical);
+    auto retry = allocate(*mesh, SubDeviceId{0}, {0, 0}, 4096);
+    ASSERT_EQ(retry->address(), base);
+    ASSERT_NO_FATAL_FAILURE(expect_physical_reservations({{{0, 0}, base, 4096}}));
+    retry.reset();
+    expect_unchanged(target_before);
+    expect_unchanged(initial_physical);
+}
+
+TEST_F(MeshL1MirrorTest, PersistentAllocationRejectsOverlappingMirrorAndAllowsADisjointCore) {
+    load_groups(*mesh, {{0, 0}, {1, 0}});
+    auto& target_owner = *mesh->allocator_impl(SubDeviceId{0});
+    auto& other_owner = *mesh->allocator_impl(SubDeviceId{1});
+    auto& physical = *mesh->get_devices().front()->allocator_impl();
+    auto& arena = physical.persistent_l1();
+    const CoreRangeSet first_core(CoreRange(CoreCoord{0, 0}));
+    const auto initial_arena = arena.occupied_ranges();
+    const auto persistent = arena.allocate(first_core, 1024, physical.get_alignment(BufferType::L1));
+    ASSERT_EQ(persistent.address, target_owner.get_base_allocator_addr(HalMemType::L1));
+    ASSERT_EQ(persistent.address, other_owner.get_base_allocator_addr(HalMemType::L1));
+    const auto target_before = snapshot(target_owner);
+    const auto other_before = snapshot(other_owner);
+    const auto default_before = snapshot(*mesh->allocator_impl());
+    const auto physical_before = physical_snapshot();
+    const auto arena_before = arena.occupied_ranges();
+    std::shared_ptr<distributed::MeshBuffer> rejected;
+    EXPECT_THROW(rejected = allocate(*mesh, SubDeviceId{0}, {0, 0}, 4096), std::exception);
+    EXPECT_EQ(rejected, nullptr);
+    expect_unchanged(target_before);
+    expect_unchanged(other_before);
+    expect_unchanged(default_before);
+    expect_unchanged(physical_before);
+    EXPECT_EQ(arena.occupied_ranges(), arena_before);
+    rejected.reset();
+
+    // The same numerical address is legal on the other subdevice's core.
+    auto disjoint = allocate(*mesh, SubDeviceId{1}, {1, 0}, 4096);
+    ASSERT_EQ(disjoint->address(), persistent.address);
+    EXPECT_TRUE(disjoint->get_backing_buffer()->is_allocated());
+    disjoint.reset();
+    expect_unchanged(other_before);
+    expect_unchanged(physical_before);
+    EXPECT_EQ(arena.occupied_ranges(), arena_before);
+    EXPECT_NO_THROW(arena.deallocate(persistent.id));
+    EXPECT_EQ(arena.occupied_ranges(), initial_arena);
+    expect_unchanged(initial_physical);
+}
+
+TEST_F(MeshL1MirrorTest, MirrorSealsOnlyItsPhysicalCoreAndLastReleaseRestoresPersistentAllocation) {
+    load_groups(*mesh, {{0, 0}, {1, 0}});
+    auto allocation = allocate(*mesh, SubDeviceId{0}, {0, 0}, 1024);
+    const auto address = allocation->address();
+    const auto mirrored = physical_snapshot();
+    const CoreRangeSet first_core(CoreRange(CoreCoord{0, 0}));
+    const CoreRangeSet second_core(CoreRange(CoreCoord{1, 0}));
+    for (auto* device : mesh->get_devices()) {
+        auto& allocator = *device->allocator_impl();
+        auto& arena = allocator.persistent_l1();
+        const auto alignment = allocator.get_alignment(BufferType::L1);
+        const auto initial_arena = arena.occupied_ranges();
+        uint64_t unexpected_id = 0;
+        EXPECT_THROW(unexpected_id = arena.allocate(first_core, 1024, alignment).id, std::exception);
+        if (unexpected_id != 0) {
+            arena.deallocate(unexpected_id);
+        }
+        EXPECT_EQ(arena.occupied_ranges(), initial_arena);
+        const auto disjoint = arena.allocate(second_core, 1024, alignment);
+        EXPECT_EQ(disjoint.address, address);
+        EXPECT_NO_THROW(arena.deallocate(disjoint.id));
+        EXPECT_EQ(arena.occupied_ranges(), initial_arena);
+    }
+    expect_unchanged(mirrored);
+    allocation.reset();
+    expect_unchanged(initial_physical);
+    for (auto* device : mesh->get_devices()) {
+        auto& allocator = *device->allocator_impl();
+        auto& arena = allocator.persistent_l1();
+        const auto initial_arena = arena.occupied_ranges();
+        const auto reclaimed = arena.allocate(first_core, 1024, allocator.get_alignment(BufferType::L1));
+        EXPECT_EQ(reclaimed.address, address);
+        EXPECT_NO_THROW(arena.deallocate(reclaimed.id));
+        EXPECT_EQ(arena.occupied_ranges(), initial_arena);
+    }
+}
+
+TEST_P(MeshOwnedL1AllocationPinTest, NoPinExplicitBackingReleaseRestoresMirrorsBeforeLateMeshDestruction) {
+    const auto initial = snapshot();
+    auto allocation = allocate_mesh();
+    auto* backing = allocation->get_backing_buffer();
+    ASSERT_NE(backing, nullptr);
+    const auto address = allocation->address();
+    ASSERT_NO_THROW(backing->impl().deallocate(*backing));
+    EXPECT_FALSE(backing->is_allocated());
+    EXPECT_FALSE(allocation->is_allocated());
+    expect_unchanged(initial);
+    auto replacement = allocate_mesh();
+    ASSERT_EQ(replacement->address(), address);
+    const auto replacement_live = snapshot();
+    EXPECT_NO_THROW(allocation.reset());
+    expect_unchanged(replacement_live);
+    EXPECT_TRUE(replacement->get_backing_buffer()->is_allocated());
+    EXPECT_NO_THROW(replacement.reset());
+    expect_unchanged(initial);
+}
+
+class ScopedMeshReleaseProcessor {
+public:
+    explicit ScopedMeshReleaseProcessor(const std::shared_ptr<IGraphProcessor>& processor) {
+        GraphTracker::instance().push_processor(processor);
+    }
+    ~ScopedMeshReleaseProcessor() { GraphTracker::instance().pop_processor(); }
+    ScopedMeshReleaseProcessor(const ScopedMeshReleaseProcessor&) = delete;
+    ScopedMeshReleaseProcessor& operator=(const ScopedMeshReleaseProcessor&) = delete;
+};
+
+// Observe the real provider's existing region through an independent read-only
+// mapping. This neither replaces nor retains Device's provider. In a broken
+// candidate, an early Device close cannot leave the observer with its raw pointer.
+class MeshReleaseShmObservation {
+public:
+    explicit MeshReleaseShmObservation(const SharedMemoryStatsProvider& provider) {
+        const auto name = "/tt_device_" + std::to_string(provider.asic_id()) + "_memory";
+        const int fd = shm_open(name.c_str(), O_RDONLY, 0);
+        if (fd < 0) {
+            throw std::runtime_error("Cannot open the actual Device SHM region for observation");
+        }
+        void* mapping = mmap(nullptr, sizeof(DeviceMemoryRegion), PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        if (mapping == MAP_FAILED) {
+            throw std::runtime_error("Cannot map the actual Device SHM region for observation");
+        }
+        region = static_cast<DeviceMemoryRegion*>(mapping);
+    }
+    ~MeshReleaseShmObservation() { munmap(region, sizeof(DeviceMemoryRegion)); }
+    MeshReleaseShmObservation(const MeshReleaseShmObservation&) = delete;
+    MeshReleaseShmObservation& operator=(const MeshReleaseShmObservation&) = delete;
+    uint64_t l1_allocated() const { return region->total_l1_allocated.load(std::memory_order_relaxed); }
+
+private:
+    DeviceMemoryRegion* region = nullptr;
+};
+
+struct MeshReleaseCallbackGate : IGraphProcessor {
+    explicit MeshReleaseCallbackGate(Buffer* target) :
+        target(target), entered(entered_promise.get_future().share()), resume(resume_promise.get_future().share()) {}
+    bool is_capture_processor() const override { return false; }
+    void track_deallocate(Buffer* buffer) override {
+        if (buffer != target || observed.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        entered_promise.set_value();
+        timed_out.store(resume.wait_for(std::chrono::seconds(10)) != std::future_status::ready);
+    }
+    void release() {
+        std::call_once(released, [&] { resume_promise.set_value(); });
+    }
+
+    Buffer* const target;
+    std::promise<void> entered_promise;
+    std::promise<void> resume_promise;
+    const std::shared_future<void> entered;
+    const std::shared_future<void> resume;
+    std::once_flag released;
+    std::atomic<bool> observed{false};
+    std::atomic<bool> timed_out{false};
+};
+
+struct MeshReleaseShmResultGate final : MeshReleaseCallbackGate {
+    MeshReleaseShmResultGate(Buffer* target, std::vector<std::shared_ptr<MeshReleaseShmObservation>> observations) :
+        MeshReleaseCallbackGate(target), observations(std::move(observations)) {}
+    void track_deallocate(Buffer* buffer) override {
+        if (buffer == target) {
+            for (const auto& observation : observations) {
+                after_shm.push_back(observation->l1_allocated());
+            }
+        }
+        MeshReleaseCallbackGate::track_deallocate(buffer);
+    }
+    const std::vector<std::shared_ptr<MeshReleaseShmObservation>> observations;
+    std::vector<uint64_t> after_shm;
+};
+
+// Open both gates before future destruction joins workers, including an early
+// return or exception on the main thread. The test process also needs an outer
+// timeout for a broken candidate that deadlocks after both gates are open.
+struct MeshReleaseTasks {
+    ~MeshReleaseTasks() {
+        before_shm->release();
+        after_shm->release();
+    }
+    std::shared_ptr<MeshReleaseCallbackGate> before_shm;
+    std::shared_ptr<MeshReleaseShmResultGate> after_shm;
+    std::future<void> release;
+    std::future<bool> close;
+};
+
+class MeshOwnedL1ShmReleaseTest : public MeshOwnedL1PinLifetimeTest {
+protected:
+    void expect_physical_close_drains_shm(size_t close_index, bool pin_other_coordinate) {
+        const auto devices = owned_mesh->get_devices();
+        ASSERT_EQ(devices.size(), 2u);
+        ASSERT_LT(close_index, devices.size());
+        auto* closing_device = dynamic_cast<Device*>(devices[close_index]);
+        ASSERT_NE(closing_device, nullptr);
+
+        std::vector<std::shared_ptr<MeshReleaseShmObservation>> observations;
+        for (auto* member : devices) {
+            auto* physical = dynamic_cast<Device*>(member);
+            ASSERT_NE(physical, nullptr);
+            auto* provider = physical->get_shm_stats_provider();
+            ASSERT_NE(provider, nullptr) << "This test requires real Device SHM tracking enabled";
+            ASSERT_TRUE(provider->is_initialized());
+            observations.push_back(std::make_shared<MeshReleaseShmObservation>(*provider));
+        }
+
+        // Device's automatic registration is thread-local and happens only once
+        // process-wide. Reuse it when present, otherwise install the original
+        // SDK processor for this thread's actual allocations.
+        std::shared_ptr<ShmTrackingProcessor> shm;
+        size_t existing_shm_processors = 0;
+        for (const auto& processor : GraphTracker::instance().get_processors()) {
+            if (auto original = std::dynamic_pointer_cast<ShmTrackingProcessor>(processor)) {
+                shm = original;
+                ++existing_shm_processors;
+            }
+        }
+        ASSERT_LE(existing_shm_processors, 1u);
+        std::unique_ptr<ScopedMeshReleaseProcessor> allocation_processor;
+        if (!shm) {
+            shm = std::make_shared<ShmTrackingProcessor>(false);
+            allocation_processor = std::make_unique<ScopedMeshReleaseProcessor>(shm);
+        }
+
+        auto allocation = allocate(*owned_mesh);
+        auto* backing = allocation->get_backing_buffer();
+        const auto backing_size = backing->size();
+        std::weak_ptr<Buffer> retained_backing = backing->shared_from_this();
+        std::optional<Pin> pin;
+        if (pin_other_coordinate) {
+            ASSERT_NO_THROW(pin.emplace(allocator(*owned_mesh)
+                                            .pin_l1(
+                                                allocation,
+                                                distributed::MeshCoordinate{0, static_cast<uint32_t>(1 - close_index)},
+                                                CoreCoord{0, 0},
+                                                BufferRegion{0, 32})));
+        }
+
+        // This different allocation's strong pin survives the close. Losing its
+        // View therefore witnesses actual physical-domain withdrawal entry,
+        // rather than worker scheduling or a destroyed weak pin State.
+        auto witness_allocation = L1AllocationPinTest::allocate(closing_device);
+        auto witness_pin =
+            static_cast<IDevice*>(closing_device)->allocator_impl()->pin_l1(
+                witness_allocation, CoreCoord{0, 0}, BufferRegion{0, 32});
+        const auto witness_view = witness_pin.view();
+        ASSERT_TRUE(witness_view.inspect().has_value());
+        std::vector<uint64_t> before_shm;
+        for (const auto& observation : observations) {
+            before_shm.push_back(observation->l1_allocated());
+            ASSERT_GE(before_shm.back(), backing_size);
+        }
+        // The target still has an independent live allocation after backing
+        // release. A broken early provider destructor resetting counters to zero
+        // cannot accidentally satisfy the required target counter delta.
+        ASSERT_GE(before_shm[close_index], backing_size + witness_allocation->size());
+
+        auto before = std::make_shared<MeshReleaseCallbackGate>(backing);
+        auto after = std::make_shared<MeshReleaseShmResultGate>(backing, observations);
+        MeshReleaseTasks tasks{before, after, {}, {}};
+        tasks.release = std::async(
+            std::launch::async,
+            [allocation = std::move(allocation), pin = std::move(pin), before, shm, after]() mutable {
+                // The exact dispatch order is before -> original SHM -> after.
+                // There is no hook, fake provider, or skipped SDK deallocation.
+                ScopedMeshReleaseProcessor before_scope(before);
+                ScopedMeshReleaseProcessor shm_scope(shm);
+                ScopedMeshReleaseProcessor after_scope(after);
+                allocation.reset();
+                pin.reset();
+            });
+        const auto entered = before->entered.wait_for(std::chrono::seconds(5));
+        EXPECT_EQ(entered, std::future_status::ready);
+        if (entered != std::future_status::ready) {
+            return;
+        }
+
+        ASSERT_NO_FATAL_FAILURE(drain_before_physical_close());
+        tasks.close = std::async(std::launch::async, [closing_device] { return closing_device->close(); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        bool withdrawn = false;
+        do {
+            if (!witness_view.inspect().has_value()) {
+                withdrawn = true;
+                break;
+            }
+            std::this_thread::yield();
+        } while (std::chrono::steady_clock::now() < deadline);
+        EXPECT_TRUE(withdrawn) << "Physical withdrawal must be observed before asserting drain";
+        EXPECT_FALSE(witness_pin.live());
+        EXPECT_EQ(tasks.close.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+        EXPECT_FALSE(before->timed_out.load());
+
+        before->release();
+        const auto callback_done = after->entered.wait_for(std::chrono::seconds(5));
+        EXPECT_EQ(callback_done, std::future_status::ready);
+        if (callback_done != std::future_status::ready) {
+            return;
+        }
+        EXPECT_EQ(after->after_shm.size(), devices.size());
+        for (size_t index = 0; index < after->after_shm.size(); ++index) {
+            EXPECT_EQ(after->after_shm[index], before_shm[index] - backing_size) << "physical index " << index;
+        }
+        EXPECT_EQ(tasks.close.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+        EXPECT_FALSE(after->timed_out.load());
+        after->release();
+
+        EXPECT_EQ(tasks.release.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        EXPECT_NO_THROW(tasks.release.get());
+        EXPECT_EQ(tasks.close.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        EXPECT_TRUE(tasks.close.get());
+        EXPECT_TRUE(retained_backing.expired());
+        EXPECT_FALSE(before->timed_out.load());
+        EXPECT_FALSE(after->timed_out.load());
+
+        // Finish physical closure before querying/closing the Mesh facade. No
+        // mixed-state MeshDevice::is_initialized() assumption is made here.
+        for (auto* member : devices) {
+            if (member != closing_device) {
+                EXPECT_TRUE(member->close());
+            }
+        }
+    }
+
+    struct ThrowingBackingObserver final : IGraphProcessor {
+        explicit ThrowingBackingObserver(Buffer* target) : target(target) {}
+        bool is_capture_processor() const override { return false; }
+        void track_deallocate(Buffer* buffer) override {
+            if (buffer == target) {
+                ++observed;
+                throw std::bad_alloc();
+            }
+        }
+        Buffer* const target;
+        size_t observed = 0;
+    };
+
+    void expect_observer_error_reclaims_backing(bool final_pin_release) {
+        const auto initial_ranges = physical_ranges();
+        const auto initial_count = allocator(*owned_mesh).get_num_allocated_buffers();
+        auto allocation = allocate(*owned_mesh);
+        auto* backing = allocation->get_backing_buffer();
+        std::weak_ptr<Buffer> retained_backing = backing->shared_from_this();
+        auto observer = std::make_shared<ThrowingBackingObserver>(backing);
+        if (final_pin_release) {
+            std::optional<Pin> pin;
+            ASSERT_NO_THROW(pin.emplace(
+                allocator(*owned_mesh)
+                    .pin_l1(allocation, distributed::MeshCoordinate{0, 1}, CoreCoord{0, 0}, BufferRegion{0, 32})));
+            allocation.reset();
+            ScopedMeshReleaseProcessor scope(observer);
+            EXPECT_NO_THROW(pin.reset());
+            EXPECT_TRUE(retained_backing.expired());
+        } else {
+            ScopedMeshReleaseProcessor scope(observer);
+            EXPECT_THROW(backing->impl().deallocate(*backing), std::bad_alloc);
+            EXPECT_FALSE(backing->is_allocated());
+            EXPECT_FALSE(allocation->is_allocated());
+        }
+        EXPECT_EQ(observer->observed, 1u);
+        EXPECT_EQ(allocator(*owned_mesh).get_num_allocated_buffers(), initial_count);
+        EXPECT_EQ(physical_ranges(), initial_ranges);
+        // Prove actual capacity can be reused, not only that registry counts fell.
+        auto replacement = allocate(*owned_mesh);
+        EXPECT_TRUE(replacement->is_allocated());
+        EXPECT_NO_THROW(replacement.reset());
+        EXPECT_EQ(physical_ranges(), initial_ranges);
+    }
+};
+
+TEST_P(MeshOwnedL1ShmReleaseTest, NoPinReleaseDrainsFirstPhysicalShmProvider) {
+    expect_physical_close_drains_shm(0, false);
+}
+
+TEST_P(MeshOwnedL1ShmReleaseTest, NoPinReleaseDrainsSecondPhysicalShmProvider) {
+    expect_physical_close_drains_shm(1, false);
+}
+
+TEST_P(MeshOwnedL1ShmReleaseTest, PinOnSecondCoordinateStillDrainsFirstPhysicalShmProvider) {
+    expect_physical_close_drains_shm(0, true);
+}
+
+TEST_P(MeshOwnedL1ShmReleaseTest, PinOnFirstCoordinateStillDrainsSecondPhysicalShmProvider) {
+    expect_physical_close_drains_shm(1, true);
+}
+
+TEST_P(MeshOwnedL1ShmReleaseTest, ExplicitBackingReleaseReportsObserverErrorAfterReclamation) {
+    expect_observer_error_reclaims_backing(false);
+}
+
+TEST_P(MeshOwnedL1ShmReleaseTest, FinalPinReleaseReclaimsBackingAfterObserverError) {
+    expect_observer_error_reclaims_backing(true);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    BackingOwner,
+    MeshOwnedL1ShmReleaseTest,
+    ::testing::Values(false, true),
+    [](const ::testing::TestParamInfo<bool>& info) { return info.param ? "Subdevice" : "Default"; });
 
 TEST_F(NiuExecutionMeshTest, EventAllocationRejectsExhaustionWithoutReusingZero) {
     auto& manager = mesh->get_devices().front()->sysmem_manager();

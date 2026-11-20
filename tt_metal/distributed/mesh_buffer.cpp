@@ -68,12 +68,11 @@ private:
 // This rank's per-bank (per-core) reservations across the devices it drives, flattened to
 // [start, end, start, end, ...].
 std::vector<DeviceAddr> local_per_core_ranges(
-    const std::vector<AllocatorImpl*>& device_allocators, uint32_t num_banks) {
-    using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
+    const std::vector<AllocatorImpl*>& device_allocators) {
     std::vector<DeviceAddr> flat;
     for (auto* dev_alloc : device_allocators) {
-        for (uint32_t bank_id = 0; bank_id < num_banks; bank_id++) {
-            for (const auto& [start, end] : dev_alloc->get_l1_allocated_ranges(AllocatorID{bank_id + 1})) {
+        for (const auto bank : dev_alloc->l1_bank_ids()) {
+            for (const auto& [start, end] : dev_alloc->get_l1_allocated_ranges(bank)) {
                 flat.push_back(start);
                 flat.push_back(end);
             }
@@ -215,6 +214,32 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create(
     MeshDevice* mesh_device,
     std::optional<DeviceAddr> address) {
     validate_mesh_buffer_config(mesh_buffer_config, *mesh_device);
+    const bool scoped_common = per_core_allocation::is_per_core_allocation(device_local_config.sharding_args) &&
+                               device_local_config.sub_device_id.has_value();
+    std::vector<std::pair<MeshCoordinate, SubDeviceL1Scope>> scopes;
+    std::vector<SubDeviceL1Scope::Lease> scope_leases;
+    if (scoped_common) {
+        // Freeze support before remote-only early return or any allocation.
+        TT_FATAL(per_core_allocation::get_address_mode(device_local_config.sharding_args) ==
+                     per_core_allocation::AddressMode::Common && device_local_config.buffer_type == BufferType::L1 &&
+                     !address && mesh_device->num_devices() != 0 &&
+                     mesh_device->get_view().get_devices().size() == mesh_device->num_devices() &&
+                     device_local_config.sharding_args.shard_spec(),
+                 "per-core allocation with sub-device-scoped allocator is unsupported for this configuration; "
+                 "only all-local Common L1 owning factories are supported");
+        scopes.reserve(mesh_device->num_devices());
+        scope_leases.reserve(mesh_device->num_devices());
+        for (const auto& coordinate : MeshCoordinateRange(mesh_device->shape())) {
+            TT_FATAL(mesh_device->impl().is_local(coordinate), "Scoped Common rejects mixed or remote views");
+            auto scope = mesh_device->impl().sub_device_l1_scope(*device_local_config.sub_device_id, coordinate);
+            auto lease = scope.acquire();
+            TT_FATAL(lease.allocator().get_config().allocator_mode == AllocatorMode::HYBRID &&
+                         lease.cores().contains(device_local_config.sharding_args.shard_spec()->tensor_shard_spec.grid),
+                     "Scoped Common requires this physical HYBRID owner and exact Tensix membership");
+            scopes.emplace_back(coordinate, std::move(scope));
+            scope_leases.push_back(std::move(lease));
+        }
+    }
 
     const DeviceAddr device_local_size = std::visit(
         ttsl::overloaded{
@@ -224,6 +249,13 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create(
                 return config.compute_datum_size_bytes() * shard_height * shard_width;
             }},
         mesh_buffer_config);
+
+    // All physical owners validate before the first bank reservation.
+    for (const auto& lease : scope_leases) {
+        BufferImpl::validate_scoped_parameters(
+            lease, device_local_size, device_local_config.page_size,
+            device_local_config.buffer_type, device_local_config.sharding_args);
+    }
 
     if (mesh_device->get_view().get_devices().empty()) {
         auto mesh_buffer =
@@ -241,27 +273,32 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create(
         TT_FATAL(!address.has_value(), "Per-core allocation does not support explicit address");
         mesh_buffer = std::shared_ptr<MeshBuffer>(
             new MeshBuffer(mesh_buffer_config, device_local_config, /*address=*/0, device_local_size, mesh_device));
-        // Per-core: each device allocates independently. The mesh-level lockstep allocator queries
-        // device per-bank ranges at allocation time, so no explicit mirroring is needed.
+        // Each chip selects within its own real scope. No cross-chip numeric
+        // address intersection is required; existing children own rollback.
         for (auto& [coord, device_buffer] : mesh_buffer->buffers_) {
-            if (!mesh_device->impl().is_local(coord)) {
-                continue;
+            if (!mesh_device->impl().is_local(coord)) { continue; }
+            std::shared_ptr<Buffer> buffer;
+            if (scoped_common) {
+                const auto found = std::find_if(scopes.begin(), scopes.end(),
+                                                [&](const auto& entry) { return entry.first == coord; });
+                TT_FATAL(found != scopes.end(), "Missing frozen physical scope");
+                buffer = BufferImpl::create_scoped(
+                    found->second, device_local_size, device_local_config.page_size,
+                    device_local_config.buffer_type, device_local_config.sharding_args, device_local_config.bottom_up);
+            } else {
+                buffer = BufferImpl::create(
+                    mesh_device->impl().get_device(coord), device_local_size, device_local_config.page_size,
+                    device_local_config.buffer_type, device_local_config.sharding_args,
+                    device_local_config.bottom_up, std::nullopt);
             }
-            auto* device = mesh_device->impl().get_device(coord);
-            auto buffer = BufferImpl::create(
-                device,
-                device_local_size,
-                device_local_config.page_size,
-                device_local_config.buffer_type,
-                device_local_config.sharding_args,
-                device_local_config.bottom_up,
-                device_local_config.sub_device_id);
             device_buffer = MaybeRemote<std::shared_ptr<Buffer>>::local(std::move(buffer));
         }
     } else if (!address.has_value()) {
         // In HYBRID mode, set device-level allocators on the mesh allocator so it
         // can query their per-bank ranges and avoid regions occupied on any device.
-        auto* mesh_allocator = mesh_device->allocator_impl().get();
+        auto* mesh_allocator = device_local_config.sub_device_id
+                                   ? mesh_device->allocator_impl(*device_local_config.sub_device_id).get()
+                                   : mesh_device->allocator_impl().get();
         bool is_hybrid = mesh_allocator->get_config().allocator_mode == AllocatorMode::HYBRID;
         // Open for the whole span the allocator's hybrid state is live: set, gather, place.
         std::optional<HybridAllocationScope> hybrid_scope;
@@ -281,9 +318,8 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create(
                 const auto& coowners = mesh_device->impl().coowner_ranks();
                 if (!coowners.empty()) {
                     const auto& ctx = mesh_device->impl().coowner_context();
-                    const uint32_t num_banks = mesh_allocator->get_num_banks(BufferType::L1);
                     mesh_allocator->set_hybrid_remote_occupied_ranges(
-                        allgather_remote_ranges(local_per_core_ranges(device_allocators, num_banks), coowners, *ctx));
+                        allgather_remote_ranges(local_per_core_ranges(device_allocators), coowners, *ctx));
                 }
             }
         }
@@ -345,32 +381,39 @@ void MeshBuffer::initialize_device_buffers() {
         }
     }
 
-    // In HYBRID mode, mirror the lockstep L1 allocation into each device's lockstep allocator
-    // so that per-core allocations on individual devices avoid this address range.
-    // Only L1 buffers need mirroring — DRAM buffers use a separate address space.
-    // Note: we check HYBRID via rtoptions rather than mesh_device->allocator_impl() because
-    // allocator_impl() crashes on remote-only MeshDevices (sub_device_manager_tracker_ is null).
+    // The backing registration owns identity-bearing physical reservations.
+    // Unwinding a failed Nth issuance also destroys the first N-1 handles.
     if (auto mesh_device = mesh_device_.lock();
-        mesh_device != nullptr && std::holds_alternative<OwnedBufferState>(state_) &&
-        device_local_config_.buffer_type == BufferType::L1 &&
+        mesh_device && std::holds_alternative<OwnedBufferState>(state_) &&
+        device_local_config_.buffer_type == BufferType::L1 && device_local_size_ != 0 &&
         mesh_device->impl().metal_env().get_rtoptions().get_allocator_mode_hybrid()) {
-        auto* backing = get_backing_buffer();
-        auto alloc_size = backing->aligned_size_per_bank();
+        const auto backing = std::get<OwnedBufferState>(state_).backing_buffer;
         for (const auto& [coord, device_buffer] : buffers_) {
-            if (mesh_device->impl().is_local(coord)) {
-                auto* device = mesh_device->impl().get_device(coord);
-                device->allocator_impl()->mirror_lockstep_allocation(address_, alloc_size);
+            if (device_buffer.is_local()) {
+                const auto& child = device_buffer.value();
+                child->impl().allocator_->mirror_l1(backing, child);
             }
         }
     }
 }
 
 bool MeshBuffer::is_allocated() const {
-    if (std::holds_alternative<DeallocatedState>(state_)) {
+    if (std::holds_alternative<DeallocatedState>(state_) || mesh_device_.expired()) {
         return false;
     }
-    if (mesh_device_.lock() == nullptr) {
-        return false;
+    if (const auto* owned = std::get_if<OwnedBufferState>(&state_)) {
+        const auto& lifetime = owned->backing_buffer->impl().lifetime_;
+        if (!owned->backing_buffer->is_allocated() || !lifetime->registration || !lifetime->registration->live()) {
+            return false;
+        }
+    }
+    for (const auto& [coord, child] : buffers_) {
+        if (child.is_local()) {
+            const auto& lifetime = child.value()->impl().lifetime_;
+            if (!child.value()->is_allocated() || !lifetime->registration || !lifetime->registration->live()) {
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -470,50 +513,15 @@ void MeshBuffer::deallocate() {
 void MeshBuffer::deallocate_locked() {
     // Guard against double reporting to Inspector if deallocate() was called explicitly and then again in the
     // destructor.
-    if (!std::holds_alternative<DeallocatedState>(state_)) {
-        Inspector::mesh_buffer_deallocated(this);
-    }
-
-    auto mesh_device = mesh_device_.lock();
-    if (mesh_device) {
-        // Check HYBRID mode via rtoptions rather than mesh_device->allocator_impl() because:
-        // 1. allocator_impl() crashes on remote-only MeshDevices (sub_device_manager_tracker_ is null).
-        // 2. During teardown, device state may be partially destroyed, causing segfaults.
-        if (mesh_device->impl().metal_env().get_rtoptions().get_allocator_mode_hybrid()) {
-            // Unmirror lockstep L1 allocation from each device's lockstep allocator.
-            // Skip per-device unmirror if the device has been closed (default_allocator_ reset
-            // by Device::close()). This can happen at process teardown when the mesh device is
-            // closed before stray tensors are destroyed by the garbage collector. Mirrors the
-            // device_->is_initialized() guard in Buffer::deallocate_impl().
-            if (std::holds_alternative<OwnedBufferState>(state_) &&
-                device_local_config_.buffer_type == BufferType::L1) {
-                for (const auto& [coord, device_buffer] : buffers_) {
-                    if (mesh_device->impl().is_local(coord)) {
-                        auto* device = mesh_device->impl().get_device(coord);
-                        if (device->is_initialized()) {
-                            device->allocator_impl()->unmirror_lockstep_allocation(address_);
-                        }
-                    }
-                }
-            }
-
-            // Per-core buffers are independently owned — drop them to trigger device-level deallocation.
-            if (std::holds_alternative<ExternallyOwnedState>(state_) &&
-                per_core_allocation::is_per_core_allocation(device_local_config_.sharding_args)) {
-                for (auto& [coord, device_buffer] : buffers_) {
-                    device_buffer = MaybeRemote<std::shared_ptr<Buffer>>::remote();
-                }
-            }
-        }
-
-        state_ = DeallocatedState{};
+    if (std::holds_alternative<DeallocatedState>(state_)) {
         return;
     }
+    Inspector::mesh_buffer_deallocated(this);
 
-    // Special handling is required if MeshDevice is already deallocated
-    if (std::holds_alternative<OwnedBufferState>(state_)) {
-        auto& owned_state = std::get<OwnedBufferState>(state_);
-        owned_state.backing_buffer->impl().mark_as_deallocated();
+    // Release by the original registrations. No Device lookup and no address-
+    // derived unmirror is valid here: owners may already be withdrawn or reused.
+    for (auto& [coord, device_buffer] : buffers_) {
+        device_buffer = MaybeRemote<std::shared_ptr<Buffer>>::remote();
     }
     state_ = DeallocatedState{};
 }

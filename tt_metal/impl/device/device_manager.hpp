@@ -27,6 +27,13 @@ class IDevice;
 class FirmwareInitializer;
 enum class InitializerKey;
 
+// A mesh retains this owner until its queues, profilers, prefetcher and logical
+// allocations have retired. Firmware replacement must wait for every owner.
+struct MeshHostResources final {
+    enum class DeviceAccess { HostOnly, DeviceRequired };
+    DeviceAccess device_access = DeviceAccess::HostOnly;
+};
+
 // Initializes and Teardowns device firmware
 class DeviceManager {
 public:
@@ -47,6 +54,16 @@ public:
     std::vector<ChipId> get_all_active_device_ids() const;
     std::unordered_map<ChipId, std::vector<uint32_t>> get_all_command_queue_event_infos() const;
     bool close_devices(const std::vector<IDevice*>& devices, bool skip_synchronize = false);
+    bool close_devices(const std::vector<PhysicalDeviceHandle>& devices, bool skip_synchronize = false);
+    // Retires only the original managed physical generation. Repeated and
+    // stale handles cannot act on a replacement firmware generation.
+    void retire_firmware(const PhysicalDeviceHandle& device);
+    void fail_device_generation(const PhysicalDeviceHandle& device);
+    void prepare_physical_initialization(const Device& device);
+    void register_physical_generation(Device& device);
+    std::shared_ptr<MeshHostResources> retain_mesh_host_resources(const std::vector<PhysicalDeviceHandle>& devices);
+    void validate_physical_reopen() const;
+    void validate_mesh_host_retirement() const;
     bool is_device_active(ChipId id) const;
     // True if dispatch firmware is active on this device pool
     bool is_dispatch_firmware_active() const;
@@ -91,6 +108,15 @@ private:
     std::shared_ptr<ContextDescriptor> descriptor_;
     std::map<InitializerKey, std::unique_ptr<FirmwareInitializer>> initializers_;
     std::unordered_set<InitializerKey> init_done_;
+    enum class FirmwarePhase { Live, Retiring, Retired, Failed };
+    struct FirmwareGeneration {
+        FirmwarePhase phase = FirmwarePhase::Live;
+        std::unordered_map<Device*, std::shared_ptr<const DeviceGeneration>> devices;
+        std::vector<std::weak_ptr<const MeshHostResources>> host_owners;
+    };
+    std::shared_ptr<FirmwareGeneration> firmware_generation_;
+    bool owns_generation(const PhysicalDeviceHandle& handle) const;
+    friend class CommonDeviceRetirementTestPeer;
     // Determine which CPU cores the worker threads need to be placed on for each device
     std::unordered_map<uint32_t, uint32_t> worker_thread_to_cpu_core_map_;
     std::unordered_map<uint32_t, uint32_t> completion_queue_reader_to_cpu_core_map_;

@@ -46,19 +46,18 @@ SubDeviceManagerTracker::SubDeviceManagerTracker(
     sub_device_managers_.insert_or_assign(sub_device_manager->id(), std::move(sub_device_manager));
 }
 
+void SubDeviceManagerTracker::withdraw_allocations() noexcept {
+    // Keep both manager pointers valid until every in-flight backing release ends.
+    for (const auto& [id, manager] : sub_device_managers_) {
+        manager->withdraw_allocations();
+    }
+}
+
 SubDeviceManagerTracker::~SubDeviceManagerTracker() {
+    withdraw_allocations();
     active_sub_device_manager_ = nullptr;
-    for (auto it = sub_device_managers_.begin(); it != sub_device_managers_.end();) {
-        if (it->second.get() == default_sub_device_manager_) {
-            ++it;
-        } else {
-            this->remove_sub_device_manager((it++)->first);
-        }
-    }
-    if (default_sub_device_manager_ != nullptr) {
-        this->remove_sub_device_manager(default_sub_device_manager_->id());
-    }
     default_sub_device_manager_ = nullptr;
+    sub_device_managers_.clear();
 }
 
 SubDeviceManagerId SubDeviceManagerTracker::create_sub_device_manager(
@@ -113,21 +112,26 @@ void SubDeviceManagerTracker::load_sub_device_manager(SubDeviceManagerId sub_dev
     if (active_sub_device_manager_->id() == sub_device_manager_id) {
         return;
     }
-    if (active_sub_device_manager_->id() != default_sub_device_manager_->id()) {
-        TT_FATAL(
-            !active_sub_device_manager_->has_allocations(),
-            "Cannot switch sub device managers while sub devices still have local allocations");
+    auto* previous = active_sub_device_manager_;
+    previous->set_scopes_active(false);
+    try {
+        if (previous != default_sub_device_manager_) {
+            TT_FATAL(!previous->has_allocations(),
+                     "Cannot switch sub device managers while sub devices still have local allocations");
+        }
+        auto sub_device_manager = sub_device_managers_.find(sub_device_manager_id);
+        TT_FATAL(sub_device_manager != sub_device_managers_.end(), "Sub device manager does not exist");
+        this->reset_sub_device_state(sub_device_manager->second);
+        const auto& default_allocator = default_sub_device_manager_->allocator(SubDeviceId{0});
+        default_allocator->reset_allocator_size(BufferType::L1);
+        default_allocator->shrink_allocator_size(
+            BufferType::L1, sub_device_manager->second->global_l1_bottom_reservation_size(), true);
+        active_sub_device_manager_ = sub_device_manager->second.get();
+        active_sub_device_manager_->set_scopes_active(true);
+    } catch (...) {
+        previous->set_scopes_active(true);
+        throw;
     }
-    auto sub_device_manager = sub_device_managers_.find(sub_device_manager_id);
-    TT_FATAL(sub_device_manager != sub_device_managers_.end(), "Sub device manager does not exist");
-    this->reset_sub_device_state(sub_device_manager->second);
-    const auto& default_allocator = default_sub_device_manager_->allocator(SubDeviceId{0});
-    default_allocator->reset_allocator_size(BufferType::L1);
-    // Reserve the full bottom-up span through the shifted sub-device regions:
-    // persistent arena occupancy followed by sub-device-local L1.
-    const auto bottom_reservation_size = sub_device_manager->second->global_l1_bottom_reservation_size();
-    default_allocator->shrink_allocator_size(BufferType::L1, bottom_reservation_size, /*bottom_up=*/true);
-    active_sub_device_manager_ = sub_device_manager->second.get();
 }
 
 void SubDeviceManagerTracker::clear_loaded_sub_device_manager() {
@@ -148,6 +152,7 @@ void SubDeviceManagerTracker::remove_sub_device_manager(SubDeviceManagerId sub_d
     }
     auto sub_device_manager = sub_device_managers_.find(sub_device_manager_id);
     TT_FATAL(sub_device_manager != sub_device_managers_.end(), "Sub device manager does not exist");
+    sub_device_manager->second->withdraw_allocations();
     sub_device_managers_.erase(sub_device_manager);
 }
 
@@ -180,34 +185,20 @@ SubDeviceManagerId SubDeviceManagerTracker::get_default_sub_device_manager_id() 
 
 std::optional<DeviceAddr> SubDeviceManagerTracker::lowest_occupied_compute_l1_address(
     ttsl::Span<const SubDeviceId> sub_device_ids) const {
-    constexpr uint32_t global_bank_id = 0;
     DeviceAddr lowest_addr = std::numeric_limits<DeviceAddr>::max();
-    // Global bank id needs to look up a bank from the compute grid (not the storage grid)
-    // Since banks are lockstep in an allocator it doesn't matter if the actual core matches or not
-    const auto& global_allocator = default_sub_device_manager_->allocator(SubDeviceId{0});
-    auto found_addr = global_allocator->get_lowest_occupied_l1_address(global_bank_id);
-    if (found_addr.has_value()) {
-        lowest_addr = std::min(lowest_addr, *found_addr);
-    }
-    // If no sub device ids are specified, check all sub_device ids
-    if (sub_device_ids.empty() && default_sub_device_manager_ != active_sub_device_manager_) {
-        static_assert(
-            std::is_reference_v<
-                std::invoke_result_t<decltype(&SubDeviceManager::get_sub_device_ids), SubDeviceManager>>,
-            "Getting a span from get_sub_device_ids requires it to be a reference");
-        sub_device_ids = ttsl::Span<const SubDeviceId>(active_sub_device_manager_->get_sub_device_ids());
-    }
-    for (const auto& sub_device_id : sub_device_ids) {
-        const auto& allocator = this->get_active_sub_device_manager()->sub_device_allocator(sub_device_id);
-        if (allocator) {
-            // Having an allocator means there are Tensix cores in this sub-device
-            const auto& cores =
-                this->get_active_sub_device_manager()->sub_device(sub_device_id).cores(HalProgrammableCoreType::TENSIX);
-            auto bank_id = allocator->get_bank_ids_from_logical_core(BufferType::L1, cores.ranges()[0].start_coord)[0];
-            found_addr = allocator->get_lowest_occupied_l1_address(bank_id);
-            if (found_addr.has_value()) {
-                lowest_addr = std::min(lowest_addr, *found_addr);
-            }
+    const auto inspect = [&](const AllocatorImpl& owner) {
+        for (const auto bank : owner.l1_bank_ids()) {
+            const auto address = owner.get_lowest_occupied_l1_address(*bank);
+            if (address) { lowest_addr = std::min(lowest_addr, *address); }
+        }
+    };
+    inspect(*default_sub_device_manager_->allocator(SubDeviceId{0}));
+    if (default_sub_device_manager_ != active_sub_device_manager_) {
+        if (sub_device_ids.empty()) {
+            sub_device_ids = ttsl::Span<const SubDeviceId>(active_sub_device_manager_->get_sub_device_ids());
+        }
+        for (const auto subdevice : sub_device_ids) {
+            for (const auto* owner : active_sub_device_manager_->allocation_owners(subdevice)) { inspect(*owner); }
         }
     }
     return lowest_addr == std::numeric_limits<DeviceAddr>::max() ? std::nullopt : std::make_optional(lowest_addr);

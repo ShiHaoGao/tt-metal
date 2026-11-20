@@ -145,6 +145,12 @@ public:
     // Returns true if the CQ is in use (has had commands enqueued).
     virtual bool in_use() { return false; }
 
+    // Host-only check before retirement after physical withdrawal. Caller owns
+    // the mesh API lock; no wait or access to a withdrawn physical queue occurs.
+    virtual void validate_detached_retirement() {
+        TT_FATAL(!in_use(), "Detached mesh queue must be drained before physical close");
+    }
+
     // Resets this queue's dispatch state. `reset_launch_msg_state` additionally resets state that is shared
     // by all hardware CQs (the worker launch message ring buffer and the GO mailboxes), so exactly one CQ may
     // be given it, and only once every other CQ has been drained. The implementation drains the CQs that are

@@ -26,9 +26,18 @@
 #include "hostdev/dev_msgs.h"
 #include "hostdev/worker_stream_state_contract.h"
 #include "internal/native_firmware_contract.h"
-#ifdef ARCH_BLACKHOLE
+#ifdef ARCH_WORMHOLE
+#include "internal/tt-1xx/wormhole/go_receipt.h"
+#include "internal/tt-1xx/wormhole/pack_boot.h"
+#endif
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 #include "hostdev/tensix_boot_state_contract.h"
+#endif
+#if defined(ARCH_BLACKHOLE) || (defined(ARCH_WORMHOLE) && !defined(PROFILE_KERNEL))
+#define TT_FIRMWARE_NIU_RECEIVER
 #include "internal/niu_handoff.h"
+#endif
+#ifdef ARCH_BLACKHOLE
 #include "internal/tensix_boot_state.h"
 #endif
 #include "hostdev/remote_dfb_constants.h"
@@ -135,9 +144,13 @@ struct LaunchNotification {
     }
 };
 
-#if defined(ARCH_BLACKHOLE)
+#ifdef TT_FIRMWARE_NIU_RECEIVER
 namespace {
+#ifdef ARCH_WORMHOLE
+tt::niu_handoff::WormholeReceiver niu_handoff_receiver;
+#else
 tt::niu_handoff::Receiver niu_handoff_receiver;
+#endif
 volatile tt::niu_handoff::Admission niu_handoff_failure = tt::niu_handoff::Admission::Disabled;
 
 [[noreturn]] void reject_niu_handoff() {
@@ -150,9 +163,22 @@ struct NiuHandoffIO {
     const LaunchNotification* notify_body = nullptr;
 
     void invalidate() {
+#ifdef ARCH_WORMHOLE
+        // L1 is uncached on Wormhole. Individual L1 reads below carry the
+        // request dependency and ordered publication uses store/readback.
+        asm volatile("" ::: "memory");
+#else
         // On Blackhole the same full fence also invalidates the L1 cache.
         // Keep the compiler memory barrier without issuing that fence twice.
         asm volatile("fence iorw, iorw" ::: "memory");
+#endif
+    }
+    static void observeStore(volatile tt_l1_ptr uint32_t& word) {
+#ifdef ARCH_WORMHOLE
+        asm volatile("addi x0, %0, 0" :: "r"(word) : "memory");
+#else
+        asm volatile("fence iorw, iorw" ::: "memory");
+#endif
     }
     void poll() { invalidate(); }
     uint32_t requestGeneration() {
@@ -200,7 +226,13 @@ struct NiuHandoffIO {
     void notify() { (*notify_body)(); }
     bool descriptorReady(unsigned noc, unsigned buffer) { return noc_cmd_buf_ready(noc, buffer); }
     void descriptorReadback(unsigned noc, unsigned buffer) {
-        (void)NOC_CMD_BUF_READ_REG(noc, buffer, NOC_CMD_CTRL);
+        const uint32_t status = NOC_CMD_BUF_READ_REG(noc, buffer, NOC_CMD_CTRL);
+#ifdef ARCH_WORMHOLE
+        // A command store may otherwise be bypassed by the counter read.
+        asm volatile("addi x0, %0, 0" :: "r"(status) : "memory");
+#else
+        (void)status;
+#endif
     }
     tt_niu_handoff_selector_observation selectorObserved(unsigned noc, unsigned selector) {
         return {NOC_STATUS_READ_REG(noc, NIU_MST_REQS_OUTSTANDING_ID(selector)),
@@ -210,20 +242,25 @@ struct NiuHandoffIO {
         auto* sequence = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
             MEM_NIU_HANDOFF_BASE + offsetof(tt_niu_handoff_region, receipt));
         *sequence = UINT32_MAX;
-        asm volatile("fence iorw, iorw" ::: "memory");
+        observeStore(*sequence);
     }
     void publish(const tt_niu_handoff_receipt& receipt) {
         auto* destination = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
             MEM_NIU_HANDOFF_BASE + offsetof(tt_niu_handoff_region, receipt));
+#ifdef ARCH_WORMHOLE
+        auto& output = *reinterpret_cast<volatile tt_l1_ptr tt_niu_handoff_receipt*>(destination);
+        wormhole::go_receipt::publish(output, receipt, observeStore);
+#else
         auto* source = reinterpret_cast<const uint32_t*>(&receipt);
         destination[0] = receipt.header.publish_sequence - 1;
-        asm volatile("fence iorw, iorw" ::: "memory");
+        observeStore(destination[0]);
 #pragma GCC unroll 0
         for (unsigned word = 1; word != sizeof(receipt) / sizeof(uint32_t); ++word)
             destination[word] = source[word];
-        asm volatile("fence iorw, iorw" ::: "memory");
+        observeStore(destination[sizeof(receipt) / sizeof(uint32_t) - 1]);
         destination[0] = receipt.header.publish_sequence;
-        asm volatile("fence iorw, iorw" ::: "memory");
+        observeStore(destination[0]);
+#endif
     }
 };
 }  // namespace
@@ -357,6 +394,25 @@ void set_deassert_addresses() {
 #endif
 }
 
+#ifndef ARCH_BLACKHOLE
+static void initialize_worker_coprocessor() {
+    core.ex_zeroacc(instrn_buf[0]);
+
+    // Enable CC stack
+    core.ex_encc(instrn_buf[0]);
+
+    // Set default sfpu constant register state
+    core.ex_load_const(instrn_buf[0]);
+
+    // Enable ECC scrubber
+    core.ex_rmw_cfg(0, ECC_SCRUBBER_Enable_RMW, 1);
+    core.ex_rmw_cfg(0, ECC_SCRUBBER_Scrub_On_Error_RMW, 1);
+    core.ex_rmw_cfg(0, ECC_SCRUBBER_Delay_RMW, 0x100);
+
+    core.initialize_tensix_semaphores(instrn_buf[0]);
+}
+#endif
+
 void device_setup() {
     instrn_buf[0] = core.instrn_buf_base(0);
     instrn_buf[1] = core.instrn_buf_base(1);
@@ -399,23 +455,7 @@ void device_setup() {
     cfg_regs[RISCV_IC_INVALIDATE_InvalidateAll_ADDR32] =
         RISCV_IC_BRISC_MASK | RISCV_IC_TRISC_ALL_MASK | RISCV_IC_NCRISC_MASK;
 
-#ifndef ARCH_BLACKHOLE
-    // Initialize destination registers before releasing the subordinate RISCs.
-    core.ex_zeroacc(instrn_buf[0]);
 
-    // Enable CC stack
-    core.ex_encc(instrn_buf[0]);
-
-    // Set default sfpu constant register state
-    core.ex_load_const(instrn_buf[0]);
-
-    // Enable ECC scrubber
-    core.ex_rmw_cfg(0, ECC_SCRUBBER_Enable_RMW, 1);
-    core.ex_rmw_cfg(0, ECC_SCRUBBER_Scrub_On_Error_RMW, 1);
-    core.ex_rmw_cfg(0, ECC_SCRUBBER_Delay_RMW, 0x100);
-
-    core.initialize_tensix_semaphores(instrn_buf[0]);
-#endif
 
     // // unpacker semaphore
     // core.ex_sem_init(semaphore::UNPACK_MISC, 1, 1, instrn_buf[0]);
@@ -491,6 +531,116 @@ inline void wait_ncrisc_trisc() {
     }
     WAYPOINT("NTD");
 }
+
+#ifdef ARCH_WORMHOLE
+namespace {
+namespace pack_boot = wormhole::pack_boot;
+namespace boot_wire = tt::tensix_boot_state::wire;
+
+[[noreturn]] void reject_wormhole_boot() {
+    WAYPOINT("WPKR");
+    while (true) invalidate_l1_cache();
+}
+
+static bool wormhole_generation_matches(volatile tt_tensix_boot_state_region& region, uint64_t generation) {
+    return boot_wire::read_boot_generation(region, [] { invalidate_l1_cache(); }) == generation;
+}
+
+// Only BRISC writes the run bytes and PCBuf tokens until RELEASE. After
+// observing the current peer's run byte, sample the *physical* FIFO and
+// coprocessor together. An overridden PCBuf read alone cannot admit a peer.
+static void wait_wormhole_peer_park(unsigned t) {
+    WRITE_REG(RISCV_DEBUG_REG_DBG_BUS_CNTL_REG, pack_boot::threadSelector(t));
+    WRITE_REG(RISCV_DEBUG_REG_DBG_RD_DATA, 0);
+    WRITE_REG(RISCV_DEBUG_REG_DBG_RD_DATA, 0);
+    uint32_t discarded = READ_REG(RISCV_DEBUG_REG_DBG_RD_DATA);
+    asm volatile("addi x0, %0, 0" :: "r"(discarded) : "memory");
+    riscv_wait(5);
+    while (!pack_boot::threadParked(READ_REG(RISCV_DEBUG_REG_DBG_RD_DATA))) {}
+    WRITE_REG(RISCV_DEBUG_REG_DBG_BUS_CNTL_REG, 0);
+}
+
+static void send_wormhole_token(unsigned t, uint32_t token, uint8_t started) {
+    mailboxes->subordinate_sync.map[t + 1] = started;
+    // L1 run byte must reach the same address before PCBuf is released.
+    uint8_t observed = mailboxes->subordinate_sync.map[t + 1];
+    asm volatile("addi x0, %0, 0" :: "r"(observed) : "memory");
+    pc_buf[t][0] = token;
+}
+
+__attribute__((noinline, optimize("Os"))) static void receive_wormhole_drain(
+    volatile tt_tensix_boot_state_region& region, uint64_t generation, uint8_t phase) {
+    const uint8_t marker = phase == TT_TENSIX_BOOT_DRAIN_PHASE_BEFORE_INIT
+                               ? RUN_SYNC_MSG_BOOT_DRAINED_BEFORE : RUN_SYNC_MSG_BOOT_DRAINED_AFTER;
+#pragma GCC unroll 0
+    for (unsigned t = 0; t != 3; ++t) {
+        while (mailboxes->subordinate_sync.map[t + 1] != marker) invalidate_l1_cache();
+        wait_wormhole_peer_park(t);
+        if (!wormhole_generation_matches(region, generation)) reject_wormhole_boot();
+        // BRISC is the single wire writer on Wormhole. Each peer supplies its
+        // own run byte; only the separate hardware observation proves park.
+        boot_wire::publish_peer_ack(region.trisc_drain_ack[t], generation, phase, true, true,
+                                    boot_wire::hardware_barrier);
+    }
+    while (!pack_boot::tdmaIdle(READ_REG(RISCV_TDMA_REG_STATUS))) {}
+}
+
+__attribute__((noinline, optimize("Os"))) static void initialize_wormhole_worker(
+    volatile tt_tensix_boot_state_region& region, uint64_t generation) {
+    if (region.control.cmd_seq || region.control.cmd_code || region.control.ready_flag || region.trisc2_pack_ack.seq)
+        reject_wormhole_boot();
+#pragma GCC unroll 0
+    for (const volatile auto& ack : region.trisc_drain_ack) {
+        if (ack.seq) reject_wormhole_boot();
+    }
+    const auto command = [&](uint32_t cmd) {
+        if (!wormhole_generation_matches(region, generation)) reject_wormhole_boot();
+        boot_wire::publish_command(region.control, cmd, generation, boot_wire::hardware_barrier);
+        uint32_t committed = region.control.cmd_seq;
+        asm volatile("addi x0, %0, 0" :: "r"(committed) : "memory");
+    };
+    command(TT_TENSIX_BOOT_CMD_DRAIN_BEFORE_INIT);
+    while (subordinate_sync->dm1 != RUN_SYNC_MSG_DONE) invalidate_l1_cache();
+    receive_wormhole_drain(region, generation, TT_TENSIX_BOOT_DRAIN_PHASE_BEFORE_INIT);
+    initialize_worker_coprocessor();
+    command(TT_TENSIX_BOOT_CMD_DRAIN_AFTER_INIT);
+#pragma GCC unroll 0
+    for (unsigned t = 0; t != 3; ++t) {
+        send_wormhole_token(t, pack_boot::peerInitToken, RUN_SYNC_MSG_INIT);
+    }
+    receive_wormhole_drain(region, generation, TT_TENSIX_BOOT_DRAIN_PHASE_AFTER_INIT);
+
+    // This boot owns the physical worker and all four subordinates. Establish
+    // both Source ownership/selector alignment and four clean Pack outputs,
+    // preserving every unrelated reset bit. No SFPU reset occurs.
+    constexpr uint32_t owned = pack_boot::packerResetMask | (1u << 15) | (1u << 16);
+    if (READ_REG(RISCV_DEBUG_REG_SOFT_RESET_0) != 0 || !wormhole_generation_matches(region, generation))
+        reject_wormhole_boot();
+    WRITE_REG(RISCV_DEBUG_REG_SOFT_RESET_0, owned);
+    if (READ_REG(RISCV_DEBUG_REG_SOFT_RESET_0) != owned) reject_wormhole_boot();
+    riscv_wait(5);
+    if (READ_REG(RISCV_DEBUG_REG_SOFT_RESET_0) != owned) reject_wormhole_boot();
+    WRITE_REG(RISCV_DEBUG_REG_SOFT_RESET_0, 0);
+    if (READ_REG(RISCV_DEBUG_REG_SOFT_RESET_0) != 0) reject_wormhole_boot();
+
+    command(TT_TENSIX_BOOT_CMD_PACK_GENESIS);
+    send_wormhole_token(2, pack_boot::packToken, RUN_SYNC_MSG_INIT);
+    while (subordinate_sync->trisc2 != RUN_SYNC_MSG_BOOT_PACK_COMPLETE) invalidate_l1_cache();
+    wait_wormhole_peer_park(2);
+    if (!wormhole_generation_matches(region, generation)) reject_wormhole_boot();
+    boot_wire::publish_pack_ack(region.trisc2_pack_ack, generation, true, true, boot_wire::hardware_barrier);
+
+    command(TT_TENSIX_BOOT_CMD_RELEASE);
+#pragma GCC unroll 0
+    for (unsigned t = 0; t != 3; ++t) {
+        send_wormhole_token(t, pack_boot::releaseToken, RUN_SYNC_MSG_INIT);
+    }
+    wait_ncrisc_trisc();
+    if (!pack_boot::released(region, generation, [] { invalidate_l1_cache(); })) reject_wormhole_boot();
+    region.control.ready_flag = 1;
+}
+}  // namespace
+#endif
 
 namespace worker_stream_state = tt::worker_stream_state;
 // Typed failure survives builds without Watcher assertions. An invalid launch
@@ -684,6 +834,13 @@ int main() {
 
     // Set ncrisc's resume address to 0 so we know when ncrisc has overwritten it
     mailboxes->ncrisc_halt.resume_addr = 0;
+#ifdef ARCH_WORMHOLE
+    auto& region = *reinterpret_cast<volatile tt_l1_ptr tt_tensix_boot_state_region*>(MEM_TENSIX_BOOT_STATE_BASE);
+    const uint64_t boot_generation = boot_wire::read_boot_generation(region, [] { invalidate_l1_cache(); });
+    if (!boot_generation) initialize_worker_coprocessor();
+#elif !defined(ARCH_BLACKHOLE)
+    initialize_worker_coprocessor();
+#endif
     deassert_ncrisc_trisc();
 
 #if defined(ARCH_BLACKHOLE)
@@ -695,13 +852,18 @@ int main() {
     }
 #endif
 
+#if defined(ARCH_WORMHOLE)
+    if (boot_generation) initialize_wormhole_worker(region, boot_generation);
+#endif
+
     // Wait for all cores to be finished initializing before reporting initialization done.
     wait_ncrisc_trisc();
+
 
     // Initialize the NoCs to a safe state
     // This ensures if we send any noc txns without running a kernel setup are valid
     // ex. Immediately after starting, we send a RUN_MSG_RESET_READ_PTR signal
-#if defined(ARCH_BLACKHOLE)
+#ifdef TT_FIRMWARE_NIU_RECEIVER
     NiuHandoffIO::initializeCommands();
     // Boot has not released any source issuer. Initialize both actual NIUs,
     // then let initializeBoot prove descriptor and control closure.
@@ -716,12 +878,23 @@ int main() {
     // Host-visible readiness must follow the actual TRISC0 MMIO acknowledgment.
     complete_worker_stream_reset(worker_stream_state::Decision::ClearSdkCounters);
 #if defined(ARCH_BLACKHOLE)
-    // This boot owns the reserved handoff mailbox before reporting readiness.
+    constexpr bool versioned_boot = true;
     auto* handoff_words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(MEM_NIU_HANDOFF_BASE);
 #pragma GCC unroll 0
     for (unsigned word = 0; word != MEM_NIU_HANDOFF_SIZE / sizeof(uint32_t); ++word) handoff_words[word] = 0;
     asm volatile("fence iorw, iorw" ::: "memory");
     if (!niu_handoff_receiver.initializeBoot(boot_io)) reject_niu_handoff();
+#elif defined(TT_FIRMWARE_NIU_RECEIVER)
+    const bool versioned_boot = boot_generation != 0;
+    auto& region_niu = *reinterpret_cast<volatile tt_l1_ptr tt_niu_handoff_region*>(MEM_NIU_HANDOFF_BASE);
+    if (versioned_boot) {
+        wormhole::go_receipt::initialize(region_niu, NiuHandoffIO::observeStore);
+        if (!niu_handoff_receiver.initializeBoot(boot_io)) reject_niu_handoff();
+    } else {
+        auto& commit = region_niu.receipt.header.publish_sequence;
+        commit = 0;
+        NiuHandoffIO::observeStore(commit);
+    }
 #endif
     mailboxes->go_messages[0].signal = RUN_MSG_DONE;
 
@@ -763,22 +936,23 @@ int main() {
                         notify_dispatcher(dispatch_addr, noc_index);
                     }
                 };
-#if defined(ARCH_BLACKHOLE)
-                // Revoke the old boot/managed receipt before reset or replay
-                // can send. Control commands do not consume an execution GO.
-                if (niu_handoff_receiver.runUnmanagedControl(boot_io, unmanaged_control) ==
-                    tt::niu_handoff::Admission::Rejected)
-                    reject_niu_handoff();
-#else
-                unmanaged_control();
+#ifdef TT_FIRMWARE_NIU_RECEIVER
+                if (versioned_boot) {
+                    // Revoke the old receipt before replay can send. This
+                    // control command does not consume an execution GO.
+                    if (niu_handoff_receiver.runUnmanagedControl(boot_io, unmanaged_control) ==
+                        tt::niu_handoff::Admission::Rejected)
+                        reject_niu_handoff();
+                    continue;
+                }
 #endif
+                unmanaged_control();
             }
         }
 
-#if defined(ARCH_BLACKHOLE)
-        // Preload can enter this path before GO. Admission must observe the
-        // actual GO and its installed request before any source is released.
-        wait_for_go_message();
+#ifdef TT_FIRMWARE_NIU_RECEIVER
+        // A preloaded request cannot release an issuer before its actual GO.
+        if (versioned_boot) wait_for_go_message();
 #endif
         WAYPOINT("GD");
 
@@ -787,7 +961,7 @@ int main() {
         launch_msg_t* launch_msg_address = &(mailboxes->launch[launch_msg_rd_ptr]);
         const auto dispatch_mode = launch_msg_address->kernel_config.mode;
         const LaunchNotification notify{launch_msg_address, launch_msg_rd_ptr, dispatch_mode};
-#if defined(ARCH_BLACKHOLE)
+#ifdef TT_FIRMWARE_NIU_RECEIVER
         NiuHandoffIO handoff_io{&notify};
 #endif
         auto run_body = [&] {
@@ -802,13 +976,19 @@ int main() {
             uint32_t reload_round = 0;
             do {
                 uint32_t enables = launch_msg_address->kernel_config.enables;
-#if defined(ARCH_BLACKHOLE)
-                // This receipt contract supports the shared two-producer counts.
-                // Reject unsupported sources before any subordinate is released.
-                if (niu_handoff_receiver.active() &&
-                    ((enables & ~TT_NIU_HANDOFF_PROCESSOR_MASK) != 0 ||
-                     (enables != 0 && launch_msg_address->kernel_config.brisc_noc_mode != DM_DYNAMIC_NOC)))
-                    reject_niu_handoff();
+#ifdef TT_FIRMWARE_NIU_RECEIVER
+                if (niu_handoff_receiver.active()) {
+                    if (enables & ~TT_NIU_HANDOFF_PROCESSOR_MASK) reject_niu_handoff();
+#ifdef ARCH_BLACKHOLE
+                    if (enables && launch_msg_address->kernel_config.brisc_noc_mode != DM_DYNAMIC_NOC)
+                        reject_niu_handoff();
+#else
+                    // Remote CB setup can issue traffic independently of the
+                    // five verified issuer-local algorithm images.
+                    if (enables && launch_msg_address->kernel_config.min_remote_cb_start_index < NUM_CIRCULAR_BUFFERS)
+                        reject_niu_handoff();
+#endif
+                }
                 // Prove the previous boot/stage/control tail before any
                 // noc_local_state_init or dynamic bank reinitialization.
                 niu_handoff_receiver.prepareStage(handoff_io);
@@ -849,7 +1029,7 @@ int main() {
                 uint8_t cmd_buf;
                 if (noc_mode == DM_DEDICATED_NOC) {
                     if (prev_noc_mode != noc_mode) {
-#if defined(ARCH_BLACKHOLE)
+#ifdef TT_FIRMWARE_NIU_RECEIVER
                         NiuHandoffIO::initializeCommands();
 #else
                         noc_init(MEM_NOC_ATOMIC_RET_VAL_ADDR);
@@ -869,10 +1049,13 @@ int main() {
                 }
                 prev_noc_mode = noc_mode;
 
-#if defined(ARCH_BLACKHOLE)
-                niu_handoff_receiver.beginStage(
-                    handoff_io, enables != 0 ? tt::niu_handoff::Source::BlackholeDynamic : tt::niu_handoff::Source::None,
-                    enables);
+#ifdef TT_FIRMWARE_NIU_RECEIVER
+#ifdef ARCH_WORMHOLE
+                constexpr auto source = tt::niu_handoff::Source::None;
+#else
+                const auto source = enables ? tt::niu_handoff::Source::BlackholeDynamic : tt::niu_handoff::Source::None;
+#endif
+                niu_handoff_receiver.beginStage(handoff_io, source, enables);
 #endif
 
                 uint32_t tt_l1_ptr* cb_l1_base =
@@ -986,7 +1169,7 @@ int main() {
                     }
 #endif
                 };
-#if defined(ARCH_BLACKHOLE)
+#ifdef TT_FIRMWARE_NIU_RECEIVER
                 niu_handoff_receiver.closeStage(handoff_io, close_stage_control);
 #else
                 close_stage_control();
@@ -995,13 +1178,15 @@ int main() {
             } while (reload_next_stage(launch_msg_address, reload_stage, reload_round));
 
         };
-#if defined(ARCH_BLACKHOLE)
-        if (niu_handoff_receiver.runGo(handoff_io, run_body) == tt::niu_handoff::Admission::Rejected)
-            reject_niu_handoff();
-#else
+#ifdef TT_FIRMWARE_NIU_RECEIVER
+        if (versioned_boot) {
+            if (niu_handoff_receiver.runGo(handoff_io, run_body) == tt::niu_handoff::Admission::Rejected)
+                reject_niu_handoff();
+            continue;
+        }
+#endif
         run_body();
         notify();
-#endif
     }
 
     return 0;

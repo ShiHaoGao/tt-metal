@@ -248,7 +248,7 @@ foreach(ARCH IN LISTS ARCHS)
         -I${PROJECT_SOURCE_DIR}/tt_metal
         -I${PROJECT_SOURCE_DIR}/tt_metal/api
         -I${PROJECT_SOURCE_DIR}/tt_metal/api/tt-metalium
-        -I${PROJECT_SOURCE_DIR}/tt_metal/hw/inc
+        -I${PROJECT_SOURCE_DIR}/tt_metal/hostdevcommon/api
         -I${PROJECT_SOURCE_DIR}/tt_metal/hw/inc
         -I${PROJECT_SOURCE_DIR}/tt_metal/hw/inc/debug
         -I${PROJECT_SOURCE_DIR}/tt_metal/hw/firmware/src/tt-1xx

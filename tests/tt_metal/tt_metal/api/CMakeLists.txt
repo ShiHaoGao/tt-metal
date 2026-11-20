@@ -84,6 +84,10 @@ add_executable(
     unit_tests_hybrid_allocator
     allocator/test_per_core_allocation.cpp
     allocator/test_common_core_allocation.cpp
+    allocator/test_common_subdevice_allocation.cpp
+    allocator/test_common_subdevice_lifetime.cpp
+    allocator/test_common_subdevice_small_page_extent.cpp
+    allocator/test_common_subdevice_generation.cpp
     allocator/test_common_core_allocation_policy.cpp
     allocator/test_range_lockstep_allocation.cpp
     allocator/test_range_lockstep_allocation_host.cpp

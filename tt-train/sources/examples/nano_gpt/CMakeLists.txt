@@ -24,16 +24,12 @@ set(AGGREGATOR_SOURCES
 )
 
 add_executable(nano_gpt ${MAIN_SOURCES})
-add_dependencies(nano_gpt hw_toolchain)
 target_link_libraries(nano_gpt PRIVATE ttml)
 add_executable(llama_inference ${llama_inference_SOURCES})
-add_dependencies(llama_inference hw_toolchain)
 target_link_libraries(llama_inference PRIVATE ttml)
 add_executable(nano_gpt_aggregator ${AGGREGATOR_SOURCES})
-add_dependencies(nano_gpt_aggregator hw_toolchain)
 target_link_libraries(nano_gpt_aggregator PRIVATE ttml)
 add_executable(nano_gpt_optimizer ${OPTIMIZER_SOURCES})
-add_dependencies(nano_gpt_optimizer hw_toolchain)
 target_link_libraries(nano_gpt_optimizer PRIVATE ttml)
 
 target_compile_definitions(

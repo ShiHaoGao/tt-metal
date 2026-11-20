@@ -28,6 +28,7 @@
 #include "tt_metal/impl/allocator/allocator.hpp"
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include "distributed/mesh_trace.hpp"
+#include <tt-metalium/mesh_device.hpp>
 #include <umd/device/types/core_coordinates.hpp>
 #include <umd/device/types/xy_pair.hpp>
 #include "impl/dispatch/vector_aligned.hpp"
@@ -58,6 +59,7 @@ SubDeviceManager::SubDeviceManager(ttsl::Span<const SubDevice> sub_devices, Devi
     this->populate_sub_device_ids();
     this->populate_num_cores();
     this->populate_sub_allocators();
+    this->populate_physical_l1_scopes();
     this->populate_noc_data();
 }
 
@@ -77,16 +79,14 @@ SubDeviceManager::SubDeviceManager(
     this->populate_noc_data();
 }
 
-SubDeviceManager::~SubDeviceManager() {
+SubDeviceManager::~SubDeviceManager() { withdraw_allocations(); }
+
+void SubDeviceManager::withdraw_allocations() noexcept {
+    for (const auto& entry : physical_l1_scopes_) { entry.scope.withdraw(); }
+    for (const auto& entry : physical_l1_scopes_) { entry.allocator->withdraw_allocations(); }
     for (const auto& allocator : sub_device_allocators_) {
         if (allocator) {
-            // Deallocate all buffers at the bank level first
-            // This frees the memory without accessing individual Buffer objects
-            allocator->deallocate_buffers();
-
-            // Now clear the allocator's tracking structures and bank managers
-            // This ensures allocated_buffers_ set is cleared to prevent dangling pointers
-            allocator->clear();
+            allocator->withdraw_allocations();
         }
     }
 }
@@ -160,11 +160,32 @@ DeviceAddr SubDeviceManager::get_max_trace_high_water_mark() const {
     return max_high_water_mark;
 }
 
-bool SubDeviceManager::has_allocations() const {
-    for (const auto& allocator : sub_device_allocators_) {
-        if (allocator && allocator->get_num_allocated_buffers() > 0) {
-            return true;
+std::vector<AllocatorImpl*> SubDeviceManager::allocation_owners(std::optional<SubDeviceId> subdevice) const {
+    std::vector<AllocatorImpl*> result;
+    result.reserve(sub_device_allocators_.size() + physical_l1_scopes_.size());
+    for (size_t index = 0; index < sub_device_allocators_.size(); ++index) {
+        if ((!subdevice || *subdevice == SubDeviceId{static_cast<uint8_t>(index)}) && sub_device_allocators_[index]) {
+            result.push_back(sub_device_allocators_[index].get());
         }
+    }
+    for (const auto& entry : physical_l1_scopes_) {
+        if (!subdevice || entry.subdevice == *subdevice) { result.push_back(entry.allocator.get()); }
+    }
+    return result;
+}
+SubDeviceL1Scope SubDeviceManager::l1_scope(SubDeviceId subdevice, const IDevice& physical) const {
+    (void)get_sub_device_index(subdevice);
+    for (const auto& entry : physical_l1_scopes_) {
+        if (entry.subdevice == subdevice && entry.physical == &physical) { return entry.scope; }
+    }
+    TT_THROW("Common subdevice requires a local HYBRID physical owner and nonempty local L1 scope");
+}
+void SubDeviceManager::set_scopes_active(bool active) noexcept {
+    for (const auto& entry : physical_l1_scopes_) { entry.scope.set_active(active); }
+}
+bool SubDeviceManager::has_allocations() const {
+    for (const auto* allocator : allocation_owners()) {
+        if (allocator->get_num_allocated_buffers() != 0) { return true; }
     }
     return false;
 }
@@ -291,9 +312,12 @@ void SubDeviceManager::populate_sub_allocators() {
             // These are compute cores, so they should have a single bank
             l1_bank_remap.push_back(device_->allocator()->get_bank_ids_from_logical_core(BufferType::L1, core)[0]);
         }
+        persistent_l1_seals_.push_back(persistent_l1.seal(compute_cores));
         const DeviceAddr local_l1_base = tt::align(
             persistent_l1.high_water_mark(compute_cores),
             std::max(global_allocator_config.l1_alignment, global_allocator_config.dram_alignment));
+        TT_FATAL(local_l1_base <= std::numeric_limits<DeviceAddr>::max() - local_l1_size_,
+                 "Sub-device local L1 extent overflow");
         global_l1_bottom_reservation_size_ = std::max(
             global_l1_bottom_reservation_size_,
             local_l1_base - global_allocator_config.l1_unreserved_base + local_l1_size_);
@@ -306,7 +330,6 @@ void SubDeviceManager::populate_sub_allocators() {
             local_l1_base,
             local_l1_base + local_l1_size_,
             global_allocator_config.worker_l1_size - global_allocator_config.l1_small_size);
-        persistent_l1_seals_.push_back(persistent_l1.seal(compute_cores));
         AllocatorConfig config(
             {.num_dram_channels = global_allocator_config.num_dram_channels,
              .dram_bank_size = 0,
@@ -324,7 +347,8 @@ void SubDeviceManager::populate_sub_allocators() {
              .l1_bank_remap = std::move(l1_bank_remap),
              .compute_grid = compute_cores,
              .l1_alignment = global_allocator_config.l1_alignment,
-             .disable_interleaved = true});
+             .disable_interleaved = true,
+             .allocator_mode = global_allocator_config.allocator_mode});
         TT_FATAL(
             config.l1_small_size < config.worker_l1_size - config.l1_unreserved_base,
             "Reserved size must be less than bank size");
@@ -342,6 +366,69 @@ void SubDeviceManager::populate_sub_allocators() {
         // L1BankingAllocator creates 1 bank per DRAM core and splits up L1 such that there are power 2 num L1 banks
         // This is the only allocator scheme supported because kernel APIs assume num L1 banks are power of 2
         sub_device_allocators_[i] = std::make_unique<L1BankingAllocator>(config);
+    }
+}
+
+void SubDeviceManager::populate_physical_l1_scopes() {
+    if (local_l1_size_ == 0) { return; }
+    std::vector<IDevice*> physical_devices;
+    if (const auto* mesh = dynamic_cast<const distributed::MeshDevice*>(device_)) {
+        physical_devices = mesh->get_devices();
+    } else {
+        physical_devices.push_back(device_);
+    }
+    physical_l1_scopes_.reserve(physical_devices.size() * sub_devices_.size());
+    auto& facade = *device_->allocator_impl();
+    for (auto* physical : physical_devices) {
+        auto& original = *physical->allocator_impl();
+        const auto& global = original.get_config();
+        if (global.allocator_mode != AllocatorMode::HYBRID) { continue; }
+        for (const auto subdevice : sub_device_ids_) {
+            const auto& cores = sub_device(subdevice).cores(HalProgrammableCoreType::TENSIX);
+            if (cores.empty()) { continue; }
+            // A scope declares capacity; it does not place a Common allocation.
+            // allocate_scoped_l1 seals only the cores of its live reservation
+            // and checks current persistent occupancy before choosing an address.
+            const auto alignment = std::max(global.l1_alignment, global.dram_alignment);
+            const auto watermark = std::max({original.persistent_l1().high_water_mark(cores),
+                                              facade.persistent_l1().high_water_mark(cores),
+                                              DeviceAddr{global.l1_unreserved_base}});
+            TT_FATAL(alignment != 0 && watermark <= std::numeric_limits<DeviceAddr>::max() - (alignment - 1),
+                     "Scoped L1 alignment overflow");
+            const DeviceAddr base = tt::align(watermark, alignment);
+            TT_FATAL(base <= std::numeric_limits<DeviceAddr>::max() - local_l1_size_ &&
+                         base + local_l1_size_ <= global.worker_l1_size - global.l1_small_size &&
+                         base <= std::numeric_limits<uint32_t>::max(),
+                     "Scoped L1 aperture exceeds this physical device's available worker L1");
+            auto config = global;
+            config.dram_bank_size = 0;
+            config.trace_region_size = 0;
+            config.l1_small_size = 0;
+            config.l1_unreserved_base = static_cast<uint32_t>(base);
+            config.worker_l1_size = base + local_l1_size_;
+            config.worker_grid = cores;
+            config.compute_grid = cores;
+            config.disable_interleaved = true;
+            config.allocator_mode = AllocatorMode::HYBRID;
+            config.l1_bank_remap.clear();
+            config.core_type_from_noc_coord_table.clear();
+            for (const auto& core : corerange_to_cores(cores, std::nullopt, true)) {
+                const auto* banks = original.find_bank_ids(BufferType::L1, core);
+                TT_FATAL(banks && banks->size() == 1,
+                         "Every scoped Tensix core requires one actual bank on its physical device");
+                config.l1_bank_remap.push_back(banks->front());
+                config.core_type_from_noc_coord_table.emplace(
+                    physical->worker_core_from_logical_core(core), AllocCoreType::ComputeAndStore);
+            }
+            auto allocator = std::make_unique<L1BankingAllocator>(config);
+            auto scope = SubDeviceL1Scope::create(*allocator, *physical, id_, subdevice, cores);
+            physical_l1_scopes_.push_back(
+                PhysicalL1Scope{physical, subdevice, std::move(allocator), std::move(scope)});
+            TT_FATAL(base >= facade.get_config().l1_unreserved_base,
+                     "Scoped L1 starts before the facade's global allocator");
+            global_l1_bottom_reservation_size_ = std::max(
+                global_l1_bottom_reservation_size_, base + local_l1_size_ - facade.get_config().l1_unreserved_base);
+        }
     }
 }
 

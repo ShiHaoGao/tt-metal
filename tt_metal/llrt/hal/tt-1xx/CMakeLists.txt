@@ -50,6 +50,8 @@ target_link_libraries(
 )
 
 add_library(hal_1xx STATIC)
+# Both object libraries must finish before archiving their members.
+add_dependencies(hal_1xx wh_hal bh_hal)
 add_library(HAL::1xx ALIAS hal_1xx)
 target_sources(hal_1xx PRIVATE ${HAL_1XX_SOURCES})
 target_include_directories(hal_1xx BEFORE PRIVATE ${HAL_INCLUDE_DIRS})

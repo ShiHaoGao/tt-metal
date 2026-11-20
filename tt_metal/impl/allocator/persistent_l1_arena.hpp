@@ -46,6 +46,8 @@ namespace tt::tt_metal {
 // persistent allocation cannot overlap that snapshot. Hold the returned Seal
 // until that placement is gone; its destructor unseals.
 class PersistentL1Arena {
+    struct Liveness;
+
 public:
     struct Allocation {
         uint64_t id = 0;
@@ -65,10 +67,10 @@ public:
 
     private:
         friend class PersistentL1Arena;
-        Seal(const std::shared_ptr<PersistentL1Arena*>& arena, CoreRangeSet cores);
-
-        std::weak_ptr<PersistentL1Arena*> arena_;
-        CoreRangeSet cores_;
+        Seal(std::shared_ptr<Liveness> arena, std::vector<size_t> indices) noexcept;
+        void reset() noexcept;
+        std::shared_ptr<Liveness> arena_;
+        std::vector<size_t> indices_;
     };
 
     PersistentL1Arena(DeviceAddr base, DeviceAddr limit, const CoreRangeSet& worker_grid);
@@ -102,12 +104,10 @@ private:
     };
 
     size_t seal_index(const CoreCoord& core) const;
-    void increment_seals(const CoreRangeSet& cores);
-    void decrement_seals(const CoreRangeSet& cores);
 
     // Liveness token handed to every Seal. Nulled and released in the destructor so a
     // Seal destroyed after the arena unseals into nothing instead of freed memory.
-    std::shared_ptr<PersistentL1Arena*> liveness_;
+    std::shared_ptr<Liveness> liveness_;
 
     DeviceAddr base_;
     DeviceAddr limit_;

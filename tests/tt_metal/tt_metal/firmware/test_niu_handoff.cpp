@@ -1442,6 +1442,53 @@ struct ProfileScope {
     ~ProfileScope() { io.profilerExit(); }
 };
 
+TEST(NiuHandoff, WormholeLocalAndEmptyGoCloseBothControlBanksAndPreserveSuccessorIdentity) {
+    DeviceIO io;
+    WormholeReceiver receiver;
+    io.request.traffic_contract = TT_NATIVE_TRAFFIC_ISSUER_LOCAL_V1;
+    ASSERT_TRUE(receiver.initializeBoot(io));
+    for (uint32_t mask : {0x1fu, 0u}) {
+        const auto expected = io.control[0][4] + 1;
+        ASSERT_EQ(receiver.runGo(io, [&] {
+            receiver.prepareStage(io);
+            receiver.beginStage(io, Source::None, mask);
+            receiver.closeStage(io);
+        }), Admission::Accepted);
+        EXPECT_EQ(io.receipt.header.status, TT_NIU_HANDOFF_TRAFFIC_CLOSED);
+        EXPECT_EQ(io.receipt.header.completed_processor_mask, 0x1fu);
+        EXPECT_EQ(io.receipt.header.source_valid_noc_mask, 0u);
+        EXPECT_EQ(io.receipt.header.control_valid_noc_mask, 3u);
+        EXPECT_EQ(io.receipt.control_observed[0][4], expected);
+        EXPECT_EQ(io.receipt.control_expected[0][4], expected);
+        EXPECT_EQ(io.receipt.consumed_go_sequence, io.request.first_go_sequence);
+        EXPECT_EQ(io.receipt.header.group_generation, io.request.group_generation);
+        EXPECT_EQ(io.receipt.header.invocation_id_lo, io.request.invocation_id_lo);
+        EXPECT_EQ(io.source_reads, 0u);
+        ++io.request.request_generation;
+        ++io.request.first_go_sequence;
+        ++io.request.challenge_lo;
+        ++io.request.group_generation;
+        ++io.request.invocation_id_lo;
+    }
+}
+
+TEST(NiuHandoff, WormholeRejectsNetworkSourceAndBlackholeRequest) {
+    for (const bool local : {false, true}) {
+        DeviceIO io;
+        WormholeReceiver receiver;
+        if (local) io.request.traffic_contract = TT_NATIVE_TRAFFIC_ISSUER_LOCAL_V1;
+        ASSERT_TRUE(receiver.initializeBoot(io));
+        bool entered = false;
+        EXPECT_EQ(receiver.runGo(io, [&] {
+            entered = true;
+            receiver.beginStage(io, Source::BlackholeDynamic, 0x1f);
+            receiver.closeStage(io);
+        }), Admission::Rejected);
+        EXPECT_EQ(entered, local);
+        EXPECT_EQ(io.publications, 0u);
+    }
+}
+
 void issuePackets(DeviceIO& io) {
     for (unsigned noc = 0; noc != 2; ++noc) {
         for (unsigned counter = 0; counter != 5; ++counter) {

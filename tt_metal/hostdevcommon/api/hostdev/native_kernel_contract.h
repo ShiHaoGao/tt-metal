@@ -81,6 +81,29 @@ typedef struct tt_native_image_record {
     uint8_t reserved;
 } tt_native_image_record;
 
+// Optional complete-program worker requirements, repeated in every
+// participating role image. Group bytes bind the cooperating algorithms;
+// they cannot establish a live worker's initial or terminal state.
+#define TT_NATIVE_SRCA_SECTION ".tt_native_srca"
+#define TT_NATIVE_SRCA_MAGIC UINT32_C(0x41435253)
+#define TT_NATIVE_SRCA_VERSION UINT16_C(1)
+#define TT_NATIVE_SRCA_ALIGNED UINT8_C(1)
+#define TT_NATIVE_PACK_FRESH UINT8_C(2)
+// FlagStack is not established by the normal firmware boot reset. Keep it
+// out of the boot-owned NIU state mask until firmware can prove it.
+#define TT_NATIVE_FLAG_STACK_EMPTY UINT8_C(4)
+#define TT_NATIVE_WORKER_STATES (TT_NATIVE_SRCA_ALIGNED | TT_NATIVE_PACK_FRESH)
+typedef struct tt_native_srca_record {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t record_bytes;
+    uint8_t role;
+    uint8_t architecture;
+    uint8_t entry;
+    uint8_t exit;
+    uint8_t group[32];
+} tt_native_srca_record;
+
 // Independent algorithm qualification, emitted only after the compiler has
 // verified the actual role program. Reusable startup/observation support must
 // not emit it. The complete linked ELF retains it outside every PT_LOAD.
@@ -95,6 +118,9 @@ typedef struct tt_native_image_record {
 #define TT_NATIVE_NOC_MAX_ENDPOINTS UINT16_C(8192)
 #define TT_NATIVE_NOC_WINDOW_BYTES UINT16_C(24)
 #define TT_NATIVE_NOC_MAX_WINDOWS UINT16_C(1024)
+// The Wormhole algorithm uses only issuer-local relative L1 windows and
+// issues no NoC commands. This record does not describe firmware handoff.
+#define TT_NATIVE_TRAFFIC_ISSUER_LOCAL_V1 UINT32_C(2)
 typedef struct tt_native_noc_endpoint {
     uint8_t noc;
     uint8_t x;
@@ -171,6 +197,7 @@ typedef struct tt_native_noc_record {
 
 #if defined(__cplusplus)
 static_assert(sizeof(tt_native_image_record) == 16, "native image ABI size changed");
+static_assert(sizeof(tt_native_srca_record) == 44, "native SrcA ABI size changed");
 static_assert(sizeof(tt_native_noc_record) == TT_NATIVE_NOC_HEADER_BYTES, "native NoC ABI size changed");
 static_assert(sizeof(tt_native_noc_endpoint) == 4, "native NoC endpoint ABI size changed");
 static_assert(sizeof(tt_native_noc_window) == TT_NATIVE_NOC_WINDOW_BYTES, "native NoC window ABI size changed");
