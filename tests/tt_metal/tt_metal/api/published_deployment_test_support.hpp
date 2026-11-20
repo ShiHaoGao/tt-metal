@@ -84,15 +84,17 @@ struct PublishedElf {
     template<class T> void put(size_t offset, const T& value) { std::memcpy(bytes.data() + offset, &value, sizeof(value)); }
     PublishedElf(uint32_t entry, std::span<const std::byte> publication, std::optional<uint8_t> native_role,
                  bool dispatch = false, uint32_t data_address = 0x2000, uint32_t shared_address = 0x2000,
-                 uint32_t firmware_text_end = 0, uint32_t firmware_data_end = 0) {
+                 uint32_t firmware_text_end = 0, uint32_t firmware_data_end = 0,
+                 std::optional<tt_niu_handoff_record> handoff = std::nullopt) {
         sections_offset = (publication_offset + publication.size() + 15) & ~size_t{15};
-        bytes.resize(sections_offset + 9 * sizeof(Elf32_Shdr));
+        const uint16_t section_count = handoff ? 10 : 9;
+        bytes.resize(sections_offset + section_count * sizeof(Elf32_Shdr));
         Elf32_Ehdr h{};
         std::memcpy(h.e_ident, ELFMAG, SELFMAG);
         h.e_ident[EI_CLASS] = ELFCLASS32; h.e_ident[EI_DATA] = ELFDATA2LSB; h.e_ident[EI_VERSION] = EV_CURRENT;
         h.e_type = ET_EXEC; h.e_machine = EM_RISCV; h.e_version = EV_CURRENT; h.e_entry = entry;
         h.e_ehsize = sizeof(h); h.e_phoff = sizeof(h); h.e_phnum = 2; h.e_phentsize = sizeof(Elf32_Phdr);
-        h.e_shoff = sections_offset; h.e_shnum = 9; h.e_shentsize = sizeof(Elf32_Shdr); h.e_shstrndx = 4;
+        h.e_shoff = sections_offset; h.e_shnum = section_count; h.e_shentsize = sizeof(Elf32_Shdr); h.e_shstrndx = 4;
         put(0, h);
         put(sizeof(h), Elf32_Phdr{PT_LOAD, 0x80, entry, entry, 4, 4, PF_R | PF_X, 4});
         put(sizeof(h) + sizeof(Elf32_Phdr), Elf32_Phdr{PT_LOAD, 0x84, data_address, dispatch ? entry + 4 : data_address, 4, 4, PF_R | PF_W, 4});
@@ -127,17 +129,26 @@ struct PublishedElf {
         section(1, ".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, entry, 0x80, 4);
         section(2, ".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, data_address, 0x84, 4);
         section(3, ".tt_native_image", SHT_PROGBITS, 0, 0, 0x90, native_role ? 16 : 0);
-        section(4, ".shstrtab", SHT_STRTAB, 0, 0, 0x200, sizeof(names), 0, 0, 1);
+        const auto name_bytes = sizeof(names) + (handoff ? sizeof(TT_NIU_HANDOFF_SECTION) : 0);
+        section(4, ".shstrtab", SHT_STRTAB, 0, 0, 0x200, name_bytes, 0, 0, 1);
         section(5, ".symtab", SHT_SYMTAB, 0, 0, 0x140, (dispatch ? 3 : 5) * sizeof(Elf32_Sym), 6, 1, 4, sizeof(Elf32_Sym));
         section(6, ".strtab", SHT_STRTAB, 0, 0, 0x190, sizeof(symbols), 0, 0, 1);
         section(7, ".rela.text", SHT_RELA, 0, 0, 0x1c0, 0, 5, 1, 4, sizeof(Elf32_Rela));
         section(8, ".tt_published_image", SHT_PROGBITS, 0, 0, publication_offset, publication.size());
+        if (handoff) {
+            handoff->role = native_role.value();
+            put(0xb0, *handoff);
+            std::memcpy(bytes.data() + 0x200 + sizeof(names), TT_NIU_HANDOFF_SECTION, sizeof(TT_NIU_HANDOFF_SECTION));
+            put(sections_offset + 9 * sizeof(Elf32_Shdr),
+                Elf32_Shdr{sizeof(names), SHT_PROGBITS, 0, 0, 0xb0, sizeof(*handoff), 0, 0, 4, 0});
+        }
     }
 };
 struct PublicationInput {
     std::vector<PublishedElf> images;
     std::vector<PublishedImageInput> input;
-    PublicationInput(const DeploymentConfiguration& config, const Hal& hal) {
+    PublicationInput(const DeploymentConfiguration& config, const Hal& hal,
+                     std::optional<tt_niu_handoff_record> handoff = std::nullopt) {
         size_t dispatch_count = 0;
         for (const auto& node : config.dispatch_nodes()) dispatch_count += dispatch_processors(node).size();
         images.reserve(config.firmware_processors().size() + dispatch_count);
@@ -151,7 +162,8 @@ struct PublicationInput {
             const auto text_end = (entry + 4 + regions.firmware_kernel_pad + 15) & ~uint32_t{15};
             const auto data_end = (regions.local_data.base + 4 + 15) & ~uint64_t{15};
             images.emplace_back(entry, config.image_record(PublishedImageKind::Firmware, processor), role,
-                false, regions.local_data.base, regions.local_data.base, text_end, data_end);
+                false, regions.local_data.base, regions.local_data.base, text_end, data_end,
+                role ? handoff : std::nullopt);
             input.push_back({PublishedImageKind::Firmware, processor, NoDispatchNode, images.back().bytes});
         }
         for (const auto& node : config.dispatch_nodes()) {

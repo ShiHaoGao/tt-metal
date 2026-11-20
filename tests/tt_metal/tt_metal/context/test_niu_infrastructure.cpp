@@ -2152,24 +2152,25 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Values(false, true),
     [](const ::testing::TestParamInfo<bool>& info) { return info.param ? "Subdevice" : "Default"; });
 
-// Independent insertion after the first-slice pin tests in test_niu_infrastructure.cpp.
+void drain_mesh_before_physical_close(distributed::MeshDevice& owner) {
+    // Subdevice-manager loading can leave queues in use. Drain all CQs
+    // while their original devices are live, before retiring any queue.
+    for (uint8_t cq = 0; cq < owner.num_hw_cqs(); ++cq) {
+        owner.impl().mesh_command_queue_base(cq).wait_for_completion(false);
+    }
+    for (uint8_t cq = 0; cq < owner.num_hw_cqs(); ++cq) {
+        auto& queue = owner.impl().mesh_command_queue_base(cq);
+        queue.finish_and_reset_in_use();
+        ASSERT_FALSE(queue.in_use());
+    }
+}
+
 // The parent mesh retains physical Devices while the owning submesh is withdrawn.
 class MeshOwnedL1PinLifetimeTest : public L1AllocationPinTest, public ::testing::WithParamInterface<bool> {
 protected:
     void drain_before_physical_close() {
-        // Subdevice-manager loading can issue real CQ configuration work.
-        // Complete it while the original physical devices are still live;
-        // the withdrawal assertions below continue to exercise pin/backing drain.
-        for (auto* owner : {owned_mesh.get(), mesh.get()}) {
-            for (uint8_t cq = 0; cq < owner->num_hw_cqs(); ++cq) {
-                owner->impl().mesh_command_queue_base(cq).wait_for_completion(false);
-            }
-            for (uint8_t cq = 0; cq < owner->num_hw_cqs(); ++cq) {
-                auto& queue = owner->impl().mesh_command_queue_base(cq);
-                queue.finish_and_reset_in_use();
-                ASSERT_FALSE(queue.in_use());
-            }
-        }
+        ASSERT_NO_FATAL_FAILURE(drain_mesh_before_physical_close(*owned_mesh));
+        ASSERT_NO_FATAL_FAILURE(drain_mesh_before_physical_close(*mesh));
     }
 
     using Pin = AllocatorImpl::L1AllocationPin;
@@ -3512,6 +3513,7 @@ TEST_F(NiuExecutionMeshTest, MockManagerReductionDoesNotMintIssueOrStopOnClose) 
     mesh->load_sub_device_manager(old_manager);
     mesh->load_sub_device_manager(new_manager);
     mesh->mesh_command_queue().finish();
+    ASSERT_NO_FATAL_FAILURE(drain_mesh_before_physical_close(*mesh));
     auto* device = mesh->get_devices().front();
     const auto physical =
         context->get_cluster().get_soc_desc(device->id()).get_physical_tensix_core_from_logical({1, 0});
@@ -3816,6 +3818,23 @@ experimental::FirmwareBundle make_minimal_blackhole_firmware_bundle() {
         MinimalFirmwareElf{3}, MinimalFirmwareElf{4}};
     return experimental::FirmwareBundle::from_images(
         {images[0].bytes, images[1].bytes, images[2].bytes, images[3].bytes, images[4].bytes});
+}
+
+TEST_F(NiuInfrastructureTest, OrdinaryLoadedFirmwareNeverSuppliesAWorkerResetIdentity) {
+    static_assert(!std::is_default_constructible_v<::tt::WorkerResetOrigin>);
+    static_assert(!std::is_copy_constructible_v<::tt::WorkerResetOrigin>);
+    static_assert(!std::is_constructible_v<detail::NiuHandoffJournal, const ::tt::WorkerResetOrigin&>);
+    auto boot_ledger = std::make_shared<detail::NiuLedger>();
+    const auto boot = detail::NativeFirmwarePublicationTestAccess::make_loaded(
+        make_minimal_blackhole_firmware_bundle(), boot_ledger);
+    auto& cluster = MetalEnvAccessor(*environment).impl().get_cluster();
+    EXPECT_FALSE(cluster.take_worker_reset_origin(chip));
+    const auto worker = cluster.get_soc_desc(chip).get_physical_tensix_core_from_logical({0, 0});
+    EXPECT_FALSE(boot->worker_reset_identity(cluster, chip, worker));
+    detail::NativeFirmwarePublicationTestAccess::publish(context->niu_admission(), chip, boot, boot_ledger);
+    EXPECT_FALSE(boot->worker_reset_identity(cluster, chip, worker));
+    detail::NativeFirmwarePublicationTestAccess::withdraw(context->niu_admission(), chip);
+    EXPECT_FALSE(boot->worker_reset_identity(cluster, chip, worker));
 }
 
 TEST_F(NiuInfrastructureTest, LoadedFirmwareWithdrawInvalidatesOldHandleAndSameBytesCannotClaimNewGeneration) {

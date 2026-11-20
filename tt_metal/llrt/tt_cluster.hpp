@@ -11,10 +11,12 @@
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_target_device.hpp"
+#include "llrt/worker_reset_origin.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ostream>
 #include <set>
@@ -69,7 +71,8 @@ public:
 
     Cluster(
         llrt::RunTimeOptions& rtoptions,
-        tt_metal::PhysicalChipDiscovery physical_chip_discovery = tt_metal::PhysicalChipDiscovery::AllConnected);
+        tt_metal::PhysicalChipDiscovery physical_chip_discovery = tt_metal::PhysicalChipDiscovery::AllConnected,
+        std::optional<tt_metal::TensixColdStart> cold_start = std::nullopt);
     ~Cluster();
 
     std::unordered_map<ChipId, EthCoord> get_user_chip_ethernet_coordinates() const;
@@ -89,6 +92,7 @@ public:
     umd::ClusterDescriptor* get_cluster_desc() const;
 
     const std::unique_ptr<tt::umd::Cluster>& get_driver() const;
+    std::optional<WorkerResetOrigin> take_worker_reset_origin(ChipId chip);
 
     // WH B0 unconditionally, BH with ETH FW >= 1.9.0.
     bool supports_ethernet_link_retraining() const;
@@ -486,6 +490,9 @@ private:
     // keep a local reference for init.
     const llrt::RunTimeOptions& rtoptions_;
     const tt_metal::PhysicalChipDiscovery physical_chip_discovery_;
+    const std::optional<tt_metal::TensixColdStart> cold_start_;
+    std::optional<WorkerResetOrigin> worker_reset_origin_;
+    std::mutex worker_reset_mutex_;
     const tt_metal::Hal* hal_ = nullptr;
 };
 

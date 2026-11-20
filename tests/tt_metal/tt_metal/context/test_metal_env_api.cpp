@@ -171,6 +171,13 @@ TEST(MetalEnv, DefaultDescriptorFabricConfigIsDisabled) {
     EXPECT_EQ(settings.fabric_config_descriptor().fabric_config, tt_fabric::FabricConfig::DISABLED);
 }
 
+TEST(MetalEnv, PhysicalChipDiscoveryColdStartRequiresPublishedFirmwareBeforeSelectingPhysicalDevice) {
+    MetalEnvDescriptor settings;
+    EXPECT_THROW(settings.set_tensix_cold_start({"0000:01:00.0", {0, 0}}), std::invalid_argument);
+    EXPECT_FALSE(settings.tensix_cold_start());
+    EXPECT_EQ(settings.physical_chip_discovery(), PhysicalChipDiscovery::AllConnected);
+}
+
 TEST(MetalEnv, PhysicalChipDiscoveryDefaultsToAllConnected) {
     MetalEnvDescriptor settings;
     EXPECT_EQ(settings.physical_chip_discovery(), PhysicalChipDiscovery::AllConnected);

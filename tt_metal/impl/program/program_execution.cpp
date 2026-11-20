@@ -2412,6 +2412,12 @@ void ProgramExecution::validate_worker_state_admission(MetalContext& context) co
     std::vector<HandoffObservation> predecessors;
     for (const auto& [chip, workers] : required) {
         for (const auto& [worker, states] : workers) {
+            const auto& boot = *boots.at(chip);
+            if ((states & TT_NATIVE_FLAG_STACK_EMPTY) && boot.reset_origin_ &&
+                boot.reset_origin_->physical_worker() == worker &&
+                !boot.worker_reset_identity(context.get_cluster(), chip, worker))
+                throw MissingWorkerState(chip, worker, boot.boot_cookie(), boot.tensix_boot_generation_,
+                                         invocation_identity, TT_NATIVE_FLAG_STACK_EMPTY);
             TT_FATAL(NiuHandoffReceiver::completed_tensix_reset(
                          context.get_cluster(), context.hal(), chip, worker, boots.at(chip)->tensix_boot_generation_),
                      "Worker-state admission requires the original physical Worker's completed reset generation");
@@ -2493,10 +2499,16 @@ void ProgramExecution::prepare_handoff() {
     for (const auto& [chip, workers] : frozen->footprint) {
         for (const auto& worker : workers) {
             const auto required = frozen->worker_states.find(chip);
-            if (required != frozen->worker_states.end() && required->second.contains(worker))
+            if (required != frozen->worker_states.end() && required->second.contains(worker)) {
+                if (required->second.at(worker) & TT_NATIVE_FLAG_STACK_EMPTY) {
+                    const auto& boot = *frozen->boots.at(chip);
+                    TT_FATAL(boot.worker_reset_identity(cluster, chip, worker),
+                             "Managed FlagStack handoff lost its original live worker reset");
+                }
                 TT_FATAL(NiuHandoffReceiver::completed_tensix_reset(cluster, hal, chip, worker,
                              frozen->boots.at(chip)->tensix_boot_generation_),
                          "Managed worker-state handoff lost the original physical Worker's completed reset generation");
+            }
             auto result = NiuHandoffReceiver::read(cluster, hal, chip, worker);
             TT_FATAL(
                 result.status == NiuHandoffReadStatus::Observed && result.observation,

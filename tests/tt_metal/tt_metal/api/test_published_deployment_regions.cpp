@@ -8,6 +8,47 @@
 namespace tt::tt_metal::experimental {
 namespace {
 using namespace test;
+TEST_F(PublishedDeploymentTest, ColdStartRejectsOrdinaryPublishedFirmwareWithoutSelectingHardware) {
+    const auto config = configuration();
+    PublicationInput input(config, hal);
+    auto deployment = PublishedDeployment::admit(config, input.input);
+    ASSERT_FALSE(deployment.tensix_firmware().niu_handoff());
+    MetalEnvDescriptor settings;
+    settings.set_published_deployment(std::move(deployment));
+    EXPECT_THROW(settings.set_tensix_cold_start({"0000:01:00.0", {0, 0}}), std::invalid_argument);
+    EXPECT_FALSE(settings.tensix_cold_start());
+    EXPECT_EQ(settings.physical_chip_discovery(), PhysicalChipDiscovery::AllConnected);
+}
+
+TEST_F(PublishedDeploymentTest, ColdStartRequiresHandoffMatchingPublishedHalLayout) {
+    const auto config = configuration();
+    constexpr auto worker = HalProgrammableCoreType::TENSIX;
+    tt_niu_handoff_record handoff{
+        TT_NIU_HANDOFF_MAGIC, TT_NIU_HANDOFF_VERSION, TT_NIU_HANDOFF_RECORD_BYTES, 0, TT_NATIVE_ARCH_BLACKHOLE,
+        TT_NIU_HANDOFF_NOC_COUNT, TT_NIU_HANDOFF_SELECTOR_COUNT, TT_NIU_HANDOFF_LAYOUT_VERSION, TT_NIU_HANDOFF_PROTOCOL,
+        static_cast<uint32_t>(hal.get_dev_addr(worker, HalL1MemAddrType::NIU_HANDOFF)), TT_NIU_HANDOFF_L1_BYTES,
+        static_cast<uint32_t>(hal.get_dev_addr(worker, HalL1MemAddrType::NOC_DYNAMIC_COUNTERS)),
+        TT_NIU_HANDOFF_COUNTER_BYTES, TT_NIU_HANDOFF_COUNTER_CONTRACT, TT_NIU_HANDOFF_PROCESSOR_MASK,
+        TT_NIU_HANDOFF_REQUEST_OFFSET, TT_NIU_HANDOFF_REQUEST_BYTES, TT_NIU_HANDOFF_RECEIPT_OFFSET,
+        TT_NIU_HANDOFF_RECEIPT_BYTES, TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1};
+    PublicationInput qualified(config, hal, handoff);
+    MetalEnvDescriptor settings;
+    settings.set_published_deployment(PublishedDeployment::admit(config, qualified.input));
+    settings.set_tensix_cold_start({"0000:01:00.0", {0, 0}});
+    ASSERT_TRUE(settings.tensix_cold_start());
+    EXPECT_EQ(settings.physical_chip_discovery(), PhysicalChipDiscovery::MmioOnly);
+
+    PublicationInput ordinary(config, hal);
+    const auto retained = settings.published_deployment();
+    EXPECT_THROW(settings.set_published_deployment(PublishedDeployment::admit(config, ordinary.input)),
+                 std::invalid_argument);
+    EXPECT_EQ(settings.published_deployment(), retained);
+
+    handoff.l1_base += TT_NIU_HANDOFF_ALIGNMENT;
+    PublicationInput different_layout(config, hal, handoff);
+    EXPECT_THROW(PublishedDeployment::admit(config, different_layout.input), std::invalid_argument);
+}
+
 TEST_F(PublishedDeploymentTest, RegionsKeepTensixFirmwareContiguousBeforeDynamicCounters) {
     constexpr std::array<HalProcessorIdentifier, 5> processors{{
         {HalProgrammableCoreType::TENSIX, HalProcessorClassType::DM, 0},

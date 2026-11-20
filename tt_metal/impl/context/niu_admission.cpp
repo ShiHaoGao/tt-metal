@@ -738,7 +738,12 @@ void NiuAdmission::publish_boots_locked(const FirmwareSet& firmware, const Ledge
         auto ledger = ledgers.find(chip);
         if (!boot || !boot->live() || ledger == ledgers.end() || !ledger->second || boots_.contains(chip))
             throw std::runtime_error("NIU publication requires fresh actual firmware boots");
-        pending_boots.emplace(chip, BootState{boot, ledger->second, std::make_shared<WorkerHandoffs>()});
+        auto handoffs = std::make_shared<WorkerHandoffs>();
+        if (boot->reset_origin_) {
+            const auto& origin = *boot->reset_origin_;
+            handoffs->emplace(origin.physical_worker(), WorkerHandoff{detail::NiuHandoffJournal(origin), nullptr});
+        }
+        pending_boots.emplace(chip, BootState{boot, ledger->second, std::move(handoffs)});
     }
 
     std::map<uint64_t, std::map<ChipId, Binding>> pending_bindings;

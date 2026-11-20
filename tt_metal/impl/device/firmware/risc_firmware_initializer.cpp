@@ -10,6 +10,8 @@
 #include <future>
 #include <set>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include <enchantum/enchantum.hpp>
 #include <tracy/Tracy.hpp>
@@ -259,9 +261,14 @@ void RiscFirmwareInitializer::run_launch_phase(const std::set<tt::ChipId>& devic
         // See https://github.com/tenstorrent/tt-metal/issues/35701
         ZoneScopedN("Resets and FW Launch");
         if (!cluster_.is_mock_or_emulated()) {
+            // Consume the selected worker's origin before any chip in this
+            // batch starts termination or reset. A failed launch cannot retry it.
+            std::vector<std::pair<ChipId, std::optional<::tt::WorkerResetOrigin>>> launches;
+            launches.reserve(device_ids.size());
+            for (const auto chip : device_ids)
+                launches.emplace_back(chip, cluster_.take_worker_reset_origin(chip));
             terminate_active_ethernet_cores_on_all_chips();
-
-            for (tt::ChipId device_id : device_ids) {
+            for (auto& [device_id, origin] : launches) {
                 ClearNocData(descriptor_->env_impl(), device_id);
                 // Wait for base FW to finish its eth_init() on all idle ETH cores before
                 // asserting reset (otherwise we could kill it mid-init)
@@ -277,7 +284,7 @@ void RiscFirmwareInitializer::run_launch_phase(const std::set<tt::ChipId>& devic
                     }
                 }
                 reset_cores(device_id);
-                initialize_and_launch_firmware(device_id);
+                initialize_and_launch_firmware(device_id, std::move(origin));
             }
         }
         auto& admission = descriptor_->metal_context().niu_admission();
@@ -1536,7 +1543,7 @@ void RiscFirmwareInitializer::initialize_firmware(
     }
 }
 
-void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_id) {
+void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_id, std::optional<::tt::WorkerResetOrigin> origin) {
     ZoneScoped;
 
     if (const auto* native = native_firmware_bundle(device_id))
@@ -1778,9 +1785,15 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
         native_niu_ledgers_.emplace(device_id, ledger);
         const auto gen_it = native_boot_generations_.find(device_id);
         const uint64_t tensix_generation = gen_it == native_boot_generations_.end() ? 0 : gen_it->second;
+        if (origin) {
+            TT_FATAL(tensix_generation && origin->current(cluster_, device_id) &&
+                         detail::NiuHandoffReceiver::completed_tensix_reset(
+                             cluster_, hal_, device_id, origin->physical_worker(), tensix_generation),
+                     "Worker reset origin lost its original physical worker, lease or completed firmware generation");
+        }
         native_firmware_[device_id] = std::shared_ptr<const experimental::native_detail::LoadedFirmware>(
             new experimental::native_detail::LoadedFirmware(*native, std::move(ledger),
-                experimental::native_detail::LoadedFirmware::allocate_boot_cookie(), tensix_generation));
+                experimental::native_detail::LoadedFirmware::allocate_boot_cookie(), tensix_generation, std::move(origin)));
     }
 }
 

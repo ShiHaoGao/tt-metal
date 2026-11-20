@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "storage.hpp"
 #include "dispatch_plan.hpp"
+#include "impl/experimental/native_kernel/native_image.hpp"
 #include "llrt/tt_elffile.hpp"
 #include <elf.h>
 #include <algorithm>
@@ -323,6 +324,7 @@ PublishedDeployment PublishedDeployment::admit(const DeploymentConfiguration& co
     const Hal hal(storage.device.arch, storage.device.routing_fw_enabled, storage.build.two_erisc,
         storage.device.profiler_dram_bank_size_per_risc_bytes, storage.build.dram_backed_cq,
         false, dram_cores, storage.build.eth_ptp_trace);
+    native_detail::NativeImageAccess::validate_niu_handoff(tensix, hal);
     for (const auto& image : dispatch) {
         if (!image) throw std::invalid_argument("missing published dispatch image");
         const auto processor_index = firmware_index(config, image->processor);

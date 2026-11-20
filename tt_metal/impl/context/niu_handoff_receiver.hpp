@@ -18,8 +18,8 @@
 #include "hostdev/niu_handoff_contract.h"
 #include "hostdev/niu_item_witness_contract.h"
 
-namespace tt { class Cluster; }
-namespace tt::tt_metal { class Hal; }
+namespace tt { class Cluster; class WorkerResetOrigin; }
+namespace tt::tt_metal { class Hal; class NiuAdmission; }
 
 namespace tt::tt_metal::detail {
 
@@ -206,6 +206,7 @@ public:
 // Direct instances cannot mint a boot, lease, Source-bank or visibility proof.
 class NiuHandoffJournal final {
 public:
+    NiuHandoffJournal() = default;
     using SelectorMasks = std::array<uint16_t, TT_NIU_HANDOFF_NOC_COUNT>;
     bool initial() const { return state_ == State::Initial; }
     void invalidate_worker_state() noexcept { retained_worker_states_ = 0; }
@@ -221,6 +222,9 @@ public:
     void quarantine() noexcept;
 
 private:
+    friend class ::tt::tt_metal::NiuAdmission;
+    explicit NiuHandoffJournal(const ::tt::WorkerResetOrigin&) :
+        retained_worker_states_(TT_NATIVE_WORKER_STATES | TT_NATIVE_FLAG_STACK_EMPTY) {}
     std::optional<NiuHandoffExpectedExecution> next_request(
         const NiuHandoffObservation&, uint64_t boot_cookie, uint64_t invocation_id, bool has_payload,
         uint32_t traffic_contract) const;

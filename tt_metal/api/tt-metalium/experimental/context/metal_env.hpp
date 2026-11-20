@@ -68,6 +68,16 @@ public:
         }
         physical_chip_discovery_ = mode;
     }
+    void set_tensix_cold_start(TensixColdStart request) {
+        if (request.pci_bdf.empty())
+            throw std::invalid_argument("Exclusive execution requires a PCI function");
+        if (!published_deployment_)
+            throw std::invalid_argument("Tensix cold start requires a published firmware deployment");
+        validate_cold_start_deployment(*published_deployment_);
+        set_physical_chip_discovery(PhysicalChipDiscovery::MmioOnly);
+        tensix_cold_start_ = std::move(request);
+    }
+    const std::optional<TensixColdStart>& tensix_cold_start() const { return tensix_cold_start_; }
     std::optional<DeviceProfilerMode> device_profiler_mode() const { return device_profiler_mode_; }
     void set_device_profiler_mode(DeviceProfilerMode mode) {
         if (published_deployment_ && published_deployment_->configuration().profiler_mode() != mode)
@@ -78,6 +88,8 @@ public:
     // Only an admitted immutable value can select publication mode. There is
     // no null setter that could silently restore source/JIT fallback.
     void set_published_deployment(experimental::PublishedDeployment deployment) {
+        if (tensix_cold_start_)
+            validate_cold_start_deployment(deployment);
         const auto mode = deployment.configuration().profiler_mode();
         if (device_profiler_mode_ && *device_profiler_mode_ != mode)
             throw std::invalid_argument("published deployment differs from selected profiler mode");
@@ -86,9 +98,17 @@ public:
         published_deployment_ = std::move(owned);
     }
 
+private:
+    static void validate_cold_start_deployment(const experimental::PublishedDeployment& deployment) {
+        if (deployment.configuration().device().arch != tt::ARCH::BLACKHOLE ||
+            !deployment.tensix_firmware().niu_handoff())
+            throw std::invalid_argument("Tensix cold start requires published Blackhole firmware with a NIU handoff");
+    }
+
 protected:
     std::optional<std::string> mock_cluster_desc_path_ = std::nullopt;
     FabricConfigDescriptor fabric_config_desc_;
+    std::optional<TensixColdStart> tensix_cold_start_;
     PhysicalChipDiscovery physical_chip_discovery_ = PhysicalChipDiscovery::AllConnected;
     // Absence preserves the existing environment-driven SDK behavior.
     std::optional<DeviceProfilerMode> device_profiler_mode_;
