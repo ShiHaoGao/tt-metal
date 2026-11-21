@@ -100,9 +100,15 @@ public:
 
 private:
     static void validate_cold_start_deployment(const experimental::PublishedDeployment& deployment) {
-        if (deployment.configuration().device().arch != tt::ARCH::BLACKHOLE ||
-            !deployment.tensix_firmware().niu_handoff())
-            throw std::invalid_argument("Tensix cold start requires published Blackhole firmware with a NIU handoff");
+        const auto arch = deployment.configuration().device().arch;
+        const auto handoff = deployment.tensix_firmware().niu_handoff();
+        const bool valid =
+            handoff &&
+            ((arch == tt::ARCH::BLACKHOLE && handoff->traffic_contract == TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1) ||
+             (arch == tt::ARCH::WORMHOLE_B0 && handoff->traffic_contract == TT_NATIVE_TRAFFIC_ISSUER_LOCAL_V1));
+        if (!valid)
+            throw std::invalid_argument(
+                "Tensix cold start requires published Blackhole or Wormhole firmware with a matching NIU handoff");
     }
 
 protected:

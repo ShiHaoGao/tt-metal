@@ -336,7 +336,8 @@ bool WorkerResetOrigin::current(const Cluster& cluster, ChipId chip) const {
     auto* device = cluster.get_driver()->get_tt_device(chip);
     const umd::CoreCoord worker{worker_.x, worker_.y, CoreType::TENSIX, CoordSystem::NOC0};
     return device->has_tensix_reset(worker, epoch_) &&
-           device->get_pci_device()->get_connection().execution_lease_id() == lease_id_;
+           device->get_pci_device() != nullptr &&
+           device->get_pci_device()->get_connection().has_exclusive_execution();
 }
 
 std::optional<WorkerResetOrigin> Cluster::take_worker_reset_origin(ChipId chip) {
@@ -365,9 +366,8 @@ void Cluster::initialize_device_drivers() {
             throw std::runtime_error("Tensix cold start requires the PCI device's hardware chip identity");
         const auto uid = descriptor.get_chip_unique_ids().at(chip);
         const auto worker = get_soc_desc(chip).get_physical_tensix_core_from_logical(cold_start_->logical_worker);
-        const auto lease_id = device->get_pci_device()->get_connection().execution_lease_id();
         const auto epoch = device->reset_tensix_tiles({worker.x, worker.y, CoreType::TENSIX, CoordSystem::NOC0});
-        WorkerResetOrigin origin(*this, chip, uid, worker, epoch, lease_id);
+        WorkerResetOrigin origin(*this, chip, uid, worker, epoch);
         if (!origin.current(*this, chip))
             throw std::runtime_error("Tensix reset did not establish the selected worker's origin");
         worker_reset_origin_.emplace(std::move(origin));

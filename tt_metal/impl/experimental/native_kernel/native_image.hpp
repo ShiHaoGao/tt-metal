@@ -47,7 +47,6 @@ public:
     bool live() const { return live_.load(); }
     struct WorkerResetIdentity {
         uint64_t reset_epoch;
-        uint64_t lease_id;
         uint64_t boot_cookie;
         uint64_t firmware_generation;
     };
@@ -58,8 +57,7 @@ public:
         if (!live() || !tensix_boot_generation_ || !reset_origin_ ||
             reset_origin_->physical_worker() != physical_worker || !reset_origin_->current(cluster, chip))
             return std::nullopt;
-        return WorkerResetIdentity{reset_origin_->reset_epoch(), reset_origin_->lease_id(),
-                                   boot_cookie_, tensix_boot_generation_};
+        return WorkerResetIdentity{reset_origin_->reset_epoch(), boot_cookie_, tensix_boot_generation_};
     }
 private:
     uint64_t boot_cookie() const { return boot_cookie_; }
