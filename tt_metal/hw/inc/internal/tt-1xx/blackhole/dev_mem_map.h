@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include "hostdev/niu_handoff_layout.h"
+#include "hostdev/tensix_boot_state_layout.h"
+
 // This file contains the memory map for the tensix device
 //
 // It is included on the device, on the host and in linker scripts to
@@ -63,13 +66,20 @@
 #define MEM_BANK_OFFSET_SIZE 1024
 
 /////////////
-// Firmware/kernel code holes
-#define MEM_BRISC_FIRMWARE_SIZE (6 * 1024 + 2560)
-// TODO: perhaps put NCRISC FW in the scratch area and free 1.5K after init (GS/WH)
-#define MEM_NCRISC_FIRMWARE_SIZE 2560
-#define MEM_TRISC0_FIRMWARE_SIZE 2560
-#define MEM_TRISC1_FIRMWARE_SIZE 2560
-#define MEM_TRISC2_FIRMWARE_SIZE 2560
+// Firmware code holes share one fixed L1 envelope. BRISC owns the NIU handoff
+// and Program profiler; distribute the resident budget by that responsibility.
+// All five roles, their reset-PC values and firmware-derived kernel imports
+// must be rebuilt together when this software layout changes.
+#define MEM_TENSIX_FIRMWARE_SIZE 23040
+#define MEM_BRISC_FIRMWARE_SIZE 13440
+#define MEM_NCRISC_FIRMWARE_SIZE 2240
+#define MEM_TRISC0_FIRMWARE_SIZE 2816
+#define MEM_TRISC1_FIRMWARE_SIZE 1664
+#define MEM_TRISC2_FIRMWARE_SIZE 2880
+#if (MEM_BRISC_FIRMWARE_SIZE + MEM_NCRISC_FIRMWARE_SIZE + MEM_TRISC0_FIRMWARE_SIZE + \
+     MEM_TRISC1_FIRMWARE_SIZE + MEM_TRISC2_FIRMWARE_SIZE) != MEM_TENSIX_FIRMWARE_SIZE
+#error "Tensix firmware code holes must preserve their complete L1 envelope"
+#endif
 
 // Blackhole Architecture - No IRAM constraints
 // Per-kernel limits set to maximum available L1
@@ -110,7 +120,7 @@
 // Hardcode below due to compiler bug that cannot statically resolve the expression see GH issue #19265
 #define MEM_MAILBOX_BASE 96  // (MEM_NCRISC_L1_INLINE_BASE + (MEM_L1_INLINE_SIZE_PER_NOC * 2) * 2)  // 2 nocs * 2 (B,NC)
 // Magic size must be big enough to hold dev_msgs_t.  static_asserts will fire if this is too small
-#define MEM_MAILBOX_SIZE 13440
+#define MEM_MAILBOX_SIZE 13504
 #define MEM_MAILBOX_END (MEM_MAILBOX_BASE + MEM_MAILBOX_SIZE)
 #define MEM_ZEROS_BASE ((MEM_MAILBOX_END + 31) & ~31)
 
@@ -178,8 +188,14 @@
 
 // Read-only reserved memory boundary for watcher checks
 #define MEM_MAP_READ_ONLY_END (MEM_TENSIX_FABRIC_CONNECTIONS_BASE + MEM_TENSIX_FABRIC_OFFSET_OF_ALIGNED_INFO)
+// NIU handoff is a separate region, never part of the launch mailbox or the
+// existing dynamic counter bank. Reserve it before kernel configuration.
+#define MEM_NIU_HANDOFF_BASE \
+    (((MEM_PACKET_HEADER_POOL_BASE + MEM_PACKET_HEADER_POOL_SIZE + TT_NIU_HANDOFF_ALIGNMENT - 1) / \
+      TT_NIU_HANDOFF_ALIGNMENT) * TT_NIU_HANDOFF_ALIGNMENT)
+#define MEM_NIU_HANDOFF_SIZE TT_NIU_HANDOFF_L1_BYTES
 // Read-write reserved memory boundary for watcher checks
-#define MEM_MAP_END (MEM_PACKET_HEADER_POOL_BASE + MEM_PACKET_HEADER_POOL_SIZE)
+#define MEM_MAP_END (MEM_NIU_HANDOFF_BASE + MEM_NIU_HANDOFF_SIZE)
 
 // Every address after MEM_MAP_END is a "scratch" address
 // These can be used by FW during init, but aren't usable once FW reaches "ready"
@@ -204,6 +220,10 @@
 // Chip sizes must round up to nearest multiple of 4 to deal with uint32_t alignment for L1 to local copies.
 #define MEM_LOGICAL_TO_VIRTUAL_SCRATCH (MEM_BANK_TO_NOC_SCRATCH + MEM_BANK_TO_NOC_SIZE)
 #define MEM_LOGICAL_TO_VIRTUAL_SIZE ((20 + 12) * sizeof(uint8_t))
+#define MEM_TENSIX_BOOT_STATE_SCRATCH \
+    (((MEM_LOGICAL_TO_VIRTUAL_SCRATCH + MEM_LOGICAL_TO_VIRTUAL_SIZE + TT_TENSIX_BOOT_STATE_ALIGNMENT - 1) / \
+      TT_TENSIX_BOOT_STATE_ALIGNMENT) * TT_TENSIX_BOOT_STATE_ALIGNMENT)
+#define MEM_TENSIX_BOOT_STATE_SIZE TT_TENSIX_BOOT_STATE_L1_BYTES
 
 /////////////
 // Stack info
@@ -334,7 +354,7 @@
 // mailboxes_t is unconditional: every debug/profiling feature that lives in the mailbox reserves its space
 // whether or not it is enabled at runtime, so this number must cover the watcher, DPRINT and the kernel
 // profiler simultaneously.
-#define MEM_DRISC_MAILBOX_SIZE 4432
+#define MEM_DRISC_MAILBOX_SIZE 4496
 #define MEM_DRISC_MAILBOX_END (MEM_DRISC_MAILBOX_BASE + MEM_DRISC_MAILBOX_SIZE)
 #define MEM_DRISC_L1_INLINE_BASE MEM_DRISC_MAILBOX_END
 #define MEM_DRISC_L1_INLINE_END (MEM_DRISC_L1_INLINE_BASE + (MEM_L1_INLINE_SIZE_PER_NOC * 2) * 2)

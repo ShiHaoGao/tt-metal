@@ -87,6 +87,9 @@ target_include_directories(
         ${PROJECT_SOURCE_DIR}/tests/tt_metal/multihost
 )
 
+add_dependencies(multi_host_fabric_tests hw_toolchain)
+add_dependencies(test_mesh_socket_main hw_toolchain)
+
 # Reuse the shared test PCH (gtest + heavy tt-metalium headers).
 foreach(_mh_target IN ITEMS multi_host_fabric mesh_socket_components test_mesh_socket_main)
     tt_reuse_precompile_headers(${_mh_target} metal_test_pch)

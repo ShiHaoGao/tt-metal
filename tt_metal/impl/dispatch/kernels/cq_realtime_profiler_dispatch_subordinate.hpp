@@ -33,20 +33,13 @@ FORCE_INLINE void dispatch_subordinate_realtime_profiler() {
     volatile tt_l1_ptr realtime_profiler_msg_t* rt_profiler_msg =
         reinterpret_cast<volatile tt_l1_ptr realtime_profiler_msg_t*>(REALTIME_PROFILER_MSG_ADDR);
 
-    // Clear stale RT-profiler carve-out state left in L1 from prior runs.
-    rt_profiler_msg->realtime_profiler_core_noc_xy = 0;
-    rt_profiler_msg->realtime_profiler_remote_wr_idx_addr = 0;
-    rt_profiler_msg->realtime_profiler_state = REALTIME_PROFILER_STATE_IDLE;
-
-    // Wait until host explicitly enables RT profiler, or terminate if RT is not used.
+    // ConfigureCore zeroes this message before any CQ kernel launches. The
+    // monitor must not clear the producer's enable or TERMINATE publication.
     while (rt_profiler_msg->realtime_profiler_core_noc_xy == 0) {
         if (rt_profiler_msg->realtime_profiler_state == REALTIME_PROFILER_STATE_TERMINATE) {
+            tt::dispatch_timing::stop_monitor(*rt_profiler_msg);
             return;
         }
-    }
-
-    if (rt_profiler_msg->realtime_profiler_state == REALTIME_PROFILER_STATE_TERMINATE) {
-        rt_profiler_msg->realtime_profiler_state = REALTIME_PROFILER_STATE_IDLE;
     }
 
     uint32_t last_counts[num_streams_to_monitor];
@@ -64,6 +57,11 @@ FORCE_INLINE void dispatch_subordinate_realtime_profiler() {
                 (volatile uint32_t*)STREAM_REG_ADDR(stream_id, STREAM_REMOTE_DEST_BUF_SPACE_AVAILABLE_REG_INDEX);
 
             uint32_t current_count = *stream_reg;
+            // Same tile, same live counter as dispatch_s's GO sample. A stream
+            // change alone is insufficient: only the row's exact expected
+            // completion count can seal a qualified timing interval.
+            tt::dispatch_timing::complete(*rt_profiler_msg, stream_id, current_count,
+                                          dispatch_timing_timestamp(), MEM_WORD_ADDR_WIDTH);
             if (current_count != last_counts[i]) {
                 DeviceZoneScopedN("TRISC0-record-end-ts");
                 last_counts[i] = current_count;
@@ -75,4 +73,21 @@ FORCE_INLINE void dispatch_subordinate_realtime_profiler() {
             }
         }
     }
+    tt::dispatch_timing::publish_fence();
+    // Once TERMINATE is visible no further GO can be published. Sample each
+    // actual counter once more, seal exact matches, then invalidate every row
+    // without a completion witness before acknowledging monitor shutdown.
+    for (uint32_t i = 0; i < num_streams_to_monitor; ++i) {
+        const uint32_t stream_id = first_stream_index + i;
+        volatile uint32_t* stream_reg =
+            reinterpret_cast<volatile uint32_t*>(
+                STREAM_REG_ADDR(stream_id, STREAM_REMOTE_DEST_BUF_SPACE_AVAILABLE_REG_INDEX));
+        const uint32_t current_count = *stream_reg;
+        tt::dispatch_timing::complete(*rt_profiler_msg, stream_id, current_count,
+                                     dispatch_timing_timestamp(), MEM_WORD_ADDR_WIDTH);
+        if (current_count != last_counts[i]) {
+            record_realtime_timestamp(rt_profiler_msg, false);
+        }
+    }
+    tt::dispatch_timing::stop_monitor(*rt_profiler_msg);
 }

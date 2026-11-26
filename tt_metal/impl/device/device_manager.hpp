@@ -11,6 +11,7 @@
 #include <tt_stl/span.hpp>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <hostdevcommon/common_values.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
@@ -28,6 +29,39 @@ class ContextDescriptor;
 class IDevice;
 class FirmwareInitializer;
 enum class InitializerKey;
+
+// A mesh retains this owner until its queues, profilers, prefetcher and logical
+// allocations have retired. Firmware replacement must wait for every owner.
+class MeshDeviceUse;
+struct MeshHostResources final {
+    enum class DeviceAccess { HostOnly, DeviceRequired };
+    DeviceAccess device_access = DeviceAccess::HostOnly;
+
+    bool requires_device() const {
+        return device_access == DeviceAccess::DeviceRequired || device_uses_.load(std::memory_order_acquire) != 0;
+    }
+
+private:
+    std::atomic<uint32_t> device_uses_{0};
+    friend class MeshDeviceUse;
+};
+
+// A lease belongs to one managed firmware generation. Copies of its shared
+// handle retain one use; only DeviceManager can admit a new use. The shared
+// original owner outlives MeshDeviceImpl without retaining a context pointer.
+class MeshDeviceUse final {
+public:
+    ~MeshDeviceUse() { owner_->device_uses_.fetch_sub(1, std::memory_order_acq_rel); }
+    MeshDeviceUse(const MeshDeviceUse&) = delete;
+    MeshDeviceUse& operator=(const MeshDeviceUse&) = delete;
+
+private:
+    explicit MeshDeviceUse(std::shared_ptr<MeshHostResources> owner) : owner_(std::move(owner)) {
+        owner_->device_uses_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    std::shared_ptr<MeshHostResources> owner_;
+    friend class DeviceManager;
+};
 
 // Initializes and Teardowns device firmware
 class DeviceManager {
@@ -49,6 +83,18 @@ public:
     std::vector<ChipId> get_all_active_device_ids() const;
     std::unordered_map<ChipId, std::vector<uint32_t>> get_all_command_queue_event_infos() const;
     bool close_devices(const std::vector<IDevice*>& devices, bool skip_synchronize = false);
+    bool close_devices(const std::vector<PhysicalDeviceHandle>& devices, bool skip_synchronize = false);
+    // Retires only the original managed physical generation. Repeated and
+    // stale handles cannot act on a replacement firmware generation.
+    void retire_firmware(const PhysicalDeviceHandle& device);
+    void fail_device_generation(const PhysicalDeviceHandle& device);
+    void prepare_physical_initialization(const Device& device);
+    void register_physical_generation(Device& device);
+    std::shared_ptr<MeshHostResources> retain_mesh_host_resources(const std::vector<PhysicalDeviceHandle>& devices);
+    std::shared_ptr<const MeshDeviceUse> acquire_mesh_device_use(
+        const std::shared_ptr<MeshHostResources>& owner, const std::vector<PhysicalDeviceHandle>& devices);
+    void validate_physical_reopen() const;
+    void validate_mesh_host_retirement() const;
     bool is_device_active(ChipId id) const;
     // Records the dispatch mode on the first call and fails if a later call passes a different mode: mixing fast and
     // slow dispatch is prohibited.
@@ -96,6 +142,15 @@ private:
     std::shared_ptr<ContextDescriptor> descriptor_;
     std::map<InitializerKey, std::unique_ptr<FirmwareInitializer>> initializers_;
     std::unordered_set<InitializerKey> init_done_;
+    enum class FirmwarePhase { Live, Retiring, Retired, Failed };
+    struct FirmwareGeneration {
+        FirmwarePhase phase = FirmwarePhase::Live;
+        std::unordered_map<Device*, std::shared_ptr<const DeviceGeneration>> devices;
+        std::vector<std::weak_ptr<const MeshHostResources>> host_owners;
+    };
+    std::shared_ptr<FirmwareGeneration> firmware_generation_;
+    bool owns_generation(const PhysicalDeviceHandle& handle) const;
+    friend class CommonDeviceRetirementTestPeer;
     // Determine which CPU cores the worker threads need to be placed on for each device
     std::unordered_map<uint32_t, uint32_t> worker_thread_to_cpu_core_map_;
     std::unordered_map<uint32_t, uint32_t> completion_queue_reader_to_cpu_core_map_;

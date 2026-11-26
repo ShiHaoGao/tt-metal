@@ -96,8 +96,8 @@ TEST(PchBuildDeathTest, SharesWithinArchitectureAndSeparatesHalTargetFlags) {
         llrt::RunTimeOptions options;
         const Hal wh_hal(tt::ARCH::WORMHOLE_B0, false, false, 0, false);
         const Hal bh_hal(tt::ARCH::BLACKHOLE, false, false, 0, false);
-        const JitDeviceConfig wh_config{.hal = &wh_hal, .arch = tt::ARCH::WORMHOLE_B0, .max_dfbs = 32};
-        const JitDeviceConfig bh_config{.hal = &bh_hal, .arch = tt::ARCH::BLACKHOLE, .max_dfbs = 32};
+        const JitDeviceConfig wh_config{DeviceConfiguration{.arch = tt::ARCH::WORMHOLE_B0, .max_dfbs = 32}, &wh_hal};
+        const JitDeviceConfig bh_config{DeviceConfiguration{.arch = tt::ARCH::BLACKHOLE, .max_dfbs = 32}, &bh_hal};
         JitBuildEnv first;
         JitBuildEnv second;
         JitBuildEnv blackhole;
@@ -113,8 +113,25 @@ TEST(PchBuildDeathTest, SharesWithinArchitectureAndSeparatesHalTargetFlags) {
         const PchCompileProbe wh_first(first, wh_hal, source.string());
         const PchCompileProbe wh_second(second, wh_hal, source.string());
         const PchCompileProbe bh(blackhole, bh_hal, source.string());
-        const auto wh_flags = jit_build::utils::tokenize_flags(wh_first.export_target_recipe(nullptr).cflags);
-        const auto bh_flags = jit_build::utils::tokenize_flags(bh.export_target_recipe(nullptr).cflags);
+        const auto wh_recipe = wh_first.export_target_recipe(nullptr);
+        const auto bh_recipe = bh.export_target_recipe(nullptr);
+        const auto& resources = options.get_runtime_resource_paths();
+        ASSERT_EQ(wh_recipe.linker_script,
+                  (resources.generated / "hw/toolchain/wormhole/firmware_brisc.ld").string());
+        ASSERT_EQ(bh_recipe.linker_script,
+                  (resources.generated / "hw/toolchain/blackhole/firmware_brisc.ld").string());
+        ASSERT_NE(wh_recipe.extra_link_objs.find(
+                      (resources.generated / "hw/lib/wormhole/substitutes.o").string()), std::string::npos);
+        ASSERT_NE(bh_recipe.extra_link_objs.find(
+                      (resources.generated / "hw/lib/blackhole/substitutes.o").string()), std::string::npos);
+        const auto generated_gpp = resources.generated / "sfpi/compiler/bin/riscv-tt-elf-g++";
+        const auto expected_gpp = fs::exists(generated_gpp)
+                                      ? generated_gpp
+                                      : fs::path("/opt/tenstorrent/sfpi/compiler/bin/riscv-tt-elf-g++");
+        ASSERT_TRUE(fs::exists(expected_gpp));
+        ASSERT_NE(first.get_gpp().find(expected_gpp.string()), std::string::npos);
+        const auto wh_flags = jit_build::utils::tokenize_flags(wh_recipe.cflags);
+        const auto bh_flags = jit_build::utils::tokenize_flags(bh_recipe.cflags);
         ASSERT_NE(std::find(wh_flags.begin(), wh_flags.end(), "-mcpu=tt-wh"), wh_flags.end());
         ASSERT_NE(std::find(bh_flags.begin(), bh_flags.end(), "-mcpu=tt-bh"), bh_flags.end());
         ASSERT_EQ(wh_first.export_target_recipe(nullptr).cflags, wh_second.export_target_recipe(nullptr).cflags);

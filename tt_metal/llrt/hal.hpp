@@ -29,9 +29,9 @@
 
 #include "tt_memory.h"
 #include "hostdev/debug_ring_buffer_common.h"
-#include "hal/generated/dev_msgs.hpp"                // IWYU pragma: export
-#include "hal/generated/fabric_telemetry.hpp"        // IWYU pragma: export
-#include "hal/generated/realtime_profiler_msgs.hpp"  // IWYU pragma: export
+#include <tt-metalium/hal/generated/dev_msgs.hpp>                // IWYU pragma: export
+#include <tt-metalium/hal/generated/fabric_telemetry.hpp>        // IWYU pragma: export
+#include <tt-metalium/hal/generated/realtime_profiler_msgs.hpp>  // IWYU pragma: export
 
 #include <tt_stl/overloaded.hpp>
 #include <umd/device/types/core_coordinates.hpp>
@@ -46,17 +46,6 @@ class RunTimeOptions;
 }
 
 namespace tt::tt_metal {
-
-// Struct of core type, processor class, and processor type to uniquely identify any processor.
-struct HalProcessorIdentifier {
-    HalProgrammableCoreType core_type = HalProgrammableCoreType::TENSIX;
-    HalProcessorClassType processor_class = HalProcessorClassType::DM;
-    int processor_type = 0;
-};
-
-std::ostream& operator<<(std::ostream&, const HalProcessorIdentifier&);
-bool operator<(const HalProcessorIdentifier&, const HalProcessorIdentifier&);
-bool operator==(const HalProcessorIdentifier&, const HalProcessorIdentifier&);
 
 enum class HalL1MemAddrType : uint8_t {
     BASE,
@@ -98,6 +87,9 @@ enum class HalL1MemAddrType : uint8_t {
     TENSIX_FABRIC_CONNECTIONS,
     FABRIC_CONNECTION_LOCK,
     ETH_PTP_TRACE,  // Runtime FW entry/exit PTP stamps (Blackhole only)
+    NIU_HANDOFF,
+    TENSIX_BOOT_STATE,
+    NOC_DYNAMIC_COUNTERS,
     COUNT           // Keep this last so it always indicates number of enum options
 };
 
@@ -356,7 +348,7 @@ public:
     };
     virtual ~HalJitBuildQueryInterface() = default;
     // Returns a list of objects to be linked; these were compiled offline.
-    // Paths are relative to the tt-metal root.
+    // Paths are relative to RunTimeOptions::get_runtime_resource_paths().generated.
     virtual std::vector<std::string> link_objs(const Params& params) const = 0;
     // Returns a list of includes paths to be added to compiler command line.
     virtual std::vector<std::string> includes(const Params& params) const = 0;
@@ -371,7 +363,7 @@ public:
     // empty string when the processor has no vector unit / the arch does not support it.
     // Applied per kernel at recipe-export time, never to firmware or default kernel builds.
     virtual std::string rvv_compile_flags(const Params& /*params*/) const { return {}; }
-    // Returns the path to the linker script, relative to the tt-metal root.
+    // Returns the linker script relative to RunTimeOptions::get_runtime_resource_paths().generated.
     virtual std::string linker_script(const Params& params) const = 0;
     // Returns a string of linker flags to be added to linker command line.
     virtual std::string linker_flags(const Params& params) const = 0;

@@ -9,9 +9,16 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "hostdevcommon/uva_layout.h"
 #include "hostdevcommon/uva.h"
+
+namespace tt::tt_metal {
+struct MeshHostResources;
+class MeshDeviceUse;
+class CommonDeviceRetirementTestPeer;
+}
 
 namespace tt::tt_metal::distributed {
 class MeshDevice;
@@ -34,6 +41,8 @@ public:
 
     // Owned by MeshDeviceImpl, one per mesh; reach it through mesh->impl().host_region().
     HostRegion() = default;
+    explicit HostRegion(std::weak_ptr<MeshHostResources> resources) : host_resources_(std::move(resources)) {}
+    ~HostRegion();
 
     // Copying would fork provisioned_ and the pin off the original, leaving two objects
     // believing they own the same pages.
@@ -127,7 +136,12 @@ private:
     HostTopology topology_{};
     Grid grid_{};
     DeviceView device_{};
+    // A mapping alone is HostOnly. Provision retains this original-generation
+    // lease until the published header is withdrawn and the pin is released.
+    std::weak_ptr<MeshHostResources> host_resources_;
+    std::shared_ptr<const MeshDeviceUse> device_use_;
     std::shared_ptr<PinnedMemory> pinned_;
+    friend class ::tt::tt_metal::CommonDeviceRetirementTestPeer;
 };
 
 // Reported before anything is pinned, so an over-large request fails with a number rather

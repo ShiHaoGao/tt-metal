@@ -1,5 +1,6 @@
 set(WH_HAL_SOURCES
     wormhole/wh_hal.cpp
+    wormhole/wh_image_regions.cpp
     wormhole/wh_hal_tensix.cpp
     wormhole/wh_hal_active_eth.cpp
     wormhole/wh_hal_idle_eth.cpp
@@ -7,6 +8,7 @@ set(WH_HAL_SOURCES
 
 set(BH_HAL_SOURCES
     blackhole/bh_hal.cpp
+    blackhole/bh_image_regions.cpp
     blackhole/bh_hal_tensix.cpp
     blackhole/bh_hal_active_eth.cpp
     blackhole/bh_hal_idle_eth.cpp

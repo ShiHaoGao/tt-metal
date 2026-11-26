@@ -8,6 +8,7 @@
 // later ones are still compiling. Never persisted: structural ids change between builds.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <span>
@@ -34,6 +35,8 @@ public:
     // A no-op for an ELF without .tt_zone_meta, so it can be called for every binary. Idempotent per path.
     // Never throws: failing to name a zone must not fail a run.
     void ingest_elf(const ll_api::ElfFile& elf, const std::string& elf_path);
+    // Immutable images are parsed directly, with no path-based deduplication or fallback.
+    void ingest_elf(std::span<const std::byte> image);
 
     // One listener, called under the registry's lock with each ELF's new entries as they register, after a replay of
     // every entry already registered. Entries never move or die.

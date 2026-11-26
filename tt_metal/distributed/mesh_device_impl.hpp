@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "impl/sub_device/sub_device_l1_scope.hpp"
+
 #include <tt_stl/span.hpp>
 #include <atomic>
 #include <cstddef>
@@ -39,11 +41,19 @@
 #include <umd/device/types/core_coordinates.hpp>
 
 namespace tt::tt_metal {
+namespace detail {
+class ProgramExecution;
+}
 class Allocator;
 class HWCommandQueue;
 class MetalEnv;
 class MetalEnvImpl;
 class MetalContext;
+class WorkerStreamStateClient;
+struct PhysicalDeviceHandle;
+struct MeshHostResources;
+class MeshDeviceUse;
+class CommonDeviceRetirementTestPeer;
 class SubDevice;
 class SystemMemoryManager;
 
@@ -95,7 +105,9 @@ private:
     private:
         std::vector<MaybeRemote<IDevice*>> devices_;
         std::map<ChipId, IDevice*> opened_local_devices_;
+        std::vector<PhysicalDeviceHandle> opened_generations_;
         ContextId context_id_ = DEFAULT_CONTEXT_ID;
+        std::shared_ptr<const WorkerStreamStateClient> worker_stream_state_client_;
 
     public:
         // Constructor acquires physical resources
@@ -129,6 +141,10 @@ private:
         const std::map<ChipId, IDevice*>& opened_local_devices() const;
 
         const std::vector<MaybeRemote<IDevice*>>& root_devices() const;
+        bool owns_current_generations() const;
+        void fail_original_generation() const;
+        std::shared_ptr<MeshHostResources> retain_host_resources() const;
+        std::shared_ptr<const MeshDeviceUse> acquire_device_use(const std::shared_ptr<MeshHostResources>& owner) const;
     };
 
     // THREAD SAFETY: Enqueueing work on the device should be thread safe. Operations that modify state should be
@@ -158,6 +174,8 @@ private:
     // MeshDevice, and when the MeshDevice closes it also destroys the associated MetalContext.
     bool destroy_metal_context_instance_on_close_ = false;
     std::shared_ptr<ScopedDevices> scoped_devices_;
+    std::shared_ptr<MeshHostResources> host_resources_;
+    std::shared_ptr<const WorkerStreamStateClient> worker_stream_state_cleanup_client_;
     int mesh_id_;
     std::unique_ptr<MeshDeviceView> view_;
     // The view's local devices, which the view fixes when it is constructed. Held here because the
@@ -254,6 +272,7 @@ private:
     // Resolves the mesh-wide device properties that are fixed once the devices are open. Called
     // during initialization and again after a reshape swaps the view.
     void establish_device_property_caches();
+    void refresh_host_device_access();
 
     // Distributed context used to synchronize operations done by all ranks on the given mesh device.
     std::shared_ptr<distributed::multihost::DistributedContext> distributed_context_;
@@ -266,6 +285,9 @@ private:
     mutable std::shared_ptr<distributed::multihost::DistributedContext> coowner_context_;
 
     friend class ::tt::tt_metal::experimental::DispatchContext;
+    friend class MeshDevice;
+    friend class ::tt::tt_metal::CommonDeviceRetirementTestPeer;
+    friend class ::tt::tt_metal::detail::ProgramExecution;
 
 public:
     MeshDeviceImpl(
@@ -397,6 +419,7 @@ public:
     void init_streaming_profiler(const std::shared_ptr<MeshDevice>& mesh_device);
     void trigger_realtime_profiler_sync_check();
     RealtimeProfilerManager* get_realtime_profiler() const;
+    std::optional<CoreCoord> dispatch_timing_producer_core(uint32_t chip_id) const;
 
     // DRISC L1 arena. Consumed by the DRAM-sender GlobalCircularBuffer ctor for
     // pages_sent allocations. Constructed eagerly in initialize_impl() when the
@@ -412,6 +435,7 @@ public:
     // this mesh (RingAlias) keeps the object valid; see host_region_. After close() it
     // returns the released region, or TT_FATALs if none was ever created.
     std::shared_ptr<experimental::HostRegion> host_region();
+    std::shared_ptr<const MeshDeviceUse> acquire_device_use(const std::weak_ptr<MeshHostResources>& expected_owner);
 
     // Returns the logical DRAM core for `bank_id` on `device` whose physical NoC coord isn't
     // already claimed by the SOC descriptor as a worker_endpoint or eth_endpoint — i.e. one
@@ -443,6 +467,7 @@ public:
     HalProgrammableCoreType get_programmable_core_type(CoreCoord virtual_core) const override;
     HalMemType get_mem_type_of_core(CoreCoord virtual_core) const override;
     bool has_noc_mcast_txns(SubDeviceId sub_device_id) const;
+    SubDeviceL1Scope sub_device_l1_scope(SubDeviceId subdevice, const MeshCoordinate& coordinate) const;
     SubDeviceManagerId get_active_sub_device_manager_id() const override;
     SubDeviceManagerId get_default_sub_device_manager_id() const override;
     SubDeviceManagerId create_sub_device_manager(

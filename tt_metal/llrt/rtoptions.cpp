@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <filesystem>
 #include <limits>
 #include <sstream>
@@ -285,6 +286,44 @@ enum class EnvVarID {
 constexpr auto TT_METAL_RUNTIME_ROOT_ENV_VAR = "TT_METAL_RUNTIME_ROOT";
 
 namespace {
+std::string installed_runtime_root() {
+#if defined(TT_METAL_RUNTIME_ROOT_FROM_LIBDIR)
+    // A private data address identifies this SDK image even when public SDK
+    // symbols are interposed or the caller lives in another executable/DSO.
+    static const char sdk_image_anchor = 0;
+    Dl_info image{};
+    if (dladdr(&sdk_image_anchor, &image) && image.dli_fname) {
+        std::error_code error;
+        const auto library = std::filesystem::weakly_canonical(image.dli_fname, error);
+        if (error) {
+            return {};
+        }
+        const auto root = (library.parent_path() / TT_METAL_RUNTIME_ROOT_FROM_LIBDIR).lexically_normal();
+        if (std::filesystem::is_directory(root / "tt_metal", error) && !error) {
+            return root.string();
+        }
+    }
+#endif
+    return {};
+}
+
+RuntimeResourcePaths resource_paths(
+    const std::string& root, const std::optional<std::filesystem::path>& explicit_generated = std::nullopt) {
+    namespace fs = std::filesystem;
+    const auto assets = fs::weakly_canonical(fs::absolute(root));
+    fs::path generated = assets / "runtime";
+#if defined(TT_METAL_BUILD_ASSET_ROOT) && defined(TT_METAL_BUILD_RUNTIME_ROOT)
+    // Select the configured binary root by source identity, including cold builds.
+    if (assets == fs::weakly_canonical(fs::path(TT_METAL_BUILD_ASSET_ROOT))) {
+        generated = fs::path(TT_METAL_BUILD_RUNTIME_ROOT);
+    }
+#endif
+    if (explicit_generated) {
+        generated = *explicit_generated;
+    }
+    return {assets, fs::weakly_canonical(fs::absolute(generated))};
+}
+
 // Helper function to normalize directory paths using std::filesystem
 std::string normalize_path(const char* path, const std::string& subdir = "") {
     std::filesystem::path p(path);
@@ -333,15 +372,23 @@ bool equals_all(const std::string& token) { return to_lower_copy(trim_copy(token
 
 }  // namespace
 
-RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/kernels/") {
+RunTimeOptions::RunTimeOptions() : RunTimeOptions(std::nullopt) {}
+
+RunTimeOptions::RunTimeOptions(std::optional<tt_metal::DeviceProfilerMode> profiler_mode) :
+    logs_dir_((std::filesystem::current_path() / "").string()), system_kernel_dir("/usr/share/tenstorrent/kernels/") {
+    if (profiler_mode) {
+        apply_device_profiler_mode(*profiler_mode);
+    }
     // TTNN may need these process-wide options while its Python module is being initialized, before a MetalContext
     // (and therefore a RunTimeOptions instance) exists. It reads the same lazy snapshot through a native binding.
     // Touch it here as well to guarantee that it is initialized no later than RunTimeOptions construction.
     (void)get_trace_allocation_options();
 
-// Default assume package install path
+    // Prefer data installed beside this SDK image over the distribution default.
+    // Explicit environment/API roots below retain their existing precedence.
+    this->root_dir = installed_runtime_root();
 #ifdef TT_METAL_INSTALL_ROOT
-    if (std::filesystem::is_directory(std::filesystem::path(TT_METAL_INSTALL_ROOT))) {
+    if (this->root_dir.empty() && std::filesystem::is_directory(std::filesystem::path(TT_METAL_INSTALL_ROOT))) {
         this->root_dir = std::filesystem::path(TT_METAL_INSTALL_ROOT).string();
     }
     log_debug(tt::LogMetal, "initial root_dir: {}", this->root_dir);
@@ -387,7 +434,17 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
         this->root_dir = p.string();
     }
 
+    std::optional<std::filesystem::path> generated;
+    if (const char* explicit_generated = std::getenv("TT_METAL_GENERATED_RUNTIME_ROOT")) {
+        TT_FATAL(explicit_generated[0] != '\0', "TT_METAL_GENERATED_RUNTIME_ROOT must be non-empty");
+        generated = explicit_generated;
+    }
+    runtime_resource_paths_ = resource_paths(root_dir, generated);
+
     InitializeFromEnvVars();
+    if (profiler_mode) {
+        validate_device_profiler_mode(*profiler_mode);
+    }
 
     // Mock devices mirror real silicon of the same architecture: leave the 2-erisc default (and any
     // TT_METAL_DISABLE_MULTI_AERISC override) intact so that HAL construction and kernel compilation match
@@ -441,11 +498,82 @@ bool RunTimeOptions::get_trace_allocation_skip_program_cache_enabled() {
     return get_trace_allocation_options().skip_program_cache;
 }
 
+void RunTimeOptions::validate_device_profiler_mode(tt_metal::DeviceProfilerMode mode) const {
+    switch (mode) {
+        case tt_metal::DeviceProfilerMode::Disabled:
+            TT_FATAL(!profiler_enabled, "Existing device profiler deployment differs from requested Disabled mode.");
+            return;
+        case tt_metal::DeviceProfilerMode::Program:
+            TT_FATAL(profiler_enabled, "Existing device profiler deployment differs from requested Program mode.");
+            TT_FATAL(
+                !profile_dispatch_cores && !profiler_sync_enabled && !profiler_trace_profiler &&
+                    !profiler_trace_tracking && !profiler_mid_run_dump && !profiler_sum &&
+                    !profiler_noc_events_enabled && profiler_perf_counter_mode == 0 &&
+                    !experimental_noc_debug_dump_enabled,
+                "Program device profiler deployment conflicts with another profiler protocol.");
+            TT_FATAL(
+                !get_feature_enabled(RunTimeDebugFeatureDprint) && !get_watcher_enabled(),
+                "Program device profiler deployment conflicts with DPRINT or Watcher.");
+            return;
+        default: TT_THROW("Invalid device profiler deployment mode.");
+    }
+}
+
+void RunTimeOptions::apply_device_profiler_mode(tt_metal::DeviceProfilerMode mode) {
+    switch (mode) {
+        case tt_metal::DeviceProfilerMode::Disabled: break;
+        case tt_metal::DeviceProfilerMode::Program:
+#if !defined(TRACY_ENABLE)
+            TT_THROW("Program device profiler deployment requires a Tracy-enabled build of tt-metal.");
+#else
+            profiler_enabled = true;
+#endif
+            break;
+        default: TT_THROW("Invalid device profiler deployment mode.");
+    }
+}
+
+RunTimeOptions::RunTimeOptions(ExplicitBuildOptions options) :
+    logs_dir_((std::filesystem::path(options.cache_dir.value_or(options.root_dir)) / "").string()),
+    system_kernel_dir("/usr/share/tenstorrent/kernels/") {
+    apply_device_profiler_mode(options.profiler_mode);
+    if (options.root_dir.empty()) {
+        TT_THROW("explicit offline build options require a non-empty root_dir");
+    }
+    std::filesystem::path root(options.root_dir);
+    TT_FATAL(root.is_absolute(), "explicit offline build root_dir must be absolute");
+    if (!std::filesystem::is_directory(root)) {
+        TT_THROW("explicit offline build root does not exist: {}", root.string());
+    }
+    root /= "";
+    root_dir = root.string();
+    if (options.generated_root) {
+        TT_FATAL(
+            !options.generated_root->empty() && options.generated_root->is_absolute(),
+            "explicit offline generated_root must be non-empty and absolute");
+    }
+    runtime_resource_paths_ = resource_paths(root_dir, options.generated_root);
+    if (options.cache_dir) {
+        if (options.cache_dir->empty()) {
+            TT_THROW("explicit offline build options require a non-empty cache_dir");
+        }
+        std::filesystem::path cache(*options.cache_dir);
+        TT_FATAL(cache.is_absolute(), "explicit offline cache_dir must be absolute");
+        cache /= "";
+        cache_dir_ = cache.string();
+        is_cache_dir_env_var_set = true;
+    }
+    // Deliberately do not call InitializeFromEnvVars().  Every remaining
+    // option retains its typed default and the caller owns these paths.
+}
+
 void RunTimeOptions::set_root_dir(const std::string& root_dir) {
     std::call_once(g_root_once, [&] { g_root_dir = root_dir; });
 }
 
 const std::string& RunTimeOptions::get_root_dir() const { return root_dir; }
+
+const RuntimeResourcePaths& RunTimeOptions::get_runtime_resource_paths() const { return runtime_resource_paths_; }
 
 const std::string& RunTimeOptions::get_cache_dir() const {
     if (!this->is_cache_dir_specified()) {

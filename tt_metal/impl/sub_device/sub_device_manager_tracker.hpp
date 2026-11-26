@@ -35,6 +35,7 @@ public:
     SubDeviceManagerTracker& operator=(SubDeviceManagerTracker&& other) noexcept = default;
 
     ~SubDeviceManagerTracker();
+    void withdraw_allocations() noexcept;
 
     SubDeviceManagerId create_sub_device_manager(ttsl::Span<const SubDevice> sub_devices, DeviceAddr local_l1_size);
 

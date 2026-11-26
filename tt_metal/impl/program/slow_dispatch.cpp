@@ -30,6 +30,7 @@
 #include "llrt.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "program_impl.hpp"
+#include "program_execution.hpp"
 #include "tt_metal.hpp"
 #include "tt_metal/impl/program/dispatch.hpp"
 #include "tt_metal/tools/profiler/tracy_debug_zones.hpp"
@@ -44,6 +45,19 @@
 namespace tt::tt_metal::slow_dispatch {
 
 namespace {
+
+void validate_emulated_program(MetalContext& metal_ctx, Program& program) {
+#ifdef TT_METAL_USE_EMULE
+    if (metal_ctx.get_cluster().get_target_device_type() == tt::TargetDevice::Emule) {
+        for (uint32_t index = 0; index < metal_ctx.hal().get_programmable_core_type_count(); ++index) {
+            for (const auto& [id, kernel] : program.impl().get_kernels(index)) {
+                TT_FATAL(!kernel->is_external_binary(),
+                         "Emulated execution does not support compiler-published native kernel images");
+            }
+        }
+    }
+#endif
+}
 
 void ConfigureKernelGroup(
     Program& program,
@@ -85,8 +99,13 @@ bool program_targets_only_dram_cores(const Program& program, const Hal& hal) {
 }  // namespace
 
 void ConfigureDeviceWithProgram(IDevice& device, Program& program, bool force_slow_dispatch) {
+    program.impl().validate_worker_stream_state_client(MetalContext::instance(extract_context_id(&device)), device.id());
+    auto preparation = detail::ProgramExecution::reserve_direct(program, device);
+    auto execution = preparation.execution();
+    auto niu_failure = execution->watch_failure();
     ZoneScoped;
     MetalContext& metal_ctx = MetalContext::instance(extract_context_id(&device));
+    validate_emulated_program(metal_ctx, program);
     // This function is shared between FD and SD.
     // We call this function when initializing HW Command Queues or when reading Profiler Device to Device
     // sync information from the accelerators.
@@ -269,6 +288,10 @@ void ConfigureDeviceWithProgram(IDevice& device, Program& program, bool force_sl
 }
 
 void WriteRuntimeArgsToDevice(IDevice& device, Program& program, bool force_slow_dispatch) {
+    program.impl().validate_worker_stream_state_client(MetalContext::instance(extract_context_id(&device)), device.id());
+    auto preparation = detail::ProgramExecution::reserve_direct(program, device);
+    auto execution = preparation.execution();
+    auto niu_failure = execution->watch_failure();
     ZoneScoped;
     auto device_id = device.id();
     MetalContext& metal_ctx = MetalContext::instance(extract_context_id(&device));
@@ -345,12 +368,22 @@ void WriteRuntimeArgsToDevice(IDevice& device, Program& program, bool force_slow
 
 void WaitProgramDone(IDevice& device, const Program& program) {
     auto& metal_ctx = MetalContext::instance(extract_context_id(&device));
-    llrt::internal_::wait_for_idle(metal_ctx, device.id(), program.impl().logical_cores());
+    const auto logical = program.impl().logical_cores();
+    auto completion = detail::ProgramExecution::observe_logical_cores(metal_ctx, device.id(), logical);
+    llrt::internal_::wait_for_idle(metal_ctx, device.id(), logical);
+    completion.receive();
 }
 
 void LaunchProgramAsync(IDevice& device, Program& program, bool force_slow_dispatch) {
+    program.impl().validate_worker_stream_state_client(MetalContext::instance(extract_context_id(&device)), device.id());
+    auto preparation = detail::ProgramExecution::reserve_direct(program, device);
+    auto execution = preparation.execution();
+    auto niu_failure = execution->watch_failure();
+    TT_FATAL(!force_slow_dispatch || !execution->managed,
+             "Managed forced slow dispatch requires an owned RESET/GO handoff journal");
     ZoneScoped;
     MetalContext& metal_ctx = MetalContext::instance(extract_context_id(&device));
+    validate_emulated_program(metal_ctx, program);
     // Must be set by the user only when its safe to mix slow dispatch with fast dispatch (advanced feature).
     if (!force_slow_dispatch) {
         metal_ctx.device_manager()->check_dispatch_mode(/*fast_dispatch=*/false);
@@ -405,6 +438,7 @@ void LaunchProgramAsync(IDevice& device, Program& program, bool force_slow_dispa
 
     std::vector<std::vector<CoreCoord>> logical_cores_used_in_program = program.impl().logical_cores();
     const auto& hal = metal_ctx.hal();
+    auto submission = execution->issue(program, device, &metal_ctx.get_service_core_manager().impl());
     for (uint32_t programmable_core_type_index = 0; programmable_core_type_index < logical_cores_used_in_program.size();
          programmable_core_type_index++) {
         CoreType core_type = hal.get_core_type(programmable_core_type_index);
@@ -428,6 +462,7 @@ void LaunchProgramAsync(IDevice& device, Program& program, bool force_slow_dispa
                 hal.get_dev_addr(programmable_core_type, HalL1MemAddrType::LAUNCH));
         }
     }
+    submission.commit();
 }
 
 }  // namespace tt::tt_metal::slow_dispatch

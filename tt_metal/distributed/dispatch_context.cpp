@@ -32,7 +32,7 @@
 #include "impl/dispatch/cq_shared_state.hpp"
 #include "impl/dispatch/dispatch_core_manager.hpp"
 #include "impl/dispatch/system_memory_manager.hpp"
-#include "llrt/hal/generated/dev_msgs.hpp"
+#include <tt-metalium/hal/generated/dev_msgs.hpp>
 #include "llrt/rtoptions.hpp"
 #include "llrt/llrt.hpp"
 #include "tt_cluster.hpp"
@@ -153,6 +153,8 @@ std::unique_ptr<DispatchContext, DispatchContext::Deleter> DispatchContext::disp
 DispatchContext::~DispatchContext() = default;
 
 void DispatchContext::reset() {
+    if (MetalContext::instance_exists())
+        MetalContext::instance().validate_worker_stream_state_access();
     num_fd_inits_ = 0;
     fast_dispatch_enabled_ = false;
     stashed_sd_queues_.reset();
@@ -286,6 +288,7 @@ void DispatchContext::unwind_failed_fd_setup(
 
 void DispatchContext::initialize_fast_dispatch(
     distributed::MeshDevice* mesh_device, const FastDispatchSetupOptions& options) {
+    mesh_device->impl().metal_context().validate_worker_stream_state_access();
     // If the mesh device is inactive, do not attempt to initialize fast dispatch.
     if (mesh_device->impl().view_->get_devices().empty()) {
         return;
@@ -401,6 +404,7 @@ void DispatchContext::initialize_fast_dispatch(
 }
 
 void DispatchContext::terminate_fast_dispatch(distributed::MeshDevice* mesh_device) {
+    mesh_device->impl().metal_context().validate_worker_stream_state_access();
     // If the mesh device is inactive, do not attempt to terminate fast dispatch.
     if (mesh_device->impl().view_->get_devices().empty()) {
         return;
@@ -462,6 +466,7 @@ void DispatchContext::terminate_fast_dispatch(distributed::MeshDevice* mesh_devi
 }
 
 void DispatchContext::set_configure_only(distributed::MeshDevice* mesh_device, bool enable) {
+    mesh_device->impl().metal_context().validate_worker_stream_state_access();
     TT_FATAL(
         !mesh_device->impl().metal_env().get_rtoptions().get_fast_dispatch(),
         "{} can only be called when Fast Dispatch is disabled.",
@@ -471,6 +476,7 @@ void DispatchContext::set_configure_only(distributed::MeshDevice* mesh_device, b
 }
 
 void DispatchContext::enable_asynchronous_slow_dispatch(distributed::MeshDevice* mesh_device) {
+    mesh_device->impl().metal_context().validate_worker_stream_state_access();
     TT_FATAL(
         !mesh_device->impl().metal_env().get_rtoptions().get_fast_dispatch(),
         "{} can only be called when Fast Dispatch is disabled.",
@@ -480,6 +486,7 @@ void DispatchContext::enable_asynchronous_slow_dispatch(distributed::MeshDevice*
 }
 
 void DispatchContext::disable_asynchronous_slow_dispatch(distributed::MeshDevice* mesh_device) {
+    mesh_device->impl().metal_context().validate_worker_stream_state_access();
     TT_FATAL(
         !mesh_device->impl().metal_env().get_rtoptions().get_fast_dispatch(),
         "{} can only be called when Fast Dispatch is disabled.",

@@ -30,6 +30,16 @@ class SubDeviceManagerTracker;
 class AllocatorImpl;
 class DispatchTopology;
 class SharedMemoryStatsProvider;
+class CommonDeviceRetirementTestPeer;
+class Device;
+
+// Object identity of one physical initialization, retained by its original owners.
+// A reopened Device may reuse its pointer and ChipId, but never this token.
+struct DeviceGeneration final {};
+struct PhysicalDeviceHandle {
+    Device* device;
+    std::shared_ptr<const DeviceGeneration> generation;
+};
 namespace detail {
 class ProgramImpl;
 }
@@ -76,6 +86,7 @@ public:
     uint8_t num_hw_cqs() const override { return num_hw_cqs_; }
 
     bool is_initialized() const override { return this->initialized_; }
+    PhysicalDeviceHandle generation_handle() { return {this, generation_}; }
 
     int num_dram_channels() const override;
     uint32_t l1_size_per_core() const override;
@@ -188,6 +199,8 @@ public:
     uint64_t get_total_cb_allocated() const;
 
 private:
+    friend class DispatchKernelInitializer;
+    void detach_programs();
     // Deprecated overrides for sub_device_manager_tracker
     CoreRangeSet worker_cores(HalProgrammableCoreType core_type, SubDeviceId sub_device_id) const override;
     uint32_t num_worker_cores(HalProgrammableCoreType core_type, SubDeviceId sub_device_id) const override;
@@ -236,6 +249,7 @@ private:
     std::vector<std::vector<ChipId>> tunnels_from_mmio_;
 
     bool initialized_ = false;
+    std::shared_ptr<const DeviceGeneration> generation_;
     dispatch_telemetry_types::SMCDispatchTelemetryControl smc_dispatch_telemetry_control_;
 
     std::vector<std::unique_ptr<Program>> command_queue_programs_;

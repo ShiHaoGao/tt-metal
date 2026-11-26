@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "tt_metal/distributed/host_region.hpp"
+#include "tt_metal/distributed/mesh_device_impl.hpp"
 
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -147,6 +148,8 @@ uint8_t* HostRegion::reserved_base(uint32_t cores_in_use) {
     return region_;
 }
 
+HostRegion::~HostRegion() { release(); }
+
 // Dropping the PinnedMemory is what unpins; the flag is what lets RingAlias overlay again.
 // The mapping stays: re-mapping would move the base out from under the overlays.
 void HostRegion::release() {
@@ -158,6 +161,7 @@ void HostRegion::release() {
     pinned_.reset();
     pinned_bytes_ = 0;
     provisioned_ = false;
+    device_use_.reset();
 }
 
 // Makes every page resident so the pin does not fault the whole region inside an ioctl,
@@ -271,6 +275,12 @@ void HostRegion::provision(
             "provision asks for {} cores but the region was sized for {}", cores_in_use, reserved_cores_));
     }
     validate_shape(chip, cores_in_use, topology, grid);
+    if (!mesh_device) {
+        throw std::runtime_error("HostRegion::provision requires its original mesh");
+    }
+    // Local until publication: validation, pin or NOC-query exceptions release
+    // this use automatically. No raw mesh callback survives provision.
+    auto device_use = mesh_device->impl().acquire_device_use(host_resources_);
     // Bounded by what is actually here, not only by the topology: chips_per_host is the wire
     // contract both hosts agree on, num_devices() is this host's reality, and the pin needs both.
     if (chip >= mesh_device->num_devices()) {
@@ -360,10 +370,13 @@ void HostRegion::provision(
     topology_ = topology;
     grid_ = grid;
     device_ = DeviceView{noc->pcie_xy_enc, noc->addr};
-    pinned_ = std::move(pinned);
 
     reset_arenas();
     publish_header(header(), cores_in_use, topology, grid, chip, want, device_);
+    // The local pin and use protect publication. These shared_ptr moves cannot
+    // throw; earlier failures destroy the local pin before its original use.
+    pinned_ = std::move(pinned);
+    device_use_ = std::move(device_use);
     provisioned_ = true;
 }
 

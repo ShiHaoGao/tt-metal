@@ -61,6 +61,8 @@
 #include <program.hpp>
 #include "program/dispatch.hpp"
 #include "program/program_impl.hpp"
+#include "program/program_execution.hpp"
+#include "impl/experimental/native_kernel/native_kernel.hpp"
 #include "program/slow_dispatch.hpp"
 #include "impl/dataflow_buffer/cross_node_dfb.hpp"
 #include "impl/buffers/semaphore.hpp"
@@ -105,9 +107,15 @@ DataMovementConfigStatus CheckDataMovementConfig(
         [&](const std::shared_ptr<Kernel>& kernel, bool& local_noc0_usage, bool& local_noc1_usage) {
             int noc_value;
             switch (programmable_core) {
-                case HalProgrammableCoreType::TENSIX:
-                    noc_value = enchantum::to_underlying(std::get<DataMovementConfig>(kernel->config()).noc);
+                case HalProgrammableCoreType::TENSIX: {
+                    const auto config = kernel->config();
+                    if (const auto* native = std::get_if<experimental::NativeDataMovementConfig>(&config)) {
+                        noc_value = enchantum::to_underlying(native->noc);
+                    } else {
+                        noc_value = enchantum::to_underlying(std::get<DataMovementConfig>(config).noc);
+                    }
                     break;
+                }
                 case HalProgrammableCoreType::ACTIVE_ETH:
                 case HalProgrammableCoreType::IDLE_ETH:
                     noc_value = enchantum::to_underlying(std::get<EthernetConfig>(kernel->config()).noc);
@@ -346,6 +354,10 @@ IDevice* GetActiveDevice(ChipId device_id) {
 namespace experimental {
 
 void ConfigureProgramWithoutLaunch(IDevice* device, Program& program) {
+    program.impl().validate_worker_stream_state_client(MetalContext::instance(extract_context_id(device)), device->id());
+    auto preparation = detail::ProgramExecution::reserve_direct(program, *device);
+    auto execution = preparation.execution();
+    auto niu_failure = execution->watch_failure();
     ZoneScoped;
     // Debug breadcrumbs, one per step: a hang in this path has no Python frame below it, and the
     // step name is what says where it stopped.
@@ -396,6 +408,10 @@ void ConfigureProgramWithoutLaunch(IDevice* device, Program& program) {
 }
 
 void DispatchCompiledProgramToDevice(IDevice* device, Program& program) {
+    program.impl().validate_worker_stream_state_client(MetalContext::instance(extract_context_id(device)), device->id());
+    auto preparation = detail::ProgramExecution::reserve_direct(program, *device);
+    auto execution = preparation.execution();
+    auto niu_failure = execution->watch_failure();
     ZoneScoped;
 
     auto device_id = device->id();
@@ -443,6 +459,7 @@ void DispatchCompiledProgramToDevice(IDevice* device, Program& program) {
     metal_ctx.get_cluster().dram_barrier(device_id);
     metal_ctx.get_cluster().l1_barrier(device_id);
     const auto& hal = metal_ctx.hal();
+    auto submission = execution->issue(program, *device, &metal_ctx.get_service_core_manager().impl());
     for (uint32_t programmable_core_type_index = 0; programmable_core_type_index < logical_cores_used_in_program.size();
          programmable_core_type_index++) {
         CoreType core_type = hal.get_core_type(programmable_core_type_index);
@@ -464,6 +481,7 @@ void DispatchCompiledProgramToDevice(IDevice* device, Program& program) {
                 hal.get_dev_addr(programmable_core_type, HalL1MemAddrType::LAUNCH));
         }
     }
+    submission.commit();
 }
 
 struct CapturedKernelConfig::Impl {
@@ -602,6 +620,38 @@ std::string SerializeClusterDescriptor() {
 void SetRootDir(const std::string& root_dir) { tt::llrt::RunTimeOptions::set_root_dir(root_dir); }
 
 Program CreateProgram() { return Program(); }
+
+KernelHandle experimental::CreateKernelFromElf(
+    Program& program, const CoreRangeSet& cores, const NativeDataMovementConfig& config) {
+    TT_FATAL(
+        config.image.role() == TensixKernelRole::Brisc || config.image.role() == TensixKernelRole::Ncrisc,
+        "Native DM requires BRISC or NCRISC");
+    TT_FATAL(config.noc == NOC::NOC_0 || config.noc == NOC::NOC_1, "Invalid native NoC placement");
+    TT_FATAL(
+        config.noc_mode == NOC_MODE::DM_DEDICATED_NOC || config.noc_mode == NOC_MODE::DM_DYNAMIC_NOC,
+        "Invalid native NoC mode");
+    const auto id = program.impl().get_context_id();
+    auto context = KernelBuildContext::from_runtime(id);
+    experimental::native_detail::NativeImageAccess::validate_target(config.image, context.hal);
+    const auto status = CheckDataMovementConfig(HalProgrammableCoreType::TENSIX, program, cores);
+    const auto brisc = config.image.role() == TensixKernelRole::Brisc;
+    TT_FATAL(!(brisc ? status.riscv0_in_use : status.riscv1_in_use), "Native DM processor already in use");
+    TT_FATAL(!(config.noc == NOC::NOC_0 ? status.noc0_in_use : status.noc1_in_use), "Native DM NoC already in use");
+    auto kernel = std::make_shared<NativeElfKernel>(context, id, cores, config);
+    return program.impl().add_kernel(kernel, HalProgrammableCoreType::TENSIX);
+}
+
+KernelHandle experimental::CreateKernelFromElf(
+    Program& program, const CoreRangeSet& cores, const NativeComputeConfig& config) {
+    experimental::native_detail::NativeImageAccess::validate_compute(config);
+    const auto id = program.impl().get_context_id();
+    auto context = KernelBuildContext::from_runtime(id);
+    for (const auto* image : {&config.trisc0, &config.trisc1, &config.trisc2}) {
+        experimental::native_detail::NativeImageAccess::validate_target(*image, context.hal);
+    }
+    auto kernel = std::make_shared<NativeElfKernel>(context, id, cores, config);
+    return program.impl().add_kernel(kernel, HalProgrammableCoreType::TENSIX);
+}
 
 KernelHandle CreateDataMovementKernel(
     Program& program,
@@ -1066,8 +1116,7 @@ void LightMetalBeginCapture() {
 #if defined(TT_ENABLE_LIGHT_METAL_TRACE) && (TT_ENABLE_LIGHT_METAL_TRACE == 1)
     log_debug(tt::LogMetalTrace, "Begin LightMetalBinary Capture");
     auto& lm_capture_ctx = LightMetalCaptureContext::get();
-    lm_capture_ctx.reset();            // Clear previous traces if any, ensure tracing disabled
-    lm_capture_ctx.set_tracing(true);  // Enable tracing
+    lm_capture_ctx.begin_capture();
 #else
     log_warning(tt::LogMetalTrace, "TT_ENABLE_LIGHT_METAL_TRACE!=1, ignoring LightMetalBeginCapture()");
 #endif
@@ -1078,9 +1127,7 @@ LightMetalBinary LightMetalEndCapture() {
 #if defined(TT_ENABLE_LIGHT_METAL_TRACE) && (TT_ENABLE_LIGHT_METAL_TRACE == 1)
     log_debug(tt::LogMetalTrace, "End LightMetalBinary Capture");
     auto& lm_capture_ctx = LightMetalCaptureContext::get();
-    TT_ASSERT(lm_capture_ctx.is_tracing(), "Light Metal Capture was not enabled.");
-    lm_capture_ctx.set_tracing(false);  // Disable tracing
-    return lm_capture_ctx.create_light_metal_binary();
+    return lm_capture_ctx.end_capture();
 #else
     log_warning(tt::LogMetalTrace, "TT_ENABLE_LIGHT_METAL_TRACE!=1, ignoring LightMetalEndCapture()");
     return {};

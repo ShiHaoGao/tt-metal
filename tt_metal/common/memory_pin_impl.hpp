@@ -18,6 +18,9 @@ public:
 
     void add_final_release_callback(std::function<void()> callback);
 
+    // Retains the actual backing without delaying the final user-pin/cache-release callbacks.
+    std::shared_ptr<void> share_backing() const;
+
     void maybe_increment();
     void maybe_decrement();
 

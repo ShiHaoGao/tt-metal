@@ -1,6 +1,7 @@
 include(sources.cmake)
 
 add_executable(precompile_fw ${PRECOMPILE_FW_SOURCES})
+add_dependencies(precompile_fw hw_toolchain)
 target_link_libraries(
     precompile_fw
     PRIVATE

@@ -8,14 +8,43 @@
 #include "impl/debug/inspector/logger.hpp"
 #include "impl/debug/inspector/rpc_server_controller.hpp"
 #include <tt-metalium/mesh_trace_id.hpp>
+#include <tt-metalium/experimental/native_kernel.hpp>
 #include <umd/device/types/xy_pair.hpp>
 #include <atomic>
 #include <cstddef>
 #include <optional>
+#include <span>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace tt::tt_metal::inspector {
+
+// Immutable ELF owners outlive Program/Kernel until the owning Inspector data
+// is destroyed, matching the source-path registry's asynchronous print lifetime.
+// Data callers hold kernel_path_mutex; the value owner itself performs no I/O.
+class KernelImageRegistry {
+public:
+    void insert(int watcher_id, std::span<const experimental::KernelElfImage> images) {
+        images_.insert_or_assign(watcher_id, std::vector<experimental::KernelElfImage>(images.begin(), images.end()));
+    }
+
+    std::optional<experimental::KernelElfImage> find(int watcher_id, uint32_t processor_index) const {
+        const auto found = images_.find(watcher_id);
+        if (found == images_.end()) {
+            return std::nullopt;
+        }
+        for (const auto& image : found->second) {
+            if (static_cast<uint32_t>(image.role()) == processor_index) {
+                return image;
+            }
+        }
+        return std::nullopt;
+    }
+
+private:
+    std::unordered_map<int, std::vector<experimental::KernelElfImage>> images_;
+};
 
 class Data {
 public:
@@ -96,6 +125,7 @@ private:
     std::atomic<bool> kernel_path_collection_enabled{false};
     std::mutex kernel_path_mutex;
     std::unordered_map<int, std::vector<std::string>> kernel_id_to_processor_elf_paths;
+    KernelImageRegistry kernel_images;
 
     // fw_compile_hash needs to be atomic because it is set in MetalContext::initialize()
     std::atomic<uint64_t> fw_compile_hash;

@@ -128,3 +128,17 @@ set_target_properties(
         RUNTIME_OUTPUT_DIRECTORY
             ${PROJECT_BINARY_DIR}/test/tt_metal
 )
+
+# Explicit opt-in silicon evidence; never discovered as a software CTest.
+# Build separately and launch only after stable board/BDF/chip preflight.
+add_executable(unit_tests_common_allocation_hardware EXCLUDE_FROM_ALL
+    allocator/test_common_allocation_hardware.cpp)
+target_include_directories(unit_tests_common_allocation_hardware BEFORE PRIVATE
+    "$<TARGET_PROPERTY:Metalium::Metal,INCLUDE_DIRECTORIES>"
+    ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/tests
+    ${PROJECT_SOURCE_DIR}/tests/tt_metal/tt_metal/common)
+target_link_libraries(unit_tests_common_allocation_hardware PRIVATE test_metal_common_libs)
+add_dependencies(unit_tests_common_allocation_hardware hw_toolchain)
+set_target_properties(unit_tests_common_allocation_hardware PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/test/tt_metal)

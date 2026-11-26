@@ -19,6 +19,7 @@
 #include "hostdev/profiler_common.h"
 #include "internal/risc_attribs.h"
 #include "internal/hw_thread.h"
+#include "api/debug/profiler_counter.hpp"
 
 #if defined(ARCH_QUASAR)
 // Quasar NEO_REGS_0 wall-clock register addresses
@@ -102,6 +103,12 @@ constexpr int WALL_CLOCK_LOW_INDEX = 0;
 volatile tt_l1_ptr uint32_t* profiler_control_buffer =
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(GET_MAILBOX_ADDRESS_DEV(profiler.control_vector));
 
+// Native kernel support imports this actual firmware-owned pointer object.
+// Keep it through firmware LTO even when all firmware uses constant-fold its
+// mailbox initializer. SDK C++ kernels retain their existing header definition.
+#if !defined(KERNEL_BUILD)
+__attribute__((used))
+#endif
 volatile tt_l1_ptr profiler_msg_buffer_t* profiler_data_buffer =
     reinterpret_cast<volatile tt_l1_ptr profiler_msg_buffer_t*>(GET_MAILBOX_ADDRESS_DEV(profiler.buffer));
 
@@ -231,7 +238,29 @@ inline __attribute__((always_inline)) uint64_t quasar_read_wall_clock_64() {
 }
 #endif
 
-inline __attribute__((always_inline)) void mark_time_at_index_inlined(uint32_t index, uint32_t timer_id) {
+inline __attribute__((always_inline)) WallClockSample read_profiler_wall_clock() {
+    volatile tt_reg_ptr uint32_t* p_reg = reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+#if defined(ARCH_QUASAR)
+    // Retain the existing Quasar accumulate flush/push register choice and
+    // high-then-low sequence. Its normal marker and SUM paths use the separate
+    // quasar_read_wall_clock_64 helper above.
+    const uint32_t high = p_reg[WALL_CLOCK_HIGH_INDEX];
+    const uint32_t low = p_reg[WALL_CLOCK_LOW_INDEX];
+    return {high, low};
+#else
+    return read_coherent_wall_clock(
+        [p_reg] { return p_reg[WALL_CLOCK_HIGH_INDEX]; }, [p_reg] { return p_reg[WALL_CLOCK_LOW_INDEX]; });
+#endif
+}
+
+// Firmware has several timer IDs with the same clock/marker operation. Keep
+// one body on BRISC while retaining the inline kernel instrumentation path.
+#if defined(COMPILE_FOR_BRISC) && !defined(KERNEL_BUILD)
+__attribute__((noinline, noclone))
+#else
+inline __attribute__((always_inline))
+#endif
+void mark_time_at_index(uint32_t index, uint32_t timer_id) {
 #if defined(ARCH_QUASAR)
     uint64_t wall_clock = quasar_read_wall_clock_64();
     uint32_t time_low = static_cast<uint32_t>(wall_clock);
@@ -241,15 +270,15 @@ inline __attribute__((always_inline)) void mark_time_at_index_inlined(uint32_t i
         (time_high & PROFILER_MARKER_TS_HIGH_MASK);
     profiler_data_buffer[myRiscID].data[index + 1] = time_low;
 #else
-    volatile tt_reg_ptr uint32_t* p_reg = reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    const auto wall_clock = read_profiler_wall_clock();
     profiler_data_buffer[myRiscID].data[index] =
         PROFILER_MARKER_VALID | ((timer_id & PROFILER_MARKER_TIMER_ID_MASK) << PROFILER_MARKER_TIMER_ID_SHIFT) |
-        (p_reg[WALL_CLOCK_HIGH_INDEX] & PROFILER_MARKER_TS_HIGH_MASK);
-    profiler_data_buffer[myRiscID].data[index + 1] = p_reg[WALL_CLOCK_LOW_INDEX];
+        (wall_clock.high & PROFILER_MARKER_TS_HIGH_MASK);
+    profiler_data_buffer[myRiscID].data[index + 1] = wall_clock.low;
 #endif
 }
 
-// Like mark_time_at_index_inlined but writes a pre-captured timestamp (time_h/time_l) instead of sampling now.
+// Like mark_time_at_index but writes a pre-captured timestamp (time_h/time_l) instead of sampling now.
 inline __attribute__((always_inline)) void mark_time_at_index_with_stamp(
     uint32_t index, uint32_t timer_id, uint32_t time_h, uint32_t time_l) {
     profiler_data_buffer[myRiscID].data[index] = 0x80000000 | ((timer_id & 0x7FFFF) << 12) | (time_h & 0xFFF);
@@ -403,10 +432,7 @@ __attribute__((noinline)) void finish_profiler(bool do_accumulate = DO_ACCUMULAT
 
             // Guaranteed-marker slots are free in accumulate mode, so time the push (slots 1/2) and nested NOC flush
             // (slots 3/4) there.
-            volatile tt_reg_ptr uint32_t* push_clk =
-                reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
-            uint32_t push_start_h = push_clk[WALL_CLOCK_HIGH_INDEX];
-            uint32_t push_start_l = push_clk[WALL_CLOCK_LOW_INDEX];
+            const auto push_start = read_profiler_wall_clock();
 
             NocRegisterStateSave noc_state;
             for (uint32_t riscID = 0; riscID < PROCESSOR_COUNT; riscID++) {
@@ -470,28 +496,25 @@ __attribute__((noinline)) void finish_profiler(bool do_accumulate = DO_ACCUMULAT
                 profiler_control_buffer[deviceIndex] = 0;
             }
 
-            uint32_t flush_start_h = push_clk[WALL_CLOCK_HIGH_INDEX];
-            uint32_t flush_start_l = push_clk[WALL_CLOCK_LOW_INDEX];
+            const auto flush_start = read_profiler_wall_clock();
             profiler_noc_async_flush_posted_write();
-            uint32_t flush_end_h = push_clk[WALL_CLOCK_HIGH_INDEX];
-            uint32_t flush_end_l = push_clk[WALL_CLOCK_LOW_INDEX];
+            const auto flush_end = read_profiler_wall_clock();
             // Host pairs guaranteed markers by timestamp, so inner NOC-FLUSH end must be strictly before outer
             // DRAM-PUSH end: emit flush first, sample push_end after.
             {
                 SrcLocNameToHash("PROFILER-NOC-FLUSH");
                 mark_time_at_index_with_stamp(
-                    GUARANTEED_MARKER_3_H, get_const_id(hash, ZONE_START), flush_start_h, flush_start_l);
+                    GUARANTEED_MARKER_3_H, get_const_id(hash, ZONE_START), flush_start.high, flush_start.low);
                 mark_time_at_index_with_stamp(
-                    GUARANTEED_MARKER_4_H, get_const_id(hash, ZONE_END), flush_end_h, flush_end_l);
+                    GUARANTEED_MARKER_4_H, get_const_id(hash, ZONE_END), flush_end.high, flush_end.low);
             }
-            uint32_t push_end_h = push_clk[WALL_CLOCK_HIGH_INDEX];
-            uint32_t push_end_l = push_clk[WALL_CLOCK_LOW_INDEX];
+            const auto push_end = read_profiler_wall_clock();
             {
                 SrcLocNameToHash("PROFILER-DRAM-PUSH");
                 mark_time_at_index_with_stamp(
-                    GUARANTEED_MARKER_1_H, get_const_id(hash, ZONE_START), push_start_h, push_start_l);
+                    GUARANTEED_MARKER_1_H, get_const_id(hash, ZONE_START), push_start.high, push_start.low);
                 mark_time_at_index_with_stamp(
-                    GUARANTEED_MARKER_2_H, get_const_id(hash, ZONE_END), push_end_h, push_end_l);
+                    GUARANTEED_MARKER_2_H, get_const_id(hash, ZONE_END), push_end.high, push_end.low);
             }
             profiler_control_buffer[RUN_COUNTER]++;
         }
@@ -631,7 +654,7 @@ __attribute__((noinline)) void quick_push() {
     }
 
     SrcLocNameToHash("PROFILER-NOC-QUICK-PUSH");
-    mark_time_at_index_inlined(wIndex, hash);
+    mark_time_at_index(wIndex, hash);
     wIndex += PROFILER_L1_MARKER_UINT32_SIZE;
 
     uint32_t core_flat_id = profiler_control_buffer[FLAT_ID];
@@ -641,7 +664,7 @@ __attribute__((noinline)) void quick_push() {
         (profiler_data_buffer[myRiscID].data[ID_LH] & PROFILER_ID_TRACE_FIELD_MASK) |
         (((core_flat_id & PROFILER_ID_FLAT_MASK) << PROFILER_ID_FLAT_SHIFT) | (myRiscID & PROFILER_ID_RISC_MASK));
 
-    mark_time_at_index_inlined(wIndex, get_const_id(hash, ZONE_END));
+    mark_time_at_index(wIndex, get_const_id(hash, ZONE_END));
     wIndex += PROFILER_L1_MARKER_UINT32_SIZE;
 
     uint32_t currEndIndex = profiler_control_buffer[HOST_BUFFER_END_INDEX] + wIndex;
@@ -711,38 +734,58 @@ void quick_push_if_linked(uint32_t cmd_buf, bool linked) {
 #endif
 }
 
+// The timer ID is data here so firmware scopes share admission and publication
+// code without changing the RAII lifetime or the caller's source-location ID.
+template <DoingDispatch dispatch>
+#if defined(COMPILE_FOR_BRISC) && !defined(KERNEL_BUILD)
+__attribute__((noinline, noclone))
+#else
+inline __attribute__((always_inline))
+#endif
+bool profile_scope_begin(uint32_t timer_id) {
+#if defined(ARCH_QUASAR)
+    // Reserve the start and end markers together on the L1-only target.
+    if (bufferHasRoom<dispatch>(2 * PROFILER_L1_MARKER_UINT32_SIZE - 1)) {
+#else
+    if (bufferHasRoom<dispatch>()) {
+#endif
+        stackSize += PROFILER_L1_MARKER_UINT32_SIZE;
+        mark_time_at_index(wIndex, timer_id);
+        wIndex += PROFILER_L1_MARKER_UINT32_SIZE;
+        return true;
+    }
+    return false;
+}
+
+template <DoingDispatch dispatch>
+#if defined(COMPILE_FOR_BRISC) && !defined(KERNEL_BUILD)
+__attribute__((noinline, noclone))
+#else
+inline __attribute__((always_inline))
+#endif
+void profile_scope_end(uint32_t timer_id, bool start_marked) {
+    if (start_marked) {
+        mark_time_at_index(wIndex, get_id(timer_id, ZONE_END));
+        wIndex += PROFILER_L1_MARKER_UINT32_SIZE;
+        stackSize -= PROFILER_L1_MARKER_UINT32_SIZE;
+        if constexpr (dispatch == DoingDispatch::DISPATCH) {
+            if (wIndex >= (PROFILER_L1_VECTOR_SIZE - DISPATCH_HEADROOM_SIZE)) {
+                quick_push();
+            }
+        }
+    }
+}
+
 template <uint32_t timer_id, DoingDispatch dispatch = DoingDispatch::NOT_DISPATCH>
 struct profileScope {
     bool start_marked = false;
     inline __attribute__((always_inline)) profileScope() {
-#if defined(ARCH_QUASAR)
-        // Quasar is L1-only for now, once the L1 buffer fills, markers are dropped.
-        // The ~profileScope() writes the ZONE_END unconditionally, so the constructor reserves room
-        // for both the zone's start and end markers. Request (2 * PROFILER_L1_MARKER_UINT32_SIZE - 1)
-        // "additional" words.
-        if (bufferHasRoom<dispatch>(2 * PROFILER_L1_MARKER_UINT32_SIZE - 1)) {
-#else
-        if (bufferHasRoom<dispatch>()) {
-#endif
-            stackSize += PROFILER_L1_MARKER_UINT32_SIZE;
-            start_marked = true;
-            mark_time_at_index_inlined(wIndex, timer_id);
-            wIndex += PROFILER_L1_MARKER_UINT32_SIZE;
-        }
+        start_marked = profile_scope_begin<dispatch>(timer_id);
     }
 
     inline __attribute__((always_inline)) ~profileScope() {
-        if (start_marked) {
-            mark_time_at_index_inlined(wIndex, get_const_id(timer_id, ZONE_END));
-            wIndex += PROFILER_L1_MARKER_UINT32_SIZE;
-            start_marked = false;
-            stackSize -= PROFILER_L1_MARKER_UINT32_SIZE;
-            if constexpr (dispatch == DoingDispatch::DISPATCH) {
-                if (wIndex >= (PROFILER_L1_VECTOR_SIZE - DISPATCH_HEADROOM_SIZE)) {
-                    quick_push();
-                }
-            }
-        }
+        profile_scope_end<dispatch>(timer_id, start_marked);
+        start_marked = false;
     }
 };
 
@@ -759,13 +802,13 @@ struct profileScopeGuaranteed {
             if constexpr (index == 0) {
 #if !defined(COMPILE_FOR_TRISC)
                 if (trace_replay_status & TRACE_MARK_FW_START) {
-                    mark_time_at_index_inlined(start_index, get_const_id(timer_id, ZONE_START));
+                    mark_time_at_index(start_index, get_const_id(timer_id, ZONE_START));
                     profiler_control_buffer[TRACE_REPLAY_STATUS] = TRACE_MARK_KERNEL_START;
                 }
 #endif
             } else {
                 if (trace_replay_status & TRACE_MARK_KERNEL_START) {
-                    mark_time_at_index_inlined(start_index, get_const_id(timer_id, ZONE_START));
+                    mark_time_at_index(start_index, get_const_id(timer_id, ZONE_START));
                     profiler_control_buffer[TRACE_REPLAY_STATUS] = TRACE_MARK_ALL_ENDS;
                 }
             }
@@ -773,13 +816,13 @@ struct profileScopeGuaranteed {
             if constexpr (index == 0) {
                 init_profiler();
             }
-            mark_time_at_index_inlined(start_index, get_const_id(timer_id, ZONE_START));
+            mark_time_at_index(start_index, get_const_id(timer_id, ZONE_START));
         }
     }
     inline __attribute__((always_inline)) ~profileScopeGuaranteed() {
         if constexpr (TRACE_ON_TENSIX) {
             if (profiler_control_buffer[TRACE_REPLAY_STATUS] == TRACE_MARK_ALL_ENDS) {
-                mark_time_at_index_inlined(end_index, get_const_id(timer_id, ZONE_END));
+                mark_time_at_index(end_index, get_const_id(timer_id, ZONE_END));
 #if defined(COMPILE_FOR_BRISC)
                 // Validate profiler_data_buffer in L1
                 profiler_data_buffer[myRiscID].data[ID_HH] = 0x0;
@@ -789,7 +832,7 @@ struct profileScopeGuaranteed {
                 profiler_control_buffer[DEVICE_BUFFER_END_INDEX_BR_ER] = wIndex;
             }
         } else {
-            mark_time_at_index_inlined(end_index, get_const_id(timer_id, ZONE_END));
+            mark_time_at_index(end_index, get_const_id(timer_id, ZONE_END));
             if constexpr (index == 0) {
                 finish_profiler();
             }
@@ -812,7 +855,7 @@ __attribute__((noinline)) bool main_accumulate_begin(uint32_t timer_id) {
         if constexpr (index == 0) {
             init_profiler();
         }
-        mark_time_at_index_inlined(start_index, get_id(timer_id, ZONE_START));
+        mark_time_at_index(start_index, get_id(timer_id, ZONE_START));
         return false;
     }
 #endif
@@ -830,7 +873,7 @@ __attribute__((noinline)) bool main_accumulate_begin(uint32_t timer_id) {
     }
     if (bufferHasRoom()) {
         stackSize += PROFILER_L1_MARKER_UINT32_SIZE;
-        mark_time_at_index_inlined(wIndex, get_id(timer_id, ZONE_START));
+        mark_time_at_index(wIndex, get_id(timer_id, ZONE_START));
         wIndex += PROFILER_L1_MARKER_UINT32_SIZE;
         return true;
     }
@@ -843,7 +886,7 @@ __attribute__((noinline)) void main_accumulate_end(uint32_t timer_id, bool start
     if (profiler_control_buffer[PROFILER_DISPATCH_CORE] != 0) {
         constexpr uint32_t end_index = (2 * index * PROFILER_L1_MARKER_UINT32_SIZE) + GUARANTEED_MARKER_2_H;
         static_assert(end_index < CUSTOM_MARKERS);
-        mark_time_at_index_inlined(end_index, get_id(timer_id, ZONE_END));
+        mark_time_at_index(end_index, get_id(timer_id, ZONE_END));
         if constexpr (index == 0) {
             finish_profiler(/*do_accumulate=*/false);
         }
@@ -851,7 +894,7 @@ __attribute__((noinline)) void main_accumulate_end(uint32_t timer_id, bool start
     }
 #endif
     if (start_marked) {
-        mark_time_at_index_inlined(wIndex, get_id(timer_id, ZONE_END));
+        mark_time_at_index(wIndex, get_id(timer_id, ZONE_END));
         wIndex += PROFILER_L1_MARKER_UINT32_SIZE;
         stackSize -= PROFILER_L1_MARKER_UINT32_SIZE;
     }
@@ -882,9 +925,7 @@ struct profileScopeAccumulate {
 #if defined(ARCH_QUASAR)
         return quasar_read_wall_clock_64();
 #else
-        volatile tt_reg_ptr uint32_t* p_reg =
-            reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
-        return ((uint64_t)p_reg[WALL_CLOCK_HIGH_INDEX] << 32) | p_reg[WALL_CLOCK_LOW_INDEX];
+        return read_profiler_wall_clock().value();
 #endif
     }
 
@@ -926,7 +967,7 @@ inline __attribute__((always_inline)) void timeStampedData(uint64_t data, Args..
     constexpr uint32_t words_written = PROFILER_L1_MARKER_UINT32_SIZE * (2 + sizeof...(trailers));
 
     if (bufferHasRoom<dispatch>(words_written - 1)) {
-        mark_time_at_index_inlined(wIndex, get_const_id(data_id, packet_type));
+        mark_time_at_index(wIndex, get_const_id(data_id, packet_type));
         wIndex += PROFILER_L1_MARKER_UINT32_SIZE;
 
         profiler_data_buffer[myRiscID].data[wIndex++] = data >> 32;
@@ -941,7 +982,7 @@ inline __attribute__((always_inline)) void timeStampedData(uint64_t data, Args..
 template <DoingDispatch dispatch = DoingDispatch::NOT_DISPATCH>
 inline __attribute__((always_inline)) void recordEvent(uint16_t event_id) {
     if (bufferHasRoom<dispatch>()) {
-        mark_time_at_index_inlined(wIndex, get_id(event_id, TS_EVENT));
+        mark_time_at_index(wIndex, get_id(event_id, TS_EVENT));
         wIndex += PROFILER_L1_MARKER_UINT32_SIZE;
     }
 }

@@ -201,6 +201,7 @@ private:
      * @param devices Vector of devices to map buffers for, a subset of mesh_device
      * @param host_buffer Existing host memory to map (must not be null)
      * @param buffer_size Size of buffer to map
+     * @param borrowed_backing Detached host-memory owner retained through every mapping retirement.
      * @param map_to_noc Whether to map the buffer to the NOC
      */
     PinnedMemory(
@@ -208,6 +209,7 @@ private:
         const std::vector<IDevice*>& devices,
         void* host_buffer,
         size_t buffer_size,
+        std::shared_ptr<void> borrowed_backing,
         bool map_to_noc = false,
         PinnedMemoryDeviceAccess access = PinnedMemoryDeviceAccess::ReadWrite);
 

@@ -293,6 +293,8 @@ endif()
 
 if(WITH_PYTHON_BINDINGS)
     add_library(ttnn SHARED)
+    # The importable Python binding is a direct device consumer.
+    add_dependencies(ttnn hw_toolchain)
     add_library(TTNN::PYTHON ALIAS ttnn)
     add_library(Metalium::TTNN ALIAS ttnn) # backwards compatibility. FIXME: remove
     TT_ENABLE_UNITY_BUILD(ttnn)
@@ -455,3 +457,22 @@ add_subdirectory(cpp/ttnn/operations/kernel_helper_functions)
 add_subdirectory(cpp/ttnn/operations/moreh)
 add_subdirectory(cpp/ttnn/operations/transformer)
 add_subdirectory(examples)
+
+# Examples are final device consumers, unlike ttnncpp/Core/PCH libraries.
+foreach(_device_resource_consumer
+    example_add
+    example_lab_eltwise_binary
+    example_lab_multicast
+)
+    add_dependencies(${_device_resource_consumer} hw_toolchain)
+endforeach()
+
+# Validation targets are conditional on TTNN_BUILD_TESTS.
+foreach(_device_resource_consumer
+    tt-nn-validation-smoke
+    tt-nn-validation-basic
+)
+    if(TARGET ${_device_resource_consumer})
+        add_dependencies(${_device_resource_consumer} hw_toolchain)
+    endif()
+endforeach()

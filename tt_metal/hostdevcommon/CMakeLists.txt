@@ -14,9 +14,18 @@ target_sources(
         TYPE HEADERS
         BASE_DIRS api
         FILES ${HOSTDEVCOMMON_JIT_API_HEADERS}
+        FILE_SET worker_stream_state_api
+        TYPE HEADERS
+        BASE_DIRS ${PROJECT_SOURCE_DIR}/tt_metal/hw/inc
+        FILES ${PROJECT_SOURCE_DIR}/tt_metal/hw/inc/hostdev/worker_stream_state_contract.h
 )
 
-target_include_directories(ttmetalium_hostdevcommon INTERFACE "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/api>")
+target_include_directories(
+    ttmetalium_hostdevcommon
+    INTERFACE
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/api>"
+        "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/tt_metal/hw/inc>"
+)
 
 target_link_libraries(
     ttmetalium_hostdevcommon
@@ -36,5 +45,9 @@ install(
         COMPONENT metalium-runtime
     FILE_SET
     api
+        COMPONENT metalium-dev
+    FILE_SET
+    worker_stream_state_api
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
         COMPONENT metalium-dev
 )

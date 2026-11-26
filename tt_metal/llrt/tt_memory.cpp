@@ -8,6 +8,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <span>
 #include <string>
@@ -30,25 +31,48 @@ memory::memory(const std::string& path, Loading loading) : loading_(loading) {
     *this = from_elf(elf, path, loading);
 }
 
-memory memory::from_elf(ElfFile& elf, const std::string& path, Loading loading) {
-    if (loading == Loading::CONTIGUOUS_XIP) {
-        elf.MakeExecuteInPlace();
+memory::memory(std::span<const std::byte> image, Loading loading, std::string_view label) : loading_(loading) {
+    ElfFile elf;
+    elf.ReadImage(image, label);
+    pack_from_elf(elf, std::string(label));
+}
 
-        // Dump the post-XIP-transform ELF next to the original; tt-triage reads it to verify binary integrity
-        // and for disassembly.
-        std::string out_elf_path = std::string(path) + ".xip.elf";
-        try {
-            elf.WriteImage(out_elf_path);
-        } catch (const std::exception& e) {
-            log_warning(tt::LogLLRuntime, "Failed to write XIP ELF for disassembly ({}): {}", out_elf_path, e.what());
-        } catch (...) {
-            log_warning(tt::LogLLRuntime, "Failed to write XIP ELF for disassembly: {}", out_elf_path);
+void memory::pack_from_elf(ElfFile& elf, const std::string& label, bool dump_xip) {
+    // Read the image contract before the in-place transform changes the ELF.
+    uint64_t record_address = 0;
+    const auto record = elf.GetSectionContents(".tt_worker_stream_state", record_address);
+    if (record.size() == sizeof(worker_stream_state_image_)) {
+        tt::worker_stream_state::ImageRecord parsed{};
+        std::memcpy(&parsed, record.data(), sizeof(parsed));
+        using namespace tt::worker_stream_state;
+        if (acceptsImage(parsed, FirmwareRole::Brisc) || acceptsImage(parsed, FirmwareRole::Trisc0)) {
+            worker_stream_state_image_ = parsed;
         }
     }
+    if (loading_ == Loading::CONTIGUOUS_XIP) {
+        elf.MakeExecuteInPlace();
 
+        if (dump_xip) {
+            // Dump the post-XIP-transform ELF next to the original; tt-triage reads it to verify binary integrity
+            // and for disassembly.
+            std::string out_elf_path = std::string(label) + ".xip.elf";
+            try {
+                elf.WriteImage(out_elf_path);
+            } catch (const std::exception& e) {
+                log_warning(
+                    tt::LogLLRuntime, "Failed to write XIP ELF for disassembly ({}): {}", out_elf_path, e.what());
+            } catch (...) {
+                log_warning(tt::LogLLRuntime, "Failed to write XIP ELF for disassembly: {}", out_elf_path);
+            }
+        }
+    }
+    pack_from_segments(label, elf.GetSegments());
+}
+
+memory memory::from_elf(ElfFile& elf, const std::string& path, Loading loading) {
     memory m;
     m.loading_ = loading;
-    m.pack_from_segments(path, elf.GetSegments());
+    m.pack_from_elf(elf, path, true);
     return m;
 }
 

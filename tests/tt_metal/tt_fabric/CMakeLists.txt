@@ -6,6 +6,7 @@ add_executable(
     ${UNIT_TESTS_FABRIC_SRC}
     ${PROJECT_SOURCE_DIR}/tt_metal/impl/internal/disaggregation/kv_chunk_address_table_protobuf.cpp
 )
+add_dependencies(fabric_unit_tests hw_toolchain)
 
 target_link_libraries(
     fabric_unit_tests
@@ -128,6 +129,7 @@ target_link_libraries(
 
 add_executable(fabric_smoke_tests)
 target_link_libraries(fabric_smoke_tests PRIVATE TT::Metalium::Test::Fabric::Smoke)
+add_dependencies(fabric_smoke_tests hw_toolchain)
 
 set_target_properties(
     fabric_smoke_tests
@@ -153,6 +155,7 @@ set(TEST_TT_FABRIC_SOURCES
 )
 
 add_executable(test_tt_fabric ${TEST_TT_FABRIC_SOURCES})
+add_dependencies(test_tt_fabric hw_toolchain)
 
 # Previously (#48783) this target deliberately took TT::ScaleoutTools headers WITHOUT linking it,
 # because scaleout_tools' protobuf symbols were exported from libtt_metal.so: linking a second copy
@@ -205,6 +208,7 @@ add_executable(
     ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/collectives/unicast/run_unicast_once.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/collectives/common/perf_helpers.cpp
 )
+add_dependencies(bench_unicast hw_toolchain)
 
 target_link_libraries(
     bench_unicast
@@ -242,6 +246,7 @@ add_executable(
     ${CMAKE_CURRENT_SOURCE_DIR}/fabric_data_movement/addrgen_write/unicast_runner.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/fabric_data_movement/addrgen_write/multicast_runner.cpp
 )
+add_dependencies(test_addrgen_write hw_toolchain)
 
 target_link_libraries(
     test_addrgen_write
@@ -279,6 +284,7 @@ add_executable(
     ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/collectives/unicast/run_unicast_once.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/collectives/common/perf_helpers.cpp
 )
+add_dependencies(test_bandwidth_telemetry_validation hw_toolchain)
 
 target_link_libraries(
     test_bandwidth_telemetry_validation

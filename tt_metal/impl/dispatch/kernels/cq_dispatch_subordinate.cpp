@@ -580,6 +580,12 @@ FORCE_INLINE void issue_go_signal_mcast_noc_write() {
     noc_increment_nonposted_writes_issued(noc_index, 1);
 }
 
+FORCE_INLINE void sample_qualified_go_start(uint64_t* timing_start) {
+#if DISPATCH_TIMING_MONITOR
+    if (timing_start != nullptr) *timing_start = dispatch_timing_timestamp();
+#endif
+}
+
 #ifdef FDS_SIGNALLING
 // In an FDS build, RUN_MSG_GO uses the FDS go wire with token sub-device index + 1. The token is
 // pushed into the auto dispatch queue and the hardware paces it onto the wire; a trailing idle push
@@ -592,7 +598,8 @@ FORCE_INLINE void wait_for_workers_and_send_go_signal(
     uint32_t go_signal_value,
     uint32_t multicast_go_offset,
     uint32_t wait_count,
-    uint32_t wait_stream) {
+    uint32_t wait_stream,
+    uint64_t* timing_start) {
     wait_for_workers(wait_count, wait_stream);
     const bool use_fds_go =
         multicast_go_offset != CQ_DISPATCH_CMD_GO_NO_MULTICAST_OFFSET && (go_signal_value >> 24) == RUN_MSG_GO;
@@ -600,6 +607,7 @@ FORCE_INLINE void wait_for_workers_and_send_go_signal(
     if (use_fds_go) {
         DPRINT("DISPATCH_S: go FDS\n");
         begin_worker_completion_tracking(/*sub_device_index=*/multicast_go_offset);
+        sample_qualified_go_start(timing_start);
         send_fds_go(/*sub_device_index=*/multicast_go_offset);
     } else if (multicast_go_offset != CQ_DISPATCH_CMD_GO_NO_MULTICAST_OFFSET) {
         DPRINT("DISPATCH_S: go NOC\n");
@@ -609,6 +617,7 @@ FORCE_INLINE void wait_for_workers_and_send_go_signal(
         // The unicast-target go path, unreachable today because active ethernet is not supported with FDS.
         ASSERT((go_signal_value >> 24) != RUN_MSG_GO);
         ASSERT((tracked_sub_device_mask & (1U << multicast_go_offset)) == 0);
+        sample_qualified_go_start(timing_start);
         issue_go_signal_mcast_noc_write();
     } else {
         DPRINT("DISPATCH_S: go NOC\n");
@@ -621,7 +630,8 @@ FORCE_INLINE void wait_for_workers_and_send_go_signal(
     uint32_t go_signal_value,
     uint32_t multicast_go_offset,
     uint32_t wait_count,
-    uint32_t wait_stream) {
+    uint32_t wait_stream,
+    uint64_t* timing_start) {
     DPRINT("DISPATCH_S: go NOC\n");
     if (multicast_go_offset != CQ_DISPATCH_CMD_GO_NO_MULTICAST_OFFSET) {
 #if DEVICE_PRINT_DISPATCH_ENABLED
@@ -641,6 +651,7 @@ FORCE_INLINE void wait_for_workers_and_send_go_signal(
 #if !DEVICE_PRINT_DISPATCH_ENABLED
         wait_for_workers(wait_count, wait_stream);
 #endif
+        sample_qualified_go_start(timing_start);
         issue_go_signal_mcast_noc_write();
     } else {
         wait_for_workers(wait_count, wait_stream);
@@ -685,6 +696,12 @@ void process_go_signal_mcast_cmd() {
     uint32_t multicast_go_offset = cmd->mcast.multicast_go_offset;
     uint32_t wait_count = load_aligned<uint32_t>(&cmd->mcast.wait_count);
     uint32_t wait_stream = load_aligned<uint32_t>(&cmd->mcast.wait_stream);
+#ifndef ARCH_QUASAR
+    const auto timing_program = rt_profiler_enabled ? pop_dispatch_timing_program(rt_profiler_msg) : DispatchTimingProgram{};
+    const bool qualified_timing = timing_program.occurrence != 0 && timing_program.workers != 0;
+    uint64_t timing_start = 0;
+    if (rt_profiler_enabled) write_buffer_id(rt_profiler_msg, timing_program.runtime_id);
+#endif
 
     wait_for_workers_and_send_go_signal(
         aligned_go_signal_storage,
@@ -692,7 +709,20 @@ void process_go_signal_mcast_cmd() {
         go_signal_value,
         multicast_go_offset,
         wait_count,
-        wait_stream);
+        wait_stream,
+#if DISPATCH_TIMING_MONITOR
+        qualified_timing ? &timing_start : nullptr
+#else
+        nullptr
+#endif
+    );
+#if DISPATCH_TIMING_MONITOR
+    if (qualified_timing && timing_start != 0) {
+        tt::dispatch_timing::begin(
+            *rt_profiler_msg, timing_program.runtime_id, timing_program.occurrence, wait_stream,
+            (wait_count + timing_program.workers) & ((1u << MEM_WORD_ADDR_WIDTH) - 1), timing_start);
+    }
+#endif
     *aligned_go_signal_storage_uncached = go_signal_value;
 
     if (telemetry_enabled) {
@@ -861,7 +891,6 @@ void kernel_main() {
         uint32_t popped_pid = 0;
         if (rt_profiler_enabled) {
             record_realtime_timestamp(rt_profiler_msg, true);
-            popped_pid = pop_program_id(rt_profiler_msg);
         }
 #if DEVICE_PRINT_DISPATCH_ENABLED
         device_print_dispatcher.execute();
@@ -877,11 +906,7 @@ void kernel_main() {
         volatile CQDispatchCmd tt_l1_ptr* cmd = reinterpret_cast<volatile CQDispatchCmd tt_l1_ptr*>(cmd_ptr);
         DeviceTimestampedData("process_cmd_d_dispatch_subordinate", (uint32_t)cmd->base.cmd_id);
         if (rt_profiler_enabled) {
-            const bool is_profiled_cmd = cmd->base.cmd_id == CQ_DISPATCH_CMD_SEND_GO_SIGNAL ||
-                                         cmd->base.cmd_id == CQ_DISPATCH_CMD_RT_PROFILER_FLUSH;
-            write_buffer_id(
-                rt_profiler_msg,
-                is_profiled_cmd ? popped_pid : static_cast<uint32_t>(REALTIME_PROFILER_UNPROFILED_PROGRAM_HOST_ID));
+            write_buffer_id(rt_profiler_msg, REALTIME_PROFILER_UNPROFILED_PROGRAM_HOST_ID);
         }
         switch (cmd->base.cmd_id) {
             case CQ_DISPATCH_CMD_SEND_GO_SIGNAL:
@@ -914,6 +939,16 @@ void kernel_main() {
                 break;
             case CQ_DISPATCH_CMD_TERMINATE:
                 DPRINT("CQ_DISPATCH_CMD_TERMINATE\n");
+                // Stop GO production before asking the monitor to seal all remaining rows.
+                // Only builds with an actual co-located compute helper wait for its ack.
+                tt::dispatch_timing::publish_fence();
+                rt_profiler_msg->realtime_profiler_state = REALTIME_PROFILER_STATE_TERMINATE;
+#if DISPATCH_TIMING_MONITOR
+                while (rt_profiler_msg->realtime_profiler_state != REALTIME_PROFILER_STATE_STOPPED) {
+                    invalidate_l1_cache();
+                }
+                tt::dispatch_timing::publish_fence();
+#endif
                 if (rt_profiler_enabled) {
                     // Publish the last record and terminate in one write, so the BRISC drains every
                     // record before it exits. No slot is opened, so no wait for space is needed.
@@ -922,8 +957,6 @@ void kernel_main() {
                     noc_async_writes_flushed();
                 }
 
-                // Stops the local compute helper.
-                rt_profiler_msg->realtime_profiler_state = REALTIME_PROFILER_STATE_TERMINATE;
                 if constexpr (telemetry_enabled) {
                     dispatch_telemetry_control->compute_terminate = 1;
                 }

@@ -17,8 +17,10 @@
 #include "tt-metalium/program.hpp"       // KernelGroup
 #include "tt-metalium/mesh_workload.hpp"
 #include "hostdev/remote_dfb_constants.h"  // REMOTE_DFB_OFFSET_NONE
+#include "hostdev/worker_stream_state_contract.h"
 #include "program_device_map.hpp"          // ProgramTransferInfo
 #include "impl/buffers/semaphore.hpp"
+#include "impl/experimental/native_kernel/native_image.hpp"
 #include "impl/allocator/persistent_l1_arena.hpp"
 #include "tt-metalium/sub_device_types.hpp"
 #include "tt-metalium/tensor/spec/tensor_spec.hpp"                               // Metal 2.0 TensorParameter registry
@@ -46,8 +48,15 @@
 #include <utility>
 #include <tt_stl/span.hpp>
 
+namespace tt::tt_fabric {
+std::unique_ptr<tt::tt_metal::Program> create_and_compile_tt_fabric_program(tt::tt_metal::IDevice* device);
+}
+
 namespace tt::tt_metal {
 
+class DispatchTopology;
+class MetalContext;
+class WorkerStreamStateClient;
 class CircularBufferConfig;
 class IDevice;
 class JitBuildOptions;
@@ -59,6 +68,7 @@ class Kernel;
 
 namespace distributed {
 class MeshDevice;
+class RealtimeProfilerManager;
 class MeshWorkload;
 class MeshWorkloadImpl;
 }  // namespace distributed
@@ -67,6 +77,7 @@ namespace experimental {
 class GlobalCircularBuffer;
 class CrossNodeDFB;
 class PrefetcherPipeImpl;
+namespace native_detail { class LoadedFirmware; }
 }  // namespace experimental
 
 namespace program_dispatch {
@@ -143,6 +154,7 @@ enum class ProgramBinaryStatus : uint8_t {
 };
 
 namespace detail {
+class ProgramExecution;
 
 struct ProgramOffsetsState {
     // Base offset for Program Configs across all core types, wrt kernel config slot start address
@@ -178,6 +190,7 @@ using SemaphoresGetter = std::function<const std::vector<Semaphore>&()>;
 // Internal class for holding a group of programs for parallel compilation.
 class ProgramCompileGroup {
 private:
+    friend class ::tt::tt_metal::DispatchTopology;
     std::mutex mutex_;
     std::unordered_map<IDevice*, std::unique_ptr<Program>> program_device_map_;
 
@@ -228,7 +241,17 @@ public:
 
     void set_runtime_id(ProgramId id);
     ProgramId get_runtime_id() const;
+    void set_dispatch_timing_occurrence(uint64_t occurrence);
+    uint64_t get_dispatch_timing_occurrence() const { return dispatch_timing_occurrence_; }
     ProgramId get_id() const;
+    void set_worker_stream_state_owner(tt::worker_stream_state::Owner owner);
+    tt::worker_stream_state::Owner get_worker_stream_state_owner() const {
+        return worker_stream_state_owner_;
+    }
+    void validate_worker_stream_state() const;
+    void bind_worker_stream_state_client(std::shared_ptr<const WorkerStreamStateClient> client);
+    void validate_worker_stream_state_client(
+        const MetalContext& context, std::optional<ChipId> device_id = std::nullopt) const;
     std::size_t num_kernels() const;
     std::span<const std::shared_ptr<CircularBufferImpl>> circular_buffers() const;
     const std::vector<Semaphore>& semaphores() const;
@@ -252,6 +275,10 @@ public:
     void init_semaphores(
         const IDevice& device, const CoreCoord& logical_core, uint32_t programmable_core_type_index) const;
     std::vector<std::vector<CoreCoord>> logical_cores() const;
+    // Prepare a source-free program whose kernels are all compiler-published
+    // external ELF images. This API never consults the source/JIT build path.
+    void prepare_native(IDevice* device);
+
     /// Compiles all kernels in the program for `device`. Binaries are written to
     /// `<cache root>/<build key>/kernels/<kernel name>/<kernel hash>/`, where the cache root is TT_METAL_CACHE
     /// (default ~/.cache/tt-metal-cache/).
@@ -275,17 +302,15 @@ public:
     void allocate_scratchpads(const IDevice* device);
     DeviceAddr reserve_program_local_l1(const IDevice* device, const CoreRangeSet& cores);
     bool is_finalized() const;
-    bool is_compiled() const { return !compiled_.empty(); }
+    bool is_compiled() const { return prepared_; }
     void set_finalized();
     void allocate_kernel_bin_buf_on_device(IDevice* device);
-    bool is_cached() const { return this->cached_device_hash_.has_value(); }
     ProgramBinaryStatus get_program_binary_status(ChipId device_id) const {
         if (auto it = this->binaries_on_device_.find(device_id); it != this->binaries_on_device_.end()) {
             return it->second;
         }
         return ProgramBinaryStatus::NotSent;
     }
-    void set_cached(uint64_t device_hash) { this->cached_device_hash_ = device_hash; }
     void set_reload_table(uint32_t addr, const CoreRangeSet& cores) {
         this->reload_table_addr_ = addr;
         this->reload_core_ranges_ = cores;
@@ -306,7 +331,6 @@ public:
             group_cores);
         return *this->reload_table_addr_;
     }
-    const std::optional<uint64_t>& get_cached() const { return this->cached_device_hash_; }
     void set_program_binary_status(ChipId device_id, ProgramBinaryStatus status);
     std::shared_ptr<Kernel> get_kernel(KernelHandle kernel_id) const;
     ProgramConfig& get_program_config(uint32_t programmable_core_type_index);
@@ -557,6 +581,8 @@ public:
 
     // Deallocate circular buffers and unregister from devices
     void deallocate_circular_buffers();
+    // Retire this physical device without disturbing registrations on others.
+    void deallocate_circular_buffers(const IDevice* device);
 
     // CB tracking for SHM memory reporting
     // Merge exact core-range unions before expanding to individual cores.
@@ -662,6 +688,11 @@ public:
 
 private:
     HWCommandQueue* last_used_command_queue_for_testing = nullptr;
+    friend class ProgramExecution;
+    // Only ProgramExecution can seal a member into an invocation. Expiration
+    // remains a managed binding; it must never silently fall back to ordinary.
+    bool managed_niu_bound_ = false;
+    std::weak_ptr<ProgramExecution> managed_niu_invocation_;
 
     // Buffers temporarily owned by the program
     std::vector<std::shared_ptr<Buffer>> owned_buffer_pool;
@@ -670,11 +701,34 @@ private:
     std::unordered_map<ChipId, std::shared_ptr<Buffer>> kernels_buffer_;
     ProgramTransferInfo program_transfer_info;
 
+    tt::worker_stream_state::Owner worker_stream_state_owner_ =
+        tt::worker_stream_state::Owner::SdkCircularBuffers;
+    bool worker_stream_state_owner_frozen_{false};
+    std::shared_ptr<const WorkerStreamStateClient> worker_stream_state_client_;
+    friend class distributed::RealtimeProfilerManager;
+    friend class ::tt::tt_metal::DispatchTopology;
+    friend std::unique_ptr<Program> tt::tt_fabric::create_and_compile_tt_fabric_program(
+        ::tt::tt_metal::IDevice* device);
+    enum class InternalWorkerStreamStateOwner { Dispatch, Fabric, RealtimeProfiler };
+    void bind_internal_worker_stream_state_client(
+        MetalContext& context, ChipId device_id, InternalWorkerStreamStateOwner owner);
+    void bind_realtime_profiler_client(MetalContext& context, ChipId device_id);
+    std::weak_ptr<const WorkerStreamStateClient> worker_stream_state_internal_client_;
+    std::optional<InternalWorkerStreamStateOwner> worker_stream_state_internal_owner_;
+    std::optional<ChipId> worker_stream_state_internal_device_;
+    std::vector<std::vector<CoreCoord>> worker_stream_state_internal_cores_;
+    std::vector<std::unordered_map<KernelHandle, std::shared_ptr<Kernel>>> worker_stream_state_internal_kernels_;
     bool finalized_{false};
     bool program_run_args_initialized_{false};
-    // Used only when devices do not have virtualization enabled and used to check that programs are only rerun on
-    // the same device
-    std::optional<uint64_t> cached_device_hash_;
+    struct DispatchDeviceIdentity {
+        ContextId context;
+        std::optional<ChipId> device;
+        std::optional<uint64_t> source_build_key;
+        FirmwareDeployments firmware;
+        bool operator==(const DispatchDeviceIdentity&) const = default;
+    };
+    std::optional<DispatchDeviceIdentity> cached_device_identity_;
+    void validate_dispatch_device(IDevice& device);
 
     // TODO: Should map based on the hash of the configured sub-devices
     // This way we can cache it agnostic of the device
@@ -709,6 +763,7 @@ private:
     uint32_t max_dfbs_;  // Architecture-specific max DFBs
     uint64_t id;        // Need to make non-const due to move constructor
     uint64_t runtime_id{0};
+    uint64_t dispatch_timing_occurrence_{0};
     static std::atomic<uint64_t> program_counter;
     // Programmable core type index -> KernelHandle -> Kernel
     std::vector<std::unordered_map<KernelHandle, std::shared_ptr<Kernel>>> kernels_;
@@ -783,6 +838,8 @@ private:
     std::vector<Semaphore> semaphores_;
 
     std::unordered_set<uint64_t> compiled_;
+    bool prepared_ = false;
+    std::unordered_map<ChipId, FirmwareDeployments> external_prepared_;
     bool local_circular_buffer_allocation_needed_{false};
     bool local_dataflow_buffer_allocation_needed_{false};
 

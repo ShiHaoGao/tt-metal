@@ -60,6 +60,7 @@ FreeListOpt::FreeListOpt(
     for (auto& free_blocks : free_blocks_segregated_by_size_) {
         free_blocks.reserve(initial_block_count);
     }
+    prepared_metadata_capacity_ = initial_block_count;
     allocated_block_table_.resize(n_alloc_table_buckets);
     for (auto& bucket : allocated_block_table_) {
         bucket.reserve(n_alloc_table_init_bucket_size);
@@ -158,21 +159,18 @@ std::optional<DeviceAddr> FreeListOpt::allocate(DeviceAddr size_bytes, bool bott
     TT_ASSERT(segregated_item_index < segregated_list->size(), "Segregated item index out of bounds");
     TT_ASSERT(
         block_is_allocated_[*target_block_index] == false, "Block we are trying allocate from is already allocated");
-    segregated_list->erase(segregated_list->begin() + static_cast<std::ptrdiff_t>(segregated_item_index));
-
-    // Allocate the block
-    size_t offset = 0;
-    if (!bottom_up) {
-        offset = block_size_[*target_block_index] - alloc_size;
-    }
-    size_t allocated_block_index = allocate_in_block(*target_block_index, alloc_size, offset);
-    DeviceAddr start_address = block_address_[allocated_block_index];
+    const size_t offset = bottom_up ? 0 : block_size_[*target_block_index] - alloc_size;
+    const DeviceAddr start_address = block_address_[*target_block_index] + offset;
     if (start_address + offset_bytes_ < address_limit) {
         TT_THROW(
             "Out of Memory: Cannot allocate at an address below {}. Allocation at {}",
             address_limit,
             start_address + offset_bytes_);
     }
+    // All throwing storage preparation precedes the first semantic mutation.
+    prepare_allocation(*target_block_index, alloc_size, offset);
+    segregated_list->erase(segregated_list->begin() + static_cast<std::ptrdiff_t>(segregated_item_index));
+    allocate_in_block(*target_block_index, alloc_size, offset);
     update_lowest_occupied_address(start_address);
     return start_address + offset_bytes_;
 }
@@ -197,6 +195,10 @@ std::optional<DeviceAddr> FreeListOpt::allocate_at_address(DeviceAddr absolute_s
         return std::nullopt;
     }
 
+    const size_t offset = start_address - block_address_[*target_block_index];
+    // Reserve before taking an iterator: preparing reclamation may grow bins.
+    prepare_allocation(*target_block_index, alloc_size, offset);
+
     // Find the relevant size segregated list
     size_t size_segregated_index = get_size_segregated_index(block_size_[*target_block_index]);
     std::vector<size_t>& segregated_list = free_blocks_segregated_by_size_[size_segregated_index];
@@ -213,11 +215,43 @@ std::optional<DeviceAddr> FreeListOpt::allocate_at_address(DeviceAddr absolute_s
         segregated_list.erase(it);
     }
 
-    size_t offset = start_address - block_address_[*target_block_index];
     // Allocated addresses cache is invalidated by allocate_in_block
     allocate_in_block(*target_block_index, alloc_size, offset);
     update_lowest_occupied_address(start_address);
     return absolute_start_address;
+}
+
+void FreeListOpt::prepare_metadata(size_t additional_blocks) {
+    const size_t new_slots =
+        additional_blocks > free_meta_block_indices_.size() ? additional_blocks - free_meta_block_indices_.size() : 0;
+    const size_t required = block_address_.size() + new_slots;
+    if (required <= prepared_metadata_capacity_) {
+        return;
+    }
+    const size_t capacity = std::max(required, prepared_metadata_capacity_ * 2);
+    // A partial reserve failure changes capacities only. The committed capacity
+    // watermark advances after every vector can represent all future releases.
+    block_address_.reserve(capacity);
+    block_size_.reserve(capacity);
+    block_prev_block_.reserve(capacity);
+    block_next_block_.reserve(capacity);
+    block_is_allocated_.reserve(capacity);
+    meta_block_is_allocated_.reserve(capacity);
+    free_meta_block_indices_.reserve(capacity);
+    for (auto& free_blocks : free_blocks_segregated_by_size_) {
+        free_blocks.reserve(capacity);
+    }
+    prepared_metadata_capacity_ = capacity;
+}
+
+void FreeListOpt::prepare_allocation(size_t block_index, DeviceAddr alloc_size, size_t offset) {
+    const size_t splits =
+        static_cast<size_t>(offset != 0) + static_cast<size_t>(offset + alloc_size != block_size_[block_index]);
+    prepare_metadata(splits);
+    auto& bucket = allocated_block_table_[hash_device_address(block_address_[block_index] + offset)];
+    if (bucket.size() == bucket.capacity()) {
+        bucket.reserve(std::max(bucket.size() + 1, bucket.capacity() * 2));
+    }
 }
 
 size_t FreeListOpt::allocate_in_block(size_t block_index, DeviceAddr alloc_size, size_t offset) {
@@ -621,6 +655,12 @@ void FreeListOpt::reset_size() {
     }
 
     TT_FATAL(!has_live_block || lowest_block_index.has_value(), "Lowest block not found during reset size");
+
+    // Restoring an allocated or empty bottom range needs one new metadata slot.
+    // Prepare before any links, free lists or aperture fields are changed.
+    if (!lowest_block_index.has_value() || block_is_allocated_[*lowest_block_index]) {
+        prepare_metadata(1);
+    }
 
     // There are 3 cases to consider:
     // 1. Every block was consumed by the shrink, which means there is nothing to grow back into and the

@@ -5,6 +5,7 @@ add_executable(
     ${MEM_BENCH_SOURCES}
     ${MEM_BENCH_HEADERS}
 )
+add_dependencies(mem_bench hw_toolchain)
 target_link_libraries(
     mem_bench
     PRIVATE

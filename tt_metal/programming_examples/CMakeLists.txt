@@ -32,9 +32,27 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/custom_sfpi_add)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/custom_sfpi_smoothstep)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/long_matmul)
 
+# A directly requested example target needs its JIT objects and linker scripts,
+# too; ordinary host SDK targets no longer build them as a side effect.
+function(add_example_jit_dependencies directory)
+    get_property(example_targets DIRECTORY "${directory}" PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(example_target IN LISTS example_targets)
+        get_target_property(example_type ${example_target} TYPE)
+        if(example_type STREQUAL "EXECUTABLE")
+            add_dependencies(${example_target} hw_toolchain)
+        endif()
+    endforeach()
+    get_property(example_directories DIRECTORY "${directory}" PROPERTY SUBDIRECTORIES)
+    foreach(example_directory IN LISTS example_directories)
+        add_example_jit_dependencies("${example_directory}")
+    endforeach()
+endfunction()
+add_example_jit_dependencies("${CMAKE_CURRENT_SOURCE_DIR}")
+
 add_custom_target(
     programming_examples
     DEPENDS
+        hw_toolchain
         profiler_examples
         ${PROGRAMMING_EXAMPLES_TEST_TARGETS}
 )

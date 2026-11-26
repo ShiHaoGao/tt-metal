@@ -4,6 +4,7 @@
 
 #include <tt-metalium/experimental/pinned_memory.hpp>
 #include "pinned_memory_impl.hpp"
+#include "common/memory_pin_impl.hpp"
 
 #include <stdexcept>
 #include <algorithm>
@@ -19,8 +20,8 @@
 #include "mesh_event_impl.hpp"
 #include <tt-metalium/distributed.hpp>
 #include "impl/context/metal_env_impl.hpp"
-#include <umd/device/chip_helpers/sysmem_manager.hpp>
-#include <umd/device/chip_helpers/sysmem_buffer.hpp>
+#include <tt-umd/chip_helpers/sysmem_manager.hpp>
+#include <tt-umd/chip_helpers/sysmem_buffer.hpp>
 #include "impl/dispatch/system_memory_manager.hpp"
 #include "llrt/tt_cluster.hpp"
 #include <distributed/mesh_device_impl.hpp>
@@ -43,10 +44,12 @@ PinnedMemoryImpl::PinnedMemoryImpl(
     const std::vector<IDevice*>& devices,
     void* host_buffer,
     size_t buffer_size,
+    std::shared_ptr<void> borrowed_backing,
     bool map_to_noc,
     PinnedMemoryDeviceAccess access) :
-    metal_env_(&metal_env), buffer_size_(buffer_size), map_to_noc_(map_to_noc), device_access_(access) {
-    initialize_from_devices(devices, host_buffer, buffer_size, map_to_noc, access);
+    metal_env_(&metal_env), borrowed_backing_(std::move(borrowed_backing)),
+    buffer_size_(buffer_size), map_to_noc_(map_to_noc), device_access_(access) {
+    initialize_from_devices(devices, host_buffer, buffer_size, borrowed_backing_, map_to_noc, access);
 }
 
 PinnedMemoryImpl::~PinnedMemoryImpl() {
@@ -56,6 +59,7 @@ PinnedMemoryImpl::~PinnedMemoryImpl() {
 
 PinnedMemoryImpl::PinnedMemoryImpl(PinnedMemoryImpl&& other) noexcept :
     metal_env_(std::exchange(other.metal_env_, nullptr)),
+    borrowed_backing_(std::move(other.borrowed_backing_)),
     buffer_size_(std::exchange(other.buffer_size_, 0)),
     map_to_noc_(std::exchange(other.map_to_noc_, false)),
     device_access_(std::exchange(other.device_access_, PinnedMemoryDeviceAccess::ReadWrite)),
@@ -73,6 +77,7 @@ PinnedMemoryImpl& PinnedMemoryImpl::operator=(PinnedMemoryImpl&& other) noexcept
         device_buffers_.clear();
 
         metal_env_ = std::exchange(other.metal_env_, nullptr);
+        borrowed_backing_ = std::move(other.borrowed_backing_);
         buffer_size_ = std::exchange(other.buffer_size_, 0);
         map_to_noc_ = std::exchange(other.map_to_noc_, false);
         device_access_ = std::exchange(other.device_access_, PinnedMemoryDeviceAccess::ReadWrite);
@@ -91,8 +96,13 @@ void PinnedMemoryImpl::initialize_from_devices(
     const std::vector<IDevice*>& devices,
     void* host_buffer,
     size_t buffer_size,
+    std::shared_ptr<void> borrowed_backing,
     bool map_to_noc,
     PinnedMemoryDeviceAccess access) {
+    if (!borrowed_backing) {
+        throw std::invalid_argument("PinnedMemory requires an owner for the borrowed host backing");
+    }
+
     if (devices.empty()) {
         throw std::invalid_argument("Cannot create PinnedMemory with empty device list");
     }
@@ -154,7 +164,8 @@ void PinnedMemoryImpl::initialize_from_devices(
 
     for (ChipId mmio_device_id : unique_mmio_devices) {
         auto buffer =
-            cluster.map_sysmem_buffer(mmio_device_id, aligned_host_ptr, mapped_size, map_to_noc, to_umd_access(access));
+            cluster.map_sysmem_buffer(
+                mmio_device_id, aligned_host_ptr, mapped_size, map_to_noc, to_umd_access(access), borrowed_backing);
 
         if (!buffer) {
             throw std::runtime_error("Failed to create SysmemBuffer for MMIO device " + std::to_string(mmio_device_id));
@@ -344,10 +355,11 @@ PinnedMemory::PinnedMemory(
     const std::vector<IDevice*>& devices,
     void* host_buffer,
     size_t buffer_size,
+    std::shared_ptr<void> borrowed_backing,
     bool map_to_noc,
     PinnedMemoryDeviceAccess access) :
     pImpl(std::make_unique<PinnedMemoryImpl>(
-        mesh_device.impl().metal_env(), devices, host_buffer, buffer_size, map_to_noc, access)) {}
+        mesh_device.impl().metal_env(), devices, host_buffer, buffer_size, std::move(borrowed_backing), map_to_noc, access)) {}
 
 PinnedMemory::~PinnedMemory() = default;
 
@@ -421,8 +433,13 @@ std::shared_ptr<PinnedMemory> PinnedMemory::Create(
     void* host_ptr = static_cast<void*>(bytes.data());
     size_t buffer_size = bytes.size();
 
-    auto pinned_memory = std::shared_ptr<PinnedMemory>(
-        new PinnedMemory(mesh_device, devices, host_ptr, buffer_size, map_to_noc, access));
+    auto pin = host_buffer.pin();
+    TT_FATAL(pin != nullptr, "PinnedMemory requires a retained host-memory owner before mapping");
+    // The detached backing lease must enter UMD before PIN. Registering only after a buffer
+    // returns cannot protect a post-PIN construction failure or a partial multi-device map.
+    auto borrowed_backing = pin.impl().share_backing();
+    auto pinned_memory = std::shared_ptr<PinnedMemory>(new PinnedMemory(
+        mesh_device, devices, host_ptr, buffer_size, std::move(borrowed_backing), map_to_noc, access));
     HostBufferSetPinnedMemory(host_buffer, pinned_memory);
     return pinned_memory;
 }

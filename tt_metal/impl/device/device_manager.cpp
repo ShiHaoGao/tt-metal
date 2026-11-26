@@ -4,6 +4,7 @@
 
 #include "device_manager.hpp"
 
+#include <algorithm>
 #include <numa.h>
 #include <pthread.h>
 #include <tracy/Tracy.hpp>
@@ -192,8 +193,20 @@ void DeviceManager::initialize(
     bool init_profiler,
     bool initialize_fabric_and_dispatch_fw,
     const std::shared_ptr<ContextDescriptor>& descriptor) {
+    ctx_.validate_worker_stream_state_access();
     ZoneScoped;
     log_debug(tt::LogMetal, "DeviceManager initialize");
+
+    TT_FATAL(
+        !firmware_generation_ || (firmware_generation_->phase != FirmwarePhase::Failed &&
+                                  firmware_generation_->phase != FirmwarePhase::Retiring),
+        "Cannot reopen a failed or retiring firmware generation");
+    if (!firmware_generation_ || firmware_generation_->phase == FirmwarePhase::Retired) {
+        validate_mesh_host_retirement();
+        TT_FATAL(get_all_active_devices_impl().empty(), "Close all original physical devices before reopening");
+        TT_FATAL(initializers_.empty() && init_done_.empty(), "Retired firmware retained initializer authority");
+        firmware_generation_ = std::make_shared<FirmwareGeneration>();
+    }
 
     descriptor_ = descriptor;
     num_hw_cqs_ = descriptor_->num_cqs();
@@ -350,6 +363,10 @@ void DeviceManager::activate_device(ChipId id) {
             TT_THROW("Cannot re-initialize device {}, must first call close()", id);
         }
     }
+    TT_FATAL(
+        firmware_generation_ && firmware_generation_->phase == FirmwarePhase::Live,
+        "Physical activation requires a live firmware generation");
+    firmware_generation_->devices.insert_or_assign(device, device->generation_handle().generation);
 }
 
 bool DeviceManager::is_device_active(ChipId id) const {
@@ -447,6 +464,10 @@ void DeviceManager::add_devices_to_pool(const std::vector<ChipId>& device_ids) {
 }
 
 void DeviceManager::initialize_profiler() {
+    ctx_.validate_worker_stream_state_access();
+    TT_FATAL(
+        firmware_generation_ && firmware_generation_->phase == FirmwarePhase::Live,
+        "Firmware initialization requires the current live physical generation");
     auto active_devices = this->get_all_active_devices_impl();
     initializers_[ProfilerInitializer::key] =
         std::make_unique<ProfilerInitializer>(descriptor_, skip_remote_devices_, ctx_.profiler_state_manager().get());
@@ -456,6 +477,10 @@ void DeviceManager::initialize_profiler() {
 }
 
 void DeviceManager::initialize_fabric_and_dispatch_fw() {
+    ctx_.validate_worker_stream_state_access();
+    TT_FATAL(
+        firmware_generation_ && firmware_generation_->phase == FirmwarePhase::Live,
+        "Firmware initialization requires the current live physical generation");
     if (using_fast_dispatch_ && env_impl_.get_cluster().is_galaxy_cluster()) {
         log_info(
             tt::LogMetal, "Initializing Fabric and Dispatch Firmware for Galaxy cluster (this may take a few minutes)");
@@ -478,11 +503,22 @@ void DeviceManager::initialize_fabric_and_dispatch_fw() {
 }
 
 void DeviceManager::reset_dispatch_topology() {
+    ctx_.validate_worker_stream_state_access();
+    TT_FATAL(
+        !firmware_generation_ || (firmware_generation_->phase != FirmwarePhase::Failed &&
+                                  firmware_generation_->phase != FirmwarePhase::Retiring),
+        "Cannot reset topology through failed or retiring firmware");
     initializers_.erase(DispatchKernelInitializer::key);
-    init_done_.insert(DispatchKernelInitializer::key);
+    // Topology removal is not successful firmware initialization. In
+    // particular, context teardown must not recreate an already retired key.
+    init_done_.erase(DispatchKernelInitializer::key);
 }
 
 void DeviceManager::initialize_dispatch_firmware(bool force_recreate_topology) {
+    ctx_.validate_worker_stream_state_access();
+    TT_FATAL(
+        firmware_generation_ && firmware_generation_->phase == FirmwarePhase::Live,
+        "Firmware initialization requires the current live physical generation");
     // This function is used by DispatchContext for manual FD setup.
     // It will re initialize the dispatch firmware on the active devices after it was manually disabled
     auto active_devices = this->get_all_active_devices_impl();
@@ -646,6 +682,7 @@ void DeviceManager::clear_rt_profiler_device_init_complete(ChipId chip_id) {
 }
 
 bool DeviceManager::close_device(ChipId device_id) {
+    ctx_.validate_worker_stream_state_access();
     // Sync and close one device
     // Currently can only call this on mmio chips, once we split dispatch kernel shutdown
     // from device close, we can call this on remote devices too
@@ -662,7 +699,208 @@ bool DeviceManager::close_device(ChipId device_id) {
     return this->close_devices(devices_to_close);
 }
 
-bool DeviceManager::close_devices(const std::vector<IDevice*>& devices, bool /*skip_synchronize*/) {
+void DeviceManager::prepare_physical_initialization(const Device& device) {
+    if (get_device(device.id()) != &device) {
+        return;
+    }
+    TT_FATAL(!device.is_initialized(), "Cannot initialize an already live managed physical device");
+    TT_FATAL(
+        !firmware_generation_ || (firmware_generation_->phase != FirmwarePhase::Failed &&
+                                  firmware_generation_->phase != FirmwarePhase::Retiring),
+        "Cannot initialize physical resources through failed or retiring firmware");
+    if (!firmware_generation_ || firmware_generation_->phase == FirmwarePhase::Retired) {
+        validate_mesh_host_retirement();
+        TT_FATAL(get_all_active_devices_impl().empty(), "Close all original physical devices before reopening");
+        TT_FATAL(initializers_.empty() && init_done_.empty(), "Retired firmware retained initializer authority");
+        firmware_generation_ = std::make_shared<FirmwareGeneration>();
+    }
+}
+
+void DeviceManager::register_physical_generation(Device& device) {
+    // Constructor initialization precedes ownership by the pool; activate_device
+    // registers that first generation after inserting the original object.
+    if (get_device(device.id()) != &device) {
+        return;
+    }
+    TT_FATAL(
+        firmware_generation_ && firmware_generation_->phase == FirmwarePhase::Live,
+        "Physical registration requires a live firmware generation");
+    firmware_generation_->devices.insert_or_assign(&device, device.generation_handle().generation);
+}
+
+bool DeviceManager::owns_generation(const PhysicalDeviceHandle& handle) const {
+    if (!handle.device || !handle.generation || get_device(handle.device->id()) != handle.device) {
+        return false;
+    }
+    return handle.device->generation_handle().generation == handle.generation;
+}
+
+void DeviceManager::validate_mesh_host_retirement() const {
+    if (!firmware_generation_) {
+        return;
+    }
+    for (const auto& owner : firmware_generation_->host_owners) {
+        TT_FATAL(owner.expired(), "Retire original mesh Host resources before reopening physical devices");
+    }
+}
+
+void DeviceManager::validate_physical_reopen() const {
+    TT_FATAL(
+        !firmware_generation_ || (firmware_generation_->phase != FirmwarePhase::Failed &&
+                                  firmware_generation_->phase != FirmwarePhase::Retiring),
+        "Cannot reopen a failed or retiring firmware generation");
+    if (firmware_generation_ && firmware_generation_->phase == FirmwarePhase::Retired) {
+        validate_mesh_host_retirement();
+    }
+}
+
+std::shared_ptr<MeshHostResources> DeviceManager::retain_mesh_host_resources(
+    const std::vector<PhysicalDeviceHandle>& devices) {
+    ctx_.validate_worker_stream_state_access();
+    const std::lock_guard<std::mutex> lock(lock_);
+    TT_FATAL(
+        firmware_generation_ && firmware_generation_->phase == FirmwarePhase::Live,
+        "Mesh Host resources require the current live firmware generation");
+    for (const auto& handle : devices) {
+        const auto member = firmware_generation_->devices.find(handle.device);
+        TT_FATAL(
+            owns_generation(handle) && member != firmware_generation_->devices.end() &&
+                member->second == handle.generation,
+            "Mesh Host resources require original managed physical devices");
+    }
+    auto owner = std::make_shared<MeshHostResources>();
+    firmware_generation_->host_owners.emplace_back(owner);
+    return owner;
+}
+
+std::shared_ptr<const MeshDeviceUse> DeviceManager::acquire_mesh_device_use(
+    const std::shared_ptr<MeshHostResources>& owner, const std::vector<PhysicalDeviceHandle>& devices) {
+    ctx_.validate_worker_stream_state_access();
+    // Serialize admission with retirement's Live -> Retiring transition.
+    const std::lock_guard<std::mutex> lock(lock_);
+    TT_FATAL(owner && !devices.empty(), "Device use requires an original mesh Host owner and physical devices");
+    TT_FATAL(
+        firmware_generation_ && firmware_generation_->phase == FirmwarePhase::Live,
+        "Device use requires live original firmware");
+    TT_FATAL(
+        std::any_of(firmware_generation_->host_owners.begin(), firmware_generation_->host_owners.end(),
+                    [&owner](const auto& retained) { return retained.lock() == owner; }),
+        "Device use Host owner belongs to another firmware generation");
+    for (const auto& handle : devices) {
+        const auto member = firmware_generation_->devices.find(handle.device);
+        TT_FATAL(
+            owns_generation(handle) && member != firmware_generation_->devices.end() &&
+                member->second == handle.generation && handle.device->is_initialized(),
+            "Device use requires each original live physical generation");
+    }
+    return std::shared_ptr<const MeshDeviceUse>(new MeshDeviceUse(owner));
+}
+
+void DeviceManager::fail_device_generation(const PhysicalDeviceHandle& handle) {
+    ctx_.validate_worker_stream_state_access();
+    const std::lock_guard<std::mutex> lock(lock_);
+    if (!owns_generation(handle) || !firmware_generation_) {
+        return;
+    }
+    const auto member = firmware_generation_->devices.find(handle.device);
+    if (member != firmware_generation_->devices.end() && member->second == handle.generation) {
+        firmware_generation_->phase = FirmwarePhase::Failed;
+    }
+}
+
+void DeviceManager::retire_firmware(const PhysicalDeviceHandle& handle) {
+    ctx_.validate_worker_stream_state_access();
+    std::unique_lock<std::mutex> lifecycle_lock(lock_);
+    // Direct unmanaged Devices own no manager firmware. Stale handles have no
+    // authority over a reopened managed object, even if its raw pointer matches.
+    if (!owns_generation(handle) || !firmware_generation_) {
+        return;
+    }
+    const auto member = firmware_generation_->devices.find(handle.device);
+    if (member == firmware_generation_->devices.end() || member->second != handle.generation) {
+        return;
+    }
+    auto& generation = *firmware_generation_;
+    if (generation.phase == FirmwarePhase::Retired) {
+        return;
+    }
+    TT_FATAL(generation.phase == FirmwarePhase::Live, "Firmware retirement is already active or failed");
+    for (const auto& [device, original] : generation.devices) {
+        TT_FATAL(
+            owns_generation({device, original}) && device->is_initialized(),
+            "Original physical resources must remain live until firmware retirement");
+    }
+    for (const auto& weak_owner : generation.host_owners) {
+        if (const auto owner = weak_owner.lock()) {
+            TT_FATAL(
+                !owner->requires_device(),
+                "Close the original mesh's device-dependent Host owners before physical retirement");
+        }
+    }
+    generation.phase = FirmwarePhase::Retiring;
+    // Initializer teardown may take the manager lock; new uses now reject Retiring.
+    lifecycle_lock.unlock();
+    try {
+        // Teardown in reverse initialization order.  Dispatch/Fabric/Profiler are
+        // conditional because ScopedDevices is created with
+        // initialize_fabric_and_dispatch_fw=false and the actual init happens later
+        // in create_unit_meshes.  If an exception interrupts that second phase,
+        // cleanup must still succeed for the components that *were* initialized.
+        if (init_done_.contains(DispatchKernelInitializer::key)) {
+            initializers_.at(DispatchKernelInitializer::key)->teardown(init_done_);
+        }
+
+        if (init_done_.contains(FabricFirmwareInitializer::key)) {
+            initializers_.at(FabricFirmwareInitializer::key)->teardown(init_done_);
+        }
+
+        if (init_done_.contains(ProfilerInitializer::key)) {
+            initializers_.at(ProfilerInitializer::key)->teardown(init_done_);
+        }
+
+        if (init_done_.contains(CommandQueueInitializer::key)) {
+            initializers_.at(CommandQueueInitializer::key)->teardown(init_done_);
+        }
+
+        TT_FATAL(
+            init_done_.empty(), "All firmware initializers must remove themselves from init_done_ during teardown");
+
+        if (initializers_.contains(DispatchKernelInitializer::key)) {
+            initializers_[DispatchKernelInitializer::key]->post_teardown();
+        }
+        if (initializers_.contains(FabricFirmwareInitializer::key)) {
+            initializers_[FabricFirmwareInitializer::key]->post_teardown();
+        }
+        if (initializers_.contains(ProfilerInitializer::key)) {
+            initializers_[ProfilerInitializer::key]->post_teardown();
+        }
+        if (initializers_.contains(CommandQueueInitializer::key)) {
+            initializers_[CommandQueueInitializer::key]->post_teardown();
+        }
+        // No original post-teardown object may survive into the next group.
+        initializers_.clear();
+        const std::lock_guard<std::mutex> lock(lock_);
+        generation.phase = FirmwarePhase::Retired;
+    } catch (...) {
+        const std::lock_guard<std::mutex> lock(lock_);
+        generation.phase = FirmwarePhase::Failed;
+        throw;
+    }
+}
+
+bool DeviceManager::close_devices(const std::vector<IDevice*>& devices, bool skip_synchronize) {
+    std::vector<PhysicalDeviceHandle> generations;
+    generations.reserve(devices.size());
+    for (auto* device : devices) {
+        auto* physical = dynamic_cast<Device*>(device);
+        TT_FATAL(physical && get_device(physical->id()) == physical, "Cannot close an unmanaged physical device");
+        generations.push_back(physical->generation_handle());
+    }
+    return close_devices(generations, skip_synchronize);
+}
+
+bool DeviceManager::close_devices(const std::vector<PhysicalDeviceHandle>& devices, bool /*skip_synchronize*/) {
+    ctx_.validate_worker_stream_state_access();
     ZoneScoped;
 
     // Ordered, because we need to shutdown tunnels from the farthest to the closest.
@@ -671,8 +909,18 @@ bool DeviceManager::close_devices(const std::vector<IDevice*>& devices, bool /*s
     // Loop over all devices and add remote devices to devices_to_close
     // For Galaxy if an mmio device's tunnels are being closed, close the mmio device as well
     std::unordered_set<ChipId> mmio_devices_to_close;
-    for (const auto& dev : devices) {
-        const auto& mmio_device_id = env_impl_.get_cluster().get_associated_mmio_device(dev->id());
+    for (const auto& handle : devices) {
+        if (!owns_generation(handle) || !firmware_generation_) {
+            continue;
+        }
+        const auto member = firmware_generation_->devices.find(handle.device);
+        // An old closed chip can keep its own token while a different subset
+        // reopens. It still cannot retire that subset's tunnels/MMIO device.
+        if (member == firmware_generation_->devices.end() || member->second != handle.generation) {
+            continue;
+        }
+        retire_firmware(handle);
+        const auto& mmio_device_id = env_impl_.get_cluster().get_associated_mmio_device(handle.device->id());
         if (mmio_devices_to_close.contains(mmio_device_id)) {
             continue;
         }
@@ -690,53 +938,27 @@ bool DeviceManager::close_devices(const std::vector<IDevice*>& devices, bool /*s
         mmio_devices_to_close.insert(mmio_device_id);
     }
 
-    // Teardown in reverse initialization order.  Dispatch/Fabric/Profiler are
-    // conditional because ScopedDevices is created with
-    // initialize_fabric_and_dispatch_fw=false and the actual init happens later
-    // in create_unit_meshes.  If an exception interrupts that second phase,
-    // cleanup must still succeed for the components that *were* initialized.
-    if (init_done_.contains(DispatchKernelInitializer::key)) {
-        initializers_[DispatchKernelInitializer::key]->teardown(init_done_);
-    }
-
-    if (init_done_.contains(FabricFirmwareInitializer::key)) {
-        initializers_[FabricFirmwareInitializer::key]->teardown(init_done_);
-    }
-
-    if (init_done_.contains(ProfilerInitializer::key)) {
-        initializers_[ProfilerInitializer::key]->teardown(init_done_);
-    }
-
-    if (init_done_.contains(CommandQueueInitializer::key)) {
-        initializers_[CommandQueueInitializer::key]->teardown(init_done_);
-    }
-
-    TT_FATAL(init_done_.empty(), "All firmware initializers must remove themselves from init_done_ during teardown");
-
-    if (initializers_.contains(DispatchKernelInitializer::key)) {
-        initializers_[DispatchKernelInitializer::key]->post_teardown();
-    }
-    if (initializers_.contains(FabricFirmwareInitializer::key)) {
-        initializers_[FabricFirmwareInitializer::key]->post_teardown();
-    }
-    if (initializers_.contains(ProfilerInitializer::key)) {
-        initializers_[ProfilerInitializer::key]->post_teardown();
-    }
-    if (initializers_.contains(CommandQueueInitializer::key)) {
-        initializers_[CommandQueueInitializer::key]->post_teardown();
-    }
-
     bool pass = true;
     for (const auto& dev_id : devices_to_close) {
         clear_rt_profiler_device_init_complete(dev_id);
-        auto* dev = this->get_active_device(dev_id);
-        pass &= dev->close();
+        auto* dev = this->get_device(dev_id);
+        if (dev && dev->is_initialized()) {
+            pass &= dev->close();
+        }
     }
 
     return pass;
 }
 
 DeviceManager::~DeviceManager() {
+    // unique_ptr::reset may already have detached this manager from its
+    // context, so Device::close cannot be the destructor's retirement entry.
+    for (const auto& dev : devices_) {
+        if (dev && dev->is_initialized()) {
+            retire_firmware(dev->generation_handle());
+            break;
+        }
+    }
     for (const auto& dev : this->devices_) {
         if (dev != nullptr and dev->is_initialized()) {
             clear_rt_profiler_device_init_complete(dev->id());
@@ -747,9 +969,7 @@ DeviceManager::~DeviceManager() {
         }
     }
     this->devices_.clear();
-    init_done_.clear();
-    TT_FATAL(init_done_.empty(), "All firmware initializers must remove themselves from init_done_ during teardown");
-    initializers_.clear();
+    TT_FATAL(init_done_.empty() && initializers_.empty(), "Firmware authority survived manager retirement");
     descriptor_.reset();
 }
 }  // namespace tt_metal

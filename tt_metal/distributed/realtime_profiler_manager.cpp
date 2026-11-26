@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -30,6 +31,7 @@
 #include <tt-logger/tt-logger.hpp>
 
 #include <tt-metalium/distributed.hpp>
+#include <tt-metalium/experimental/context/metal_env.hpp>
 #include <tt-metalium/experimental/sockets/d2h_socket.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
 #include <tt-metalium/mesh_buffer.hpp>
@@ -55,6 +57,7 @@
 #include "llrt/hal.hpp"
 #include "program/program_impl.hpp"
 #include "program/slow_dispatch.hpp"
+#include "hostdevcommon/dispatch_timing.hpp"
 #include "tracy/Tracy.hpp"
 #include "tt_metal/impl/dispatch/data_collection.hpp"
 #include "tt_metal/impl/dispatch/data_collector.hpp"
@@ -125,14 +128,25 @@ struct RealtimeProfilerEligibility {
 
 // Consolidated eligibility check; logs the disable reason. Evaluates against the device's owning context_id (not bare
 // instance()) so a mock device isn't falsely enabled via the silicon DEFAULT_CONTEXT_ID fallback (#38445/#39849).
-// Checks: not mock/emulated, MMIO-capable, IOMMU if 64-bit PCIe, fabric tensix datamover off, a tensix reserved and
-// in-grid, kernels not nullified, L1 bank fits the layout.
+// Checks: source deployment, not mock/emulated, MMIO-capable, IOMMU if 64-bit PCIe, fabric tensix datamover off,
+// a tensix reserved and in-grid, kernels not nullified, L1 bank fits the layout.
 RealtimeProfilerEligibility evaluate_realtime_profiler_eligibility(IDevice* device, ContextId context_id) {
     auto device_id = device->id();
     auto& metal = MetalContext::instance(context_id);
     const auto& hal = metal.hal();
     const auto& cluster = metal.get_cluster();
     auto& dispatch_core_manager = metal.get_dispatch_core_manager();
+
+    // This optional overlay creates source kernels. A published deployment has
+    // no JIT environment and does not publish these kernels; its resident
+    // Program profiler remains governed by the selected deployment contract.
+    if (metal.get_env().get_descriptor().published_deployment()) {
+        log_debug(
+            tt::LogMetal,
+            "Real-time profiler disabled on device {}: its source kernels are not part of the published deployment.",
+            device_id);
+        return {};
+    }
 
     // The two profilers have separate data paths (this one reads dispatch_s timestamps through a reserved tensix),
     // but running them together produced ~1800 "zone with end < start" real-time records per ResNet run; until that
@@ -388,6 +402,15 @@ void RealtimeProfilerManager::report_dispatch_stall(
         dev_state.chip_id, stall_end_timestamp, stall_cycles, dev_state.sync_frequency);
 }
 
+std::optional<CoreCoord> RealtimeProfilerManager::dispatch_timing_producer_core(uint32_t chip_id) const {
+    for (const auto& dev_state : devices_) {
+        if (dev_state.chip_id == chip_id && dev_state.dispatch_timing_available) {
+            return dev_state.dispatch_timing_core;
+        }
+    }
+    return std::nullopt;
+}
+
 void RealtimeProfilerManager::publish_pages(
     DeviceState& dev_state,
     const uint32_t* page_buf,
@@ -406,6 +429,23 @@ void RealtimeProfilerManager::publish_pages(
         const uint32_t* rp = page_buf + page * kPageWords;
         if (rp[3] == REALTIME_PROFILER_DISPATCH_STALL_MARKER_ID) {
             report_dispatch_stall(dev_state, (static_cast<uint64_t>(rp[0]) << 32) | rp[1], rp[2]);
+            continue;
+        }
+        if (rp[3] == tt::dispatch_timing::marker) {
+            realtime_profiler_dispatch_timing_t wire{};
+            std::memcpy(&wire, rp, sizeof(wire));
+            const auto decoded = tt::dispatch_timing::decode(wire);
+            tt::ProgramRealtimeRecord record{
+                decoded.runtime_id, chip_id, decoded.start, decoded.end, 0.0, {}};
+            record.boundary = tt::tt_metal::experimental::ProgramRealtimeBoundary::DispatchGoToCompletion;
+            record.status = decoded.valid ? tt::tt_metal::experimental::ProgramRealtimeStatus::Complete
+                                          : tt::tt_metal::experimental::ProgramRealtimeStatus::Invalid;
+            record.occurrence_id = decoded.occurrence_id;
+            record.dispatch_core_x = dev_state.dispatch_timing_core.x;
+            record.dispatch_core_y = dev_state.dispatch_timing_core.y;
+            record.producer_dropped = decoded.dropped;
+            std::copy_n(rp, record.raw_words.size(), record.raw_words.begin());
+            records.push_back(std::move(record));
             continue;
         }
         if (!is_record(rp)) {
@@ -727,6 +767,8 @@ void RealtimeProfilerManager::initialize_devices(const std::shared_ptr<MeshDevic
                     CoreCoord(dispatch_s_cxy.x, dispatch_s_cxy.y), CoreType::WORKER);
                 dispatch_core_noc_x = dispatch_s_virtual.x;
                 dispatch_core_noc_y = dispatch_s_virtual.y;
+                dev_state.dispatch_timing_core = dispatch_s_virtual;
+                dev_state.dispatch_timing_available = true;
             }
 
             DataMovementConfig brisc_config;
@@ -736,6 +778,15 @@ void RealtimeProfilerManager::initialize_devices(const std::shared_ptr<MeshDevic
             brisc_config.defines["DISPATCH_CORE_NOC_Y"] = std::to_string(dispatch_core_noc_y);
             brisc_config.defines["DISPATCH_RECORDS_ADDR"] = std::to_string(dispatch_records_addr);
             brisc_config.defines["DISPATCH_RECORD_RD_IDX_ADDR"] = std::to_string(dispatch_record_rd_idx_addr);
+            brisc_config.defines["DISPATCH_TIMING_COMPLETED_ADDR"] = std::to_string(
+                realtime_profiler_base_addr + factory.offset_of<realtime_profiler_msgs::realtime_profiler_msg_t>(
+                    realtime_profiler_msgs::realtime_profiler_msg_t::Field::dispatch_timing_completed));
+            brisc_config.defines["DISPATCH_TIMING_CONSUMED_ADDR"] = std::to_string(
+                realtime_profiler_base_addr + factory.offset_of<realtime_profiler_msgs::realtime_profiler_msg_t>(
+                    realtime_profiler_msgs::realtime_profiler_msg_t::Field::dispatch_timing_consumed));
+            brisc_config.defines["DISPATCH_TIMING_RECORDS_ADDR"] = std::to_string(
+                realtime_profiler_base_addr + factory.offset_of<realtime_profiler_msgs::realtime_profiler_msg_t>(
+                    realtime_profiler_msgs::realtime_profiler_msg_t::Field::dispatch_timing_records));
             brisc_config.defines["RING_BUFFER_ADDR"] = std::to_string(ring_buffer_addr);
             brisc_config.defines["REALTIME_PROFILER_MSG_ADDR"] = std::to_string(realtime_profiler_base_addr);
             CreateKernel(
@@ -753,6 +804,8 @@ void RealtimeProfilerManager::initialize_devices(const std::shared_ptr<MeshDevic
             CreateKernel(
                 realtime_profiler_program, realtime_profiler_push_kernel_path, realtime_profiler_core, ncrisc_config);
 
+            realtime_profiler_program.impl().bind_realtime_profiler_client(
+                MetalContext::instance(context_id_), device_id);
             realtime_profiler_program.impl().compile(device, /*force_slow_dispatch=*/true);
             ::tt::tt_metal::slow_dispatch::WriteRuntimeArgsToDevice(
                 *device, realtime_profiler_program, /*force_slow_dispatch=*/true);
@@ -1172,20 +1225,33 @@ void RealtimeProfilerManager::run_consumer(Consumer& consumer) {
     };
 
     while (true) {
-        // stop_consumer sets the stop mode then wakes, so waiting on a token sampled only inside wait() could miss that
-        // wake and hang
+        // Sample before testing the stop condition so its wake cannot be lost.
         const auto token = consumer.reader.wait_token();
-        std::span<tt::ProgramRealtimeRecord> batch = consumer.reader.read_batch(records);
-        const uint64_t dropped_total = consumer.reader.dropped();
-        const ConsumerStopMode stop_mode = consumer.stop_mode.load(std::memory_order_acquire);
-        if (stop_mode == ConsumerStopMode::StopWithoutDrain) {
+        std::span<tt::ProgramRealtimeRecord> batch;
+        uint64_t dropped_total;
+        bool prefix_complete = false;
+        {
+            std::lock_guard lock(consumer.read_mutex);
+            if (consumer.stop_mode == tt::RealtimeProfilerCallbackStopMode::Abort) {
+                break;
+            }
+            if (consumer.stop_prefix) {
+                batch = consumer.reader.read_batch(records, *consumer.stop_prefix);
+                prefix_complete = consumer.reader.reached(*consumer.stop_prefix);
+            } else {
+                batch = consumer.reader.read_batch(records);
+            }
+            dropped_total = consumer.reader.dropped();
+        }
+        // Deliver an already-read batch even if unregister raced with the read.
+        // Loss-only delivery retains prefix loss after every queued row was lapped.
+        if (!batch.empty() || dropped_total != reported_dropped) {
+            deliver_batch(batch, dropped_total);
+        }
+        if (prefix_complete) {
             break;
         }
-        if (!batch.empty()) {
-            deliver_batch(batch, dropped_total);
-        } else if (stop_mode == ConsumerStopMode::DrainThenStop) {
-            break;
-        } else {
+        if (batch.empty()) {
             TTZoneScopedDN(RT_PROFILER, "Wait");
             consumer.reader.wait(token);
         }
@@ -1193,8 +1259,16 @@ void RealtimeProfilerManager::run_consumer(Consumer& consumer) {
     consumer.dropped = consumer.reader.dropped();
 }
 
-void RealtimeProfilerManager::stop_consumer(Consumer& consumer, ConsumerStopMode stop_mode) {
-    consumer.stop_mode.store(stop_mode, std::memory_order_release);
+void RealtimeProfilerManager::stop_consumer(Consumer& consumer, tt::RealtimeProfilerCallbackStopMode stop_mode) {
+    {
+        // Serialize the snapshot with reads: every already-read batch is inside
+        // this boundary, and subsequent reads cannot enter a later publication.
+        std::lock_guard lock(consumer.read_mutex);
+        consumer.stop_mode = stop_mode;
+        if (stop_mode == tt::RealtimeProfilerCallbackStopMode::DrainPublishedPrefix) {
+            consumer.stop_prefix = consumer.reader.published_prefix();
+        }
+    }
     ring_->writer().wake_readers();
     if (consumer.thread.joinable()) {
         consumer.thread.join();
@@ -1204,17 +1278,24 @@ void RealtimeProfilerManager::stop_consumer(Consumer& consumer, ConsumerStopMode
 void RealtimeProfilerManager::on_callback_registered(
     tt::ProgramRealtimeProfilerCallbackHandle handle, const tt::ProgramRealtimeProfilerCallback& callback) {
     auto consumer = std::make_unique<Consumer>(ring_->make_reader(), callback, handle);
-    Consumer* raw = consumer.get();
     std::lock_guard<std::mutex> lock(consumers_mutex_);
     const auto caller = std::this_thread::get_id();
     const bool from_callback_thread =
         std::ranges::any_of(consumers_, [caller](const auto& kv) { return kv.second->thread.get_id() == caller; });
     TT_FATAL(!from_callback_thread, "A real-time profiler callback must not register callbacks");
-    consumers_.emplace(handle, std::move(consumer));
-    raw->thread = std::thread([this, raw]() { run_consumer(*raw); });
+    auto [position, inserted] = consumers_.emplace(handle, std::move(consumer));
+    TT_FATAL(inserted, "A real-time profiler callback handle must be unique");
+    Consumer* raw = position->second.get();
+    try {
+        raw->thread = std::thread([this, raw]() { run_consumer(*raw); });
+    } catch (...) {
+        consumers_.erase(position);
+        throw;
+    }
 }
 
-void RealtimeProfilerManager::on_callback_unregistered(tt::ProgramRealtimeProfilerCallbackHandle handle) {
+void RealtimeProfilerManager::on_callback_unregistered(
+    tt::ProgramRealtimeProfilerCallbackHandle handle, tt::RealtimeProfilerCallbackStopMode mode) {
     std::unique_ptr<Consumer> consumer;
     {
         std::lock_guard<std::mutex> lock(consumers_mutex_);
@@ -1229,7 +1310,7 @@ void RealtimeProfilerManager::on_callback_unregistered(tt::ProgramRealtimeProfil
         consumer = std::move(it->second);
         consumers_.erase(it);
     }
-    stop_consumer(*consumer, ConsumerStopMode::StopWithoutDrain);
+    stop_consumer(*consumer, mode);
     const uint64_t dropped = consumer->dropped;
     if (dropped > 0) {
         log_warning(tt::LogMetal, "[Real-time profiler] Callback {} dropped {} record(s)", handle, dropped);
@@ -1378,7 +1459,7 @@ void RealtimeProfilerManager::shutdown() {
     {
         std::lock_guard<std::mutex> lock(consumers_mutex_);
         for (auto& [handle, consumer] : consumers_) {
-            stop_consumer(*consumer, ConsumerStopMode::DrainThenStop);
+            stop_consumer(*consumer, tt::RealtimeProfilerCallbackStopMode::DrainPublishedPrefix);
         }
         consumers_.clear();
     }

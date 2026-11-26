@@ -34,6 +34,7 @@
 #include "tt_metal/impl/program/dispatch.hpp"
 #include "tt_metal/impl/program/program_command_sequence.hpp"
 #include "tt_metal/impl/program/program_impl.hpp"
+#include "tt_metal/impl/program/program_execution.hpp"
 #include "tt_metal/impl/trace/dispatch.hpp"
 #include "tt_metal/impl/trace/trace_node.hpp"
 #include <internal/service/service_core_manager.hpp>
@@ -239,6 +240,7 @@ private:
     std::vector<std::shared_ptr<MeshBuffer>> retained_binary_buffers;
     uint8_t bound_cq_id = 0;
     SubDeviceManagerId sub_device_manager_id;
+    std::vector<std::shared_ptr<const ::tt::tt_metal::detail::ProgramExecution::DispatchFootprint>> niu_footprints;
     bool valid = true;
 };
 
@@ -255,6 +257,9 @@ CommandList::Impl::Impl(
     retained_binary_buffers(std::move(retained_binary_buffers)),
     bound_cq_id(cq_id),
     sub_device_manager_id(sub_device_manager_id) {
+    auto admission = ::tt::tt_metal::detail::ProgramExecution::reserve_dispatch(
+        mesh_device, this->descriptor.sub_device_ids());
+    niu_footprints.push_back(admission->snapshot(this->descriptor.sub_device_ids()));
     mesh_device.impl().register_command_list();
 }
 
@@ -302,6 +307,7 @@ void CommandList::Impl::replay(bool blocking) const {
             descriptor.sub_device_ids(),
             *command_buffer,
             sub_device_manager_id,
+            niu_footprints,
             blocking);
 }
 

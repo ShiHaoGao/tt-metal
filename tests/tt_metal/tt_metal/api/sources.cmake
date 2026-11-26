@@ -6,6 +6,12 @@ set(UNIT_TESTS_API_SOURCES
     allocator/test_l1_banking_allocator.cpp
     allocator/test_overlapped_bank_manager.cpp
     allocator/test_per_core_bank_manager.cpp
+    allocator/test_common_core_allocation.cpp
+    allocator/test_common_core_allocation_policy.cpp
+    allocator/test_common_subdevice_allocation.cpp
+    allocator/test_common_subdevice_lifetime.cpp
+    allocator/test_common_subdevice_generation.cpp
+    allocator/test_common_subdevice_small_page_extent.cpp
     circular_buffer/test_CircularBuffer_allocation.cpp
     circular_buffer/test_CircularBuffer_creation.cpp
     circular_buffer/test_CircularBuffer_non_blocking.cpp
@@ -38,6 +44,8 @@ set(UNIT_TESTS_API_SOURCES
     test_filesystem_utils.cpp
     test_simulator_target_devices.cpp
     test_tt_memory.cpp
+    test_worker_stream_state_image.cpp
+    ../firmware/test_worker_stream_state_program.cpp
     test_graph_tracking.cpp
     test_cb_statistics.cpp
     test_buffer_region.cpp
@@ -62,6 +70,7 @@ set(UNIT_TESTS_API_SOURCES
     test_memory_pin.cpp
     test_noc.cpp
     test_pinned_memory.cpp
+    test_profiler_allocation.cpp
     test_blaze_named_args_hashing.cpp
     test_blaze_named_runtime_args.cpp
     test_runtime_args.cpp

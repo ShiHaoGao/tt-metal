@@ -1,4 +1,14 @@
 set(IMPL_SRC
+    ${CMAKE_CURRENT_SOURCE_DIR}/experimental/published_deployment/configuration.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/experimental/published_deployment/archive.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/experimental/published_deployment/dispatch_plan.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/experimental/published_deployment/dispatch_kernel.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/experimental/published_deployment/dispatch_program_plan.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/experimental/published_deployment/dispatch_program_adapter.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/experimental/published_deployment/published_deployment.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/experimental/native_kernel/native_image.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/experimental/native_kernel/native_kernel.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernels/external_binary_kernel.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/experimental/core_subset_write/mesh_command_queue.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/experimental/core_subset_write/tensor.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/disaggregation/kv_chunk_address_table.cpp
@@ -11,6 +21,8 @@ set(IMPL_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/sub_device/sub_device_manager_tracker.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/sub_device/sub_device_manager.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/context/metal_context.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/context/niu_admission.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/context/niu_handoff_receiver.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/context/metal_env.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/threading/thread_pool.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/device/firmware/firmware_initializer.cpp
@@ -19,6 +31,7 @@ set(IMPL_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/device/firmware/command_queue_initializer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/device/firmware/profiler_initializer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/device/firmware/risc_firmware_initializer.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/device/firmware/firmware_images.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/device/experimental/device.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/device/device.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/device/mock_device.cpp
@@ -105,6 +118,7 @@ set(IMPL_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/allocator/trace_allocation_tracker.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/program/program.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/program/slow_dispatch.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/program/program_execution.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/program/dispatch.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/program/kernel_compile_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/program/program_descriptors.cpp
@@ -115,6 +129,7 @@ set(IMPL_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/jit_server/jit_compile_server_controller.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/jit_server/remote_compile_coordinator.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/profiler/profiler.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/profiler/profiler_raw_data.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/profiler/tt_metal_profiler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/profiler/profiler_analysis.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/profiler/profiler_state_manager.cpp
@@ -138,6 +153,7 @@ set(IMPL_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/dispatch_mem_map.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/dispatch_telemetry.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/system_memory_cq_interface.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/system_memory_queue_plan.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/system_memory_manager.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/hardware_command_queue.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/launch_message_ring_buffer_state.cpp
@@ -145,6 +161,7 @@ set(IMPL_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/data_collection.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/data_collector.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/realtime_profiler_tracy_handler.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/realtime_profiler_callback_registry.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/ringbuffer_cache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/topology.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch/kernel_config/fd_kernel.cpp

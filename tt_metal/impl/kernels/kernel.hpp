@@ -26,6 +26,9 @@
 #include "impl/kernels/kernel_source.hpp"
 #include "binary_metadata.hpp"
 #include <tt_stl/small_vector.hpp>
+
+#include "impl/experimental/native_kernel/native_image.hpp"
+#include <tt-metalium/experimental/published_deployment.hpp>
 #include <enchantum/enchantum.hpp>
 #include "tt_cluster.hpp"
 
@@ -35,6 +38,16 @@ class JitBuildOptions;
 namespace detail {
 class ProgramImpl;
 }  // namespace detail
+
+// Borrowed only while constructing a Kernel. Offline compilation supplies its
+// own HAL/options and no watcher; it must not initialize a runtime context.
+struct KernelBuildContext {
+    const Hal& hal;
+    const llrt::RunTimeOptions& options;
+    WatcherServer* watcher = nullptr;
+
+    static KernelBuildContext from_runtime(ContextId context_id);
+};
 
 enum Eth : uint8_t {
     SENDER = 0,
@@ -214,6 +227,17 @@ struct ResolvedBufRw {
     bool opaque = false;  // an un-analyzable (raw) access was seen -> a detector must keep the barrier
 };
 
+struct NativeElfImages {
+    std::vector<experimental::KernelElfImage> images;
+};
+struct PublishedDispatchImages {
+    std::shared_ptr<const experimental::PublishedDeployment> deployment;
+    uint32_t node;
+    std::vector<HalProcessorIdentifier> processors;
+    std::string label;
+};
+using KernelInput = std::variant<KernelSource, NativeElfImages, PublishedDispatchImages>;
+
 class Kernel : public JitBuildSettings {
 public:
     using Config = std::variant<
@@ -222,13 +246,22 @@ public:
         ComputeConfig,
         DramConfig,
         experimental::quasar::QuasarDataMovementConfig,
-        experimental::quasar::QuasarComputeConfig>;
+        experimental::quasar::QuasarComputeConfig,
+        experimental::NativeDataMovementConfig,
+        experimental::NativeComputeConfig>;
 
     ~Kernel() override = default;
 
     std::string name() const;
 
-    const KernelSource& kernel_source() const { return kernel_src_; }
+    const KernelSource& kernel_source() const { return std::get<KernelSource>(input_); }
+    bool is_external_binary() const { return !std::holds_alternative<KernelSource>(input_); }
+    bool is_published_dispatch() const { return std::holds_alternative<PublishedDispatchImages>(input_); }
+    const PublishedDispatchImages& published_dispatch_images() const {
+        return std::get<PublishedDispatchImages>(input_);
+    }
+    bool is_native() const { return std::holds_alternative<NativeElfImages>(input_); }
+    const NativeElfImages& native_images() const { return std::get<NativeElfImages>(input_); }
 
     const CoreRangeSet& core_range_set() const { return core_range_set_; }
 
@@ -290,7 +323,7 @@ public:
     uint64_t compute_hash() const;
 
     const std::string& get_full_kernel_name() const override;
-    std::string get_profiler_zone_src_id() const override { return this->kernel_src_.profiler_zone_src_id(); }
+    std::string get_profiler_zone_src_id() const override;
     void process_defines(std::function<void(const std::string& define, const std::string& value)>) const override;
     void process_compile_time_args(std::function<void(const std::vector<uint32_t>& values)>) const override;
     void process_named_compile_time_args(
@@ -386,6 +419,7 @@ public:
 
     // Binary management (moved from KernelImpl)
     const std::vector<const ll_api::memory*>& binaries(uint64_t build_key) const;
+    const std::vector<const ll_api::memory*>& binaries(const IDevice& device) const;
     void set_binaries(uint64_t build_key, std::vector<const ll_api::memory*>&& binaries);
     bool binaries_exist_on_disk(const IDevice* device, const std::string& binary_root) const;
 
@@ -436,12 +470,32 @@ protected:
         const std::vector<TensorBindingHandle>& tensor_binding_handles = {},
         const KernelCrtaLayout& crta_layout = {});
 
+    Kernel(
+        const KernelBuildContext& build_context,
+        ContextId context_id,
+        HalProgrammableCoreType programmable_core_type,
+        HalProcessorClassType processor_class,
+        const KernelInput& input,
+        const CoreRangeSet& core_range_set,
+        const std::vector<uint32_t>& compile_args,
+        const std::map<std::string, std::string>& defines,
+        const std::unordered_map<std::string, uint32_t>& named_compile_args,
+        // Metal 2.0-only parameters below.
+        // If is_metal2_kernel is false, the remaining parameters are ignored and should be left default.
+        bool is_metal2_kernel = false,
+        const DataflowBufferBindingHandleMap& dataflow_buffer_binding_handles = {},
+        const SemaphoreBindingHandleMap& semaphore_binding_handles = {},
+        const std::vector<std::string>& runtime_arg_names = {},
+        const std::vector<std::string>& common_runtime_arg_names = {},
+        const std::vector<TensorBindingHandle>& tensor_binding_handles = {},
+        const KernelCrtaLayout& crta_layout = {});
+
     ContextId context_id_{DEFAULT_CONTEXT_ID};
     HalProgrammableCoreType programmable_core_type_;
     HalProcessorClassType processor_class_;
 
     int watcher_kernel_id_{};
-    KernelSource kernel_src_;
+    KernelInput input_;
     std::string kernel_full_name_;  // Name + hash
     CoreRangeSet core_range_set_;
     std::vector<uint32_t> compile_time_args_;
@@ -498,11 +552,18 @@ protected:
     std::vector<std::string> file_paths(const IDevice& device, const std::string& binary_root) const;
 
 private:
-    void register_kernel_with_watcher();
+    void register_kernel_with_watcher(WatcherServer* watcher);
 };
 
 class DataMovementKernel : public Kernel {
 public:
+    DataMovementKernel(
+        const KernelBuildContext& build_context,
+        const KernelSource& kernel_src,
+        const CoreRangeSet& cr_set,
+        const DataMovementConfig& config) :
+        DataMovementKernel(DEFAULT_CONTEXT_ID, build_context, kernel_src, cr_set, config) {}
+
     DataMovementKernel(
         ContextId context_id,
         const KernelSource& kernel_src,
@@ -516,7 +577,35 @@ public:
         const std::vector<std::string>& common_runtime_arg_names = {},
         const std::vector<TensorBindingHandle>& tensor_binding_handles = {},
         const KernelCrtaLayout& crta_layout = {}) :
+        DataMovementKernel(
+            context_id,
+            KernelBuildContext::from_runtime(context_id),
+            kernel_src,
+            cr_set,
+            config,
+            is_metal2_kernel,
+            dataflow_buffer_binding_handles,
+            semaphore_binding_handles,
+            runtime_arg_names,
+            common_runtime_arg_names,
+            tensor_binding_handles,
+            crta_layout) {}
+
+    DataMovementKernel(
+        ContextId context_id,
+        const KernelBuildContext& build_context,
+        const KernelSource& kernel_src,
+        const CoreRangeSet& cr_set,
+        const DataMovementConfig& config,
+        bool is_metal2_kernel = false,
+        const DataflowBufferBindingHandleMap& dataflow_buffer_binding_handles = {},
+        const SemaphoreBindingHandleMap& semaphore_binding_handles = {},
+        const std::vector<std::string>& runtime_arg_names = {},
+        const std::vector<std::string>& common_runtime_arg_names = {},
+        const std::vector<TensorBindingHandle>& tensor_binding_handles = {},
+        const KernelCrtaLayout& crta_layout = {}) :
         Kernel(
+            build_context,
             context_id,
             HalProgrammableCoreType::TENSIX,
             HalProcessorClassType::DM,
@@ -534,7 +623,7 @@ public:
             crta_layout),
         config_(config) {
         TT_FATAL(
-            MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR,
+            build_context.hal.get_arch() != ARCH::QUASAR,
             "DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead.");
         this->set_compiler_include_paths(config_.compiler_include_paths);
     }
@@ -542,6 +631,7 @@ public:
     ~DataMovementKernel() override = default;
 
     uint32_t get_kernel_processor_type(int index) const override;
+    void set_build_options(JitBuildOptions& build_options) const override;
     void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
     void read_binaries(IDevice* device, const std::string& binary_root) override;
 
@@ -710,6 +800,13 @@ private:
 class ComputeKernel : public Kernel {
 public:
     ComputeKernel(
+        const KernelBuildContext& build_context,
+        const KernelSource& kernel_src,
+        const CoreRangeSet& cr_set,
+        const ComputeConfig& config) :
+        ComputeKernel(DEFAULT_CONTEXT_ID, build_context, kernel_src, cr_set, config) {}
+
+    ComputeKernel(
         ContextId context_id,
         const KernelSource& kernel_src,
         const CoreRangeSet& cr_set,
@@ -722,7 +819,35 @@ public:
         const std::vector<std::string>& common_runtime_arg_names = {},
         const std::vector<TensorBindingHandle>& tensor_binding_handles = {},
         const KernelCrtaLayout& crta_layout = {}) :
+        ComputeKernel(
+            context_id,
+            KernelBuildContext::from_runtime(context_id),
+            kernel_src,
+            cr_set,
+            config,
+            is_metal2_kernel,
+            dataflow_buffer_binding_handles,
+            semaphore_binding_handles,
+            runtime_arg_names,
+            common_runtime_arg_names,
+            tensor_binding_handles,
+            crta_layout) {}
+
+    ComputeKernel(
+        ContextId context_id,
+        const KernelBuildContext& build_context,
+        const KernelSource& kernel_src,
+        const CoreRangeSet& cr_set,
+        const ComputeConfig& config,
+        bool is_metal2_kernel = false,
+        const DataflowBufferBindingHandleMap& dataflow_buffer_binding_handles = {},
+        const SemaphoreBindingHandleMap& semaphore_binding_handles = {},
+        const std::vector<std::string>& runtime_arg_names = {},
+        const std::vector<std::string>& common_runtime_arg_names = {},
+        const std::vector<TensorBindingHandle>& tensor_binding_handles = {},
+        const KernelCrtaLayout& crta_layout = {}) :
         Kernel(
+            build_context,
             context_id,
             HalProgrammableCoreType::TENSIX,
             HalProcessorClassType::COMPUTE,
@@ -740,7 +865,7 @@ public:
             crta_layout),
         config_(config) {
         TT_FATAL(
-            MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR,
+            build_context.hal.get_arch() != ARCH::QUASAR,
             "ComputeKernel is not supported on Quasar. Use QuasarComputeKernel instead.");
         this->set_compiler_include_paths(config_.compiler_include_paths);
     }

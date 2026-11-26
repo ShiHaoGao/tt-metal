@@ -146,7 +146,7 @@ void DataCollector::RecordProgramMetadata(ProgramImpl& program) {
             for (const auto& [handle, kernel] : program.get_kernels(i)) {
                 // insert(const string&) allocates only on a miss; on a hit it just returns the
                 // existing node, so this allocation is only done once per unique source.
-                const std::string& stored_path = *unique_kernel_sources_.insert(kernel->kernel_source().source_).first;
+                const std::string& stored_path = *unique_kernel_sources_.insert(kernel->is_external_binary() ? kernel->name() : kernel->kernel_source().source_).first;
                 kernel_sources.emplace_back(stored_path);
             }
         }
@@ -177,42 +177,19 @@ std::optional<tt::ProgramSubDeviceInfo> DataCollector::GetProgramSubDevice(
 
 tt::ProgramRealtimeProfilerCallbackHandle DataCollector::RegisterProgramRealtimeProfilerCallback(
     tt::ProgramRealtimeProfilerCallback callback) {
-    std::lock_guard<std::mutex> lock(program_realtime_profiler_callbacks_mutex_);
-    auto handle = next_callback_handle_++;
-    program_realtime_profiler_callbacks_.push_back({handle, std::move(callback)});
-    const auto& stored_callback = program_realtime_profiler_callbacks_.back().callback;
-    for (auto* listener : realtime_callback_listeners_) {
-        listener->on_callback_registered(handle, stored_callback);
-    }
-    return handle;
+    return realtime_callbacks_.register_callback(std::move(callback));
 }
 
 void DataCollector::UnregisterProgramRealtimeProfilerCallback(tt::ProgramRealtimeProfilerCallbackHandle handle) {
-    std::lock_guard<std::mutex> lock(program_realtime_profiler_callbacks_mutex_);
-    auto it = std::find_if(
-        program_realtime_profiler_callbacks_.begin(),
-        program_realtime_profiler_callbacks_.end(),
-        [handle](const auto& entry) { return entry.handle == handle; });
-    if (it == program_realtime_profiler_callbacks_.end()) {
-        return;
-    }
-    program_realtime_profiler_callbacks_.erase(it);
-    for (auto* listener : realtime_callback_listeners_) {
-        listener->on_callback_unregistered(handle);
-    }
+    realtime_callbacks_.unregister_callback(handle);
 }
 
 void DataCollector::AttachRealtimeProfilerCallbackListener(tt::RealtimeProfilerCallbackListener* listener) {
-    std::lock_guard<std::mutex> lock(program_realtime_profiler_callbacks_mutex_);
-    realtime_callback_listeners_.push_back(listener);
-    for (const auto& registration : program_realtime_profiler_callbacks_) {
-        listener->on_callback_registered(registration.handle, registration.callback);
-    }
+    realtime_callbacks_.attach(*listener);
 }
 
 void DataCollector::DetachRealtimeProfilerCallbackListener(tt::RealtimeProfilerCallbackListener* listener) {
-    std::lock_guard<std::mutex> lock(program_realtime_profiler_callbacks_mutex_);
-    std::erase(realtime_callback_listeners_, listener);
+    realtime_callbacks_.detach(*listener);
 }
 
 void DataCollector::NotifyRealtimeProfilerActivated(uint32_t chip_id) {

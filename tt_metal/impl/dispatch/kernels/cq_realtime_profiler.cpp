@@ -39,6 +39,35 @@ volatile tt_l1_ptr realtime_profiler_msg_t* rt_profiler_msg =
 
 volatile RtProfilerRingBuffer* ring_buffer = reinterpret_cast<volatile RtProfilerRingBuffer*>(RING_BUFFER_ADDR);
 
+// The dispatch tile owns the queue. This reserved core copies only sealed
+// pages, then acknowledges each copied ordinal so no unconsumed slot is reused.
+__attribute__((noinline)) void dispatch_timing_drain() {
+    const uint32_t scratch = reinterpret_cast<uintptr_t>(&rt_profiler_msg->dispatch_timing_completed);
+    noc_async_read(get_noc_addr(DISPATCH_CORE_NOC_X, DISPATCH_CORE_NOC_Y, DISPATCH_TIMING_COMPLETED_ADDR),
+                   scratch, sizeof(uint32_t));
+    noc_async_read_barrier();
+    const uint32_t completed = rt_profiler_msg->dispatch_timing_completed;
+    uint32_t consumed = rt_profiler_msg->dispatch_timing_consumed;
+    while (consumed != completed) {
+        if (rt_ring_full(ring_buffer)) {
+            ring_buffer->ring_full_wait_count++;
+            while (rt_ring_full(ring_buffer)) invalidate_l1_cache();
+        }
+        const uint32_t source = DISPATCH_TIMING_RECORDS_ADDR +
+            (consumed % tt::dispatch_timing::capacity) * sizeof(realtime_profiler_dispatch_timing_t);
+        const uint32_t destination = rt_ring_data_addr(ring_buffer, ring_buffer->write_index);
+        noc_async_read(get_noc_addr(DISPATCH_CORE_NOC_X, DISPATCH_CORE_NOC_Y, source), destination,
+                       sizeof(realtime_profiler_dispatch_timing_t));
+        noc_async_read_barrier();
+        tt::dispatch_timing::publish_fence();
+        ring_buffer->write_index++;
+        rt_profiler_msg->dispatch_timing_consumed = ++consumed;
+        noc_inline_dw_write(get_noc_addr(DISPATCH_CORE_NOC_X, DISPATCH_CORE_NOC_Y, DISPATCH_TIMING_CONSUMED_ADDR),
+                            consumed);
+        noc_async_write_barrier();
+    }
+}
+
 // Latest end time among the dispatch_s records read so far.
 uint64_t last_record_end = 0;
 
@@ -76,6 +105,9 @@ __attribute__((noinline)) void realtime_profiler_read_and_enqueue(uint32_t recor
     }
 
     uint32_t slot_addr = rt_ring_data_addr(ring_buffer, ring_buffer->write_index);
+    auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_addr);
+    for (uint32_t i = realtime_profiler_timestamp_size / sizeof(uint32_t); i < RT_PROFILER_ENTRY_SIZE / sizeof(uint32_t); ++i)
+        words[i] = 0;
 
     uint32_t dispatch_data_addr = DISPATCH_RECORDS_ADDR + (record_idx & (REALTIME_PROFILER_RECORD_SLOTS - 1)) *
                                                               sizeof(realtime_profiler_record_t);
@@ -160,6 +192,8 @@ __attribute__((noinline)) void realtime_profiler_sync() {
     while (rt_profiler_msg->sync_request) {
         invalidate_l1_cache();
 
+        // Keep both independent queues moving during synchronization.
+        dispatch_timing_drain();
         // Keep serving dispatch_s during a sync, or it would stall once the record ring fills.
         realtime_profiler_drain_records();
 
@@ -208,8 +242,12 @@ void kernel_main() {
     // record_wr_idx on this core is written only by dispatch_s (host zeroes it before launch).
     while (true) {
         invalidate_l1_cache();
+        dispatch_timing_drain();
 
         if (realtime_profiler_drain_records()) {
+            // The final legacy publication follows the matching monitor stop.
+            // Re-read qualified completion after it, before ending D2H service.
+            dispatch_timing_drain();
             if (pending_stall_cycles != 0) {
                 // No later record bounds this wait; end it now.
                 volatile tt_reg_ptr uint32_t* p_reg =

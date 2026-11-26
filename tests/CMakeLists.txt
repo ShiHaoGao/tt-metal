@@ -75,3 +75,7 @@ endif(TTNN_BUILD_TESTS)
 if(TT_METAL_USE_EMULE)
     add_subdirectory(emule)
 endif()
+
+if(TT_METAL_BUILD_TESTS)
+    add_dependencies(unit_tests_didt_max_util hw_toolchain)
+endif()

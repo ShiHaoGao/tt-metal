@@ -36,3 +36,4 @@ set_target_properties(
 
 # Link the object library to the executable
 target_link_libraries(multi_host_ttswitch_tests PRIVATE ttswitch_tests)
+add_dependencies(multi_host_ttswitch_tests hw_toolchain)

@@ -167,6 +167,7 @@ MeshDeviceImpl::ScopedDevices::ScopedDevices(
     context_id_(context_id) {
     auto local_devices = extract_locals(all_device_ids);
     auto& ctx = MetalContext::instance(context_id);
+    worker_stream_state_client_ = ctx.retain_worker_stream_state_client();
     ctx.initialize_device_manager(
         local_devices,
         num_command_queues,
@@ -181,6 +182,7 @@ MeshDeviceImpl::ScopedDevices::ScopedDevices(
     for (IDevice* device : ctx.device_manager()->get_all_active_devices()) {
         if (!is_galaxy || !device->is_mmio_capable()) {
             opened_local_devices_.emplace(device->id(), device);
+            opened_generations_.push_back(static_cast<Device*>(device)->generation_handle());
         }
     }
 
@@ -195,18 +197,14 @@ MeshDeviceImpl::ScopedDevices::ScopedDevices(
 }
 
 MeshDeviceImpl::ScopedDevices::~ScopedDevices() {
+    WorkerStreamStateAccess access(worker_stream_state_client_);
     if (!opened_local_devices_.empty()) {
-        std::vector<IDevice*> devices_to_close;
-        devices_to_close.reserve(opened_local_devices_.size());
-        for (auto& [id, device] : opened_local_devices_) {
-            devices_to_close.push_back(device);
-        }
         // Catch any exceptions during device close - destructors must not throw.
         // This can happen when a device is hung and times out during close.
         try {
             tt_metal::MetalContext::instance(context_id_)
                 .device_manager()
-                ->close_devices(devices_to_close, /*skip_synchronize=*/true);
+                ->close_devices(opened_generations_, /*skip_synchronize=*/true);
         } catch (const std::exception& e) {
             log_warning(
                 LogMetal,
@@ -222,6 +220,28 @@ const std::map<ChipId, IDevice*>& MeshDeviceImpl::ScopedDevices::opened_local_de
 }
 
 const std::vector<MaybeRemote<IDevice*>>& MeshDeviceImpl::ScopedDevices::root_devices() const { return devices_; }
+
+void MeshDeviceImpl::ScopedDevices::fail_original_generation() const {
+    auto& manager = *MetalContext::instance(context_id_).device_manager();
+    for (const auto& handle : opened_generations_) {
+        manager.fail_device_generation(handle);
+    }
+}
+
+std::shared_ptr<MeshHostResources> MeshDeviceImpl::ScopedDevices::retain_host_resources() const {
+    return MetalContext::instance(context_id_).device_manager()->retain_mesh_host_resources(opened_generations_);
+}
+
+std::shared_ptr<const MeshDeviceUse> MeshDeviceImpl::ScopedDevices::acquire_device_use(
+    const std::shared_ptr<MeshHostResources>& owner) const {
+    return MetalContext::instance(context_id_).device_manager()->acquire_mesh_device_use(owner, opened_generations_);
+}
+
+bool MeshDeviceImpl::ScopedDevices::owns_current_generations() const {
+    return std::all_of(opened_generations_.begin(), opened_generations_.end(), [](const auto& handle) {
+        return handle.device->generation_handle().generation == handle.generation;
+    });
+}
 
 uint8_t MeshDeviceImpl::num_hw_cqs() const {
     if (mesh_properties_.has_value()) {
@@ -239,7 +259,7 @@ bool MeshDeviceImpl::is_initialized() const {
     if (!is_internal_state_initialized) {
         return false;
     }
-    if (!scoped_devices_) {
+    if (!scoped_devices_ || !scoped_devices_->owns_current_generations()) {
         return false;
     }
     // Has to report as initialized so that teardown runs for inactive mesh devices.
@@ -290,11 +310,10 @@ std::vector<AllocatorImpl*> MeshDeviceImpl::trace_allocators(SubDeviceManagerId 
         return result;
     }
 
-    result.reserve(result.size() + manager->allocators().size());
-    for (const auto& allocator : manager->allocators()) {
-        if (allocator != nullptr) {
-            result.push_back(allocator.get());
-        }
+    const auto owners = manager->allocation_owners();
+    result.reserve(result.size() + owners.size());
+    for (auto* allocator : owners) {
+        if (std::find(result.begin(), result.end(), allocator) == result.end()) { result.push_back(allocator); }
     }
     return result;
 }
@@ -373,6 +392,7 @@ MeshDeviceImpl::MeshDeviceImpl(
     metal_context_(&metal_context),
     metal_env_(&MetalEnvAccessor(metal_context_->get_env()).impl()),
     scoped_devices_(std::move(mesh_handle)),
+    worker_stream_state_cleanup_client_(metal_context.retain_worker_stream_state_client()),
     mesh_id_(generate_unique_mesh_id()),
     view_(std::move(mesh_device_view)),
     parent_mesh_(std::move(parent_mesh)),
@@ -380,6 +400,7 @@ MeshDeviceImpl::MeshDeviceImpl(
     reader_thread_pool_(create_default_thread_pool(context_id_, extract_locals(scoped_devices_->root_devices()))),
     program_cache_(std::make_unique<program_cache::detail::ProgramCache>()) {
     local_devices_ = view_->get_devices();
+    host_resources_ = scoped_devices_->retain_host_resources();
     const auto& mpi_context = metal_env().get_control_plane().get_distributed_context(view_->mesh_id());
     distributed_context_ =
         mpi_context->split(distributed::multihost::Color(id()), distributed::multihost::Key(*mpi_context->rank()));
@@ -1031,13 +1052,38 @@ bool MeshDeviceImpl::close() {
 }
 
 bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
+    // Repeated close must not resolve a context or physical pointer belonging
+    // to a newer generation (the original context may already be destroyed).
+    if (!is_internal_state_initialized && mesh_command_queues_.empty()) {
+        return true;
+    }
+    metal_context().validate_worker_stream_state_access();
+    const bool physical_initialized = is_initialized();
+    if (!physical_initialized) {
+        // Physical-first retirement cannot drain through withdrawn HW queues.
+        // Validate every host owner before detaching any of them or its context.
+        auto lock = lock_api();
+        try {
+            TT_FATAL(
+                !host_resources_ || !host_resources_->requires_device(),
+                "Device-dependent mesh Host owners require their live original physical generation");
+            for (const auto& queue : mesh_command_queues_) {
+                queue->validate_detached_retirement();
+            }
+        } catch (...) {
+            if (scoped_devices_) {
+                scoped_devices_->fail_original_generation();
+            }
+            throw;
+        }
+    }
     TTZoneScopedD(MISC);
 
     log_trace(tt::LogMetal, "Closing mesh device {}", this->id());
 
     // Shut down the CQ first so dispatch_s sends TERMINATE to the profiler core with the
     // final buffer; the push kernel, receiver thread, and callbacks must still be alive.
-    if (is_initialized()) {
+    if (physical_initialized) {
         if (metal_env().get_cluster().get_target_device_type() != tt::TargetDevice::Mock) {
             ReadMeshDeviceProfilerResults(*pimpl_wrapper, ProfilerReadState::LAST_FD_READ);
         }
@@ -1089,8 +1135,6 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
                 physical_device->set_smc_dispatch_telemetry_slow_dispatch_enabled(false);
             }
         }
-
-        mesh_command_queues_.clear();
     }
 
     // Release the pinned host region first: it names pages the NIC was told about, and
@@ -1103,6 +1147,9 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
     if (host_region_) {
         host_region_->release();
     }
+    // Destruction invalidates event owners and joins completion readers while
+    // their original context still exists, including physical-first close.
+    mesh_command_queues_.clear();
 
     // Tear down RT profiler after the CQ has shut down (so dispatch_s has already issued
     // the final TERMINATE) but before the rest of the device teardown.
@@ -1132,12 +1179,19 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
     // user's invariant is to destroy them before close).
     drisc_l1_arena_.reset();
 
-    if (is_initialized()) {
+    if (is_internal_state_initialized) {
+        // Logical allocators also withdraw when physical devices closed first.
+        if (sub_device_manager_tracker_) {
+            sub_device_manager_tracker_->withdraw_allocations();
+        }
         // Do not clear the program cache here. Destroying cached programs while the devices are
         // still initialized runs mesh-buffer deallocation during teardown, which hangs on multihost
         // meshes using the hybrid allocator. Cached programs outliving the persistent L1 arena is
         // handled by PersistentL1Arena::Seal's liveness token instead.
         sub_device_manager_tracker_.reset();
+        // All device-facing and logical Host owners have retired. Drop this
+        // mesh's lease before ScopedDevices attempts original physical close.
+        host_resources_.reset();
         scoped_devices_.reset();
         parent_mesh_.reset();
         is_internal_state_initialized = false;
@@ -1165,6 +1219,7 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
         MetalContext::destroy_instance(false, context_id_);
         destroy_metal_context_instance_on_close_ = false;
     }
+    worker_stream_state_cleanup_client_.reset();
 
     return true;
 }
@@ -1275,6 +1330,7 @@ void MeshDeviceImpl::unregister_command_list() noexcept { --num_command_lists_; 
 
 SubDeviceManagerId MeshDeviceImpl::create_sub_device_manager(
     std::initializer_list<SubDevice> sub_devices, DeviceAddr local_l1_size) {
+    metal_context().validate_worker_stream_state_access();
     auto lock = lock_api();
     TT_FATAL(!command_list_builder_active_, "Cannot create a sub-device manager while a CommandListBuilder is active");
     validate_sub_device_manager_tracker();
@@ -1283,12 +1339,14 @@ SubDeviceManagerId MeshDeviceImpl::create_sub_device_manager(
 
 SubDeviceManagerId MeshDeviceImpl::create_sub_device_manager(
     ttsl::Span<const SubDevice> sub_devices, DeviceAddr local_l1_size) {
+    metal_context().validate_worker_stream_state_access();
     auto lock = lock_api();
     TT_FATAL(!command_list_builder_active_, "Cannot create a sub-device manager while a CommandListBuilder is active");
     validate_sub_device_manager_tracker();
     return sub_device_manager_tracker_->create_sub_device_manager(sub_devices, local_l1_size);
 }
 void MeshDeviceImpl::remove_sub_device_manager(SubDeviceManagerId sub_device_manager_id) {
+    metal_context().validate_worker_stream_state_access();
     auto lock = lock_api();
     TT_FATAL(!command_list_builder_active_, "Cannot remove a sub-device manager while a CommandListBuilder is active");
     validate_sub_device_manager_tracker();
@@ -1296,6 +1354,7 @@ void MeshDeviceImpl::remove_sub_device_manager(SubDeviceManagerId sub_device_man
     this->allocator_impl()->unregister_active_traces(sub_device_manager_id);
 }
 void MeshDeviceImpl::load_sub_device_manager(SubDeviceManagerId sub_device_manager_id) {
+    metal_context().validate_worker_stream_state_access();
     auto lock = lock_api();
     TT_FATAL(!command_list_builder_active_, "Cannot load a sub-device manager while a CommandListBuilder is active");
     validate_sub_device_manager_tracker();
@@ -1309,6 +1368,7 @@ void MeshDeviceImpl::load_sub_device_manager(SubDeviceManagerId sub_device_manag
     sub_device_manager_tracker_->load_sub_device_manager(sub_device_manager_id);
 }
 void MeshDeviceImpl::clear_loaded_sub_device_manager() {
+    metal_context().validate_worker_stream_state_access();
     auto lock = lock_api();
     TT_FATAL(!command_list_builder_active_, "Cannot clear the sub-device manager while a CommandListBuilder is active");
     validate_sub_device_manager_tracker();
@@ -1612,12 +1672,14 @@ std::shared_ptr<MeshTraceBuffer> MeshDeviceImpl::get_mesh_trace(const MeshTraceI
 }
 
 MeshTraceId MeshDeviceImpl::begin_mesh_trace(uint8_t cq_id) {
+    metal_context().validate_worker_stream_state_trace();
     auto trace_id = MeshTrace::next_id();
     this->begin_mesh_trace(cq_id, trace_id);
     return trace_id;
 }
 
 void MeshDeviceImpl::begin_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) {
+    metal_context().validate_worker_stream_state_trace();
     TracyTTMetalBeginMeshTrace(*this, this->get_device_ids(), *trace_id);
     TT_FATAL(
         !this->mesh_command_queues_[cq_id]->trace_id().has_value(),
@@ -1653,6 +1715,7 @@ void MeshDeviceImpl::begin_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id
 }
 
 void MeshDeviceImpl::end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) {
+    metal_context().validate_worker_stream_state_trace();
     TracyTTMetalEndMeshTrace(*this, this->get_device_ids(), *trace_id);
 
     // Register the trace on any exit, including thrown exceptions, so subsequent allocations are treated
@@ -1736,6 +1799,7 @@ bool MeshDeviceImpl::initialize_impl(
     size_t /*worker_l1_size*/,
     ttsl::Span<const std::uint32_t> /*l1_bank_remap*/,
     bool /*minimal*/) {
+    metal_context().validate_worker_stream_state_access();
     TT_FATAL(!this->is_initialized(), "MeshDevice is already initialized!");
 
     // If the mesh device has no local devices, do not attempt to initialize it.
@@ -1819,7 +1883,17 @@ void MeshDeviceImpl::init_realtime_profiler_socket(const std::shared_ptr<MeshDev
     if (realtime_profiler_) {
         return;
     }
+    host_resources_->device_access = MeshHostResources::DeviceAccess::DeviceRequired;
     realtime_profiler_ = std::make_unique<RealtimeProfilerManager>(mesh_device);
+    refresh_host_device_access();
+}
+
+void MeshDeviceImpl::refresh_host_device_access() {
+    TT_FATAL(host_resources_, "Mesh Host resources have already retired");
+    const bool uses_device = (realtime_profiler_ && realtime_profiler_->num_active_devices() != 0) ||
+                             streaming_profiler_ || tensor_prefetcher_;
+    host_resources_->device_access =
+        uses_device ? MeshHostResources::DeviceAccess::DeviceRequired : MeshHostResources::DeviceAccess::HostOnly;
 }
 
 void MeshDeviceImpl::init_streaming_profiler(const std::shared_ptr<MeshDevice>& mesh_device) {
@@ -1836,7 +1910,9 @@ void MeshDeviceImpl::init_streaming_profiler(const std::shared_ptr<MeshDevice>& 
         metal_env().get_hal().get_arch() != tt::ARCH::QUASAR,
         "TT_METAL_STREAMING_PROFILER is not supported on Quasar: the streaming profiler needs a DRISC drainer, "
         "which Quasar does not have. Use TT_METAL_DEVICE_PROFILER instead.");
+    host_resources_->device_access = MeshHostResources::DeviceAccess::DeviceRequired;
     streaming_profiler_ = streaming_profiler::Receiver::create(mesh_device);
+    refresh_host_device_access();
 }
 
 void MeshDeviceImpl::trigger_realtime_profiler_sync_check() {
@@ -1846,6 +1922,10 @@ void MeshDeviceImpl::trigger_realtime_profiler_sync_check() {
 }
 
 RealtimeProfilerManager* MeshDeviceImpl::get_realtime_profiler() const { return realtime_profiler_.get(); }
+
+std::optional<CoreCoord> MeshDeviceImpl::dispatch_timing_producer_core(uint32_t chip_id) const {
+    return realtime_profiler_ ? realtime_profiler_->dispatch_timing_producer_core(chip_id) : std::nullopt;
+}
 
 ::tt::tt_metal::DriscL1Arena& MeshDeviceImpl::drisc_l1_arena() const {
     TT_FATAL(
@@ -1857,10 +1937,19 @@ RealtimeProfilerManager* MeshDeviceImpl::get_realtime_profiler() const { return 
 
 TensorPrefetcherManager& MeshDeviceImpl::tensor_prefetcher(MeshDevice* mesh_device) {
     if (!tensor_prefetcher_) {
+        host_resources_->device_access = MeshHostResources::DeviceAccess::DeviceRequired;
         tensor_prefetcher_ =
             std::make_unique<TensorPrefetcherManager>(mesh_device, std::bind(&MeshDeviceImpl::lock_api, this));
+        refresh_host_device_access();
     }
     return *tensor_prefetcher_;
+}
+
+std::shared_ptr<const MeshDeviceUse> MeshDeviceImpl::acquire_device_use(
+    const std::weak_ptr<MeshHostResources>& expected_owner) {
+    TT_FATAL(is_initialized() && host_resources_, "Device use requires the original live mesh generation");
+    TT_FATAL(expected_owner.lock() == host_resources_, "Device use belongs to another mesh generation");
+    return scoped_devices_->acquire_device_use(host_resources_);
 }
 
 std::shared_ptr<experimental::HostRegion> MeshDeviceImpl::host_region() {
@@ -1868,7 +1957,7 @@ std::shared_ptr<experimental::HostRegion> MeshDeviceImpl::host_region() {
         // A closed mesh has no live PCIe endpoint to provision against; a fresh region here
         // would only hide the caller's mistake.
         TT_FATAL(is_initialized(), "host_region() on a closed mesh: there is no PCIe endpoint to provision against");
-        host_region_ = std::make_shared<experimental::HostRegion>();
+        host_region_ = std::make_shared<experimental::HostRegion>(host_resources_);
     }
     return host_region_;
 }
@@ -1970,6 +2059,13 @@ bool MeshDeviceImpl::has_noc_mcast_txns(SubDeviceId sub_device_id) const {
     validate_sub_device_manager_tracker();
     return sub_device_manager_tracker_->get_active_sub_device_manager()->has_noc_mcast_txns(sub_device_id);
 }
+SubDeviceL1Scope MeshDeviceImpl::sub_device_l1_scope(
+    SubDeviceId subdevice, const MeshCoordinate& coordinate) const {
+    validate_sub_device_manager_tracker();
+    TT_FATAL(is_local(coordinate), "Common scope requires an actual local physical coordinate");
+    return sub_device_manager_tracker_->get_active_sub_device_manager()->l1_scope(subdevice, *get_device(coordinate));
+}
+
 SubDeviceManagerId MeshDeviceImpl::get_active_sub_device_manager_id() const {
     validate_sub_device_manager_tracker();
     return sub_device_manager_tracker_->get_active_sub_device_manager()->id();
@@ -1991,10 +2087,12 @@ const std::vector<SubDeviceId>& MeshDeviceImpl::get_sub_device_stall_group() con
     return sub_device_manager_tracker_->get_active_sub_device_manager()->get_sub_device_stall_group();
 }
 void MeshDeviceImpl::set_sub_device_stall_group(ttsl::Span<const SubDeviceId> sub_device_ids) {
+    metal_context().validate_worker_stream_state_access();
     validate_sub_device_manager_tracker();
     sub_device_manager_tracker_->get_active_sub_device_manager()->set_sub_device_stall_group(sub_device_ids);
 }
 void MeshDeviceImpl::reset_sub_device_stall_group() {
+    metal_context().validate_worker_stream_state_access();
     validate_sub_device_manager_tracker();
     sub_device_manager_tracker_->get_active_sub_device_manager()->reset_sub_device_stall_group();
 }
@@ -2010,42 +2108,57 @@ bool MeshDeviceImpl::is_mmio_capable() const {
 }
 
 void MeshDeviceImpl::quiesce_internal() {
-    TT_FATAL(
-        get_active_sub_device_manager_id() == get_default_sub_device_manager_id(),
-        "Cannot quiesce when non-default sub-device manager is active");
-    for (const auto& submesh : submeshes_) {
-        if (auto submesh_ptr = submesh.lock()) {
-            submesh_ptr->quiesce_devices();
+    metal_context().validate_worker_stream_state_access();
+    const auto validate_default_manager = [this] {
+        TT_FATAL(
+            get_active_sub_device_manager_id() == get_default_sub_device_manager_id(),
+            "Cannot quiesce when non-default sub-device manager is active");
+    };
+    std::vector<std::shared_ptr<MeshDevice>> submeshes;
+    {
+        auto lock = lock_api();
+        validate_default_manager();
+        for (const auto& submesh : submeshes_) {
+            if (auto submesh_ptr = submesh.lock()) submeshes.push_back(std::move(submesh_ptr));
         }
     }
-    // The launch message ring buffer and the worker GO mailboxes are shared across hardware CQs, so exactly
-    // one CQ resets them. Pick the last CQ that has work outstanding: wait_for_completion finishes each CQ in
-    // turn, so by then no other CQ can still have workers in flight whose GO mailboxes would be reset.
-    size_t launch_msg_reset_cq = mesh_command_queues_.size();
-    for (size_t cq_id = 0; cq_id < mesh_command_queues_.size(); ++cq_id) {
-        if (mesh_command_queues_[cq_id]->in_use()) {
-            launch_msg_reset_cq = cq_id;
+    for (const auto& submesh : submeshes) submesh->quiesce_devices();
+
+    std::vector<MeshCommandQueueBase*> completed_queues;
+    {
+        // No queue on this MeshDevice may enqueue between selecting the shared
+        // GO reset owner, draining the queues, and replacing their event epochs.
+        auto lock = lock_api();
+        validate_default_manager();
+        // The launch ring and GO mailboxes are shared across hardware CQs. Only
+        // the last used CQ resets them, after all earlier queues have drained.
+        size_t launch_msg_reset_cq = mesh_command_queues_.size();
+        for (size_t cq_id = 0; cq_id < mesh_command_queues_.size(); ++cq_id) {
+            if (mesh_command_queues_[cq_id]->in_use()) launch_msg_reset_cq = cq_id;
+        }
+        for (size_t cq_id = 0; cq_id < mesh_command_queues_.size(); ++cq_id) {
+            auto& command_queue = mesh_command_queues_[cq_id];
+            if (command_queue->wait_for_completion_nolock(cq_id == launch_msg_reset_cq))
+                completed_queues.push_back(command_queue.get());
+        }
+        for (auto& command_queue : mesh_command_queues_) {
+            command_queue->finish_and_reset_in_use_nolock();
+        }
+        // Each used CQ explicitly records zero in a new private event epoch;
+        // allocation never wraps UINT32_MAX into this quiescent state.
+        for (auto& command_queue : mesh_command_queues_) {
+            for (auto& device : get_devices()) {
+                TT_ASSERT(
+                    device->sysmem_manager().get_last_completed_event(command_queue->id()) == 0,
+                    "Last completed event is not 0");
+                TT_ASSERT(device->sysmem_manager().get_current_event(command_queue->id()) == 0, "Current event is not 0");
+            }
         }
     }
-    for (size_t cq_id = 0; cq_id < mesh_command_queues_.size(); ++cq_id) {
-        mesh_command_queues_[cq_id]->wait_for_completion(/*reset_launch_msg_state=*/cq_id == launch_msg_reset_cq);
-    }
-    for (auto& command_queue : mesh_command_queues_) {
-        command_queue->finish_and_reset_in_use();
-    }
+    for (auto* command_queue : completed_queues) command_queue->synchronize_quiescence();
 }
 
-void MeshDeviceImpl::quiesce_devices() {
-    quiesce_internal();
-    for (auto& command_queue : mesh_command_queues_) {
-        for (auto& device : get_devices()) {
-            TT_ASSERT(
-                device->sysmem_manager().get_last_completed_event(command_queue->id()) == 0,
-                "Last completed event is not 0");
-            TT_ASSERT(device->sysmem_manager().get_current_event(command_queue->id()) == 0, "Current event is not 0");
-        }
-    }
-}
+void MeshDeviceImpl::quiesce_devices() { quiesce_internal(); }
 
 // Allocator methods
 std::optional<DeviceAddr> MeshDeviceImpl::lowest_occupied_compute_l1_address() const {
@@ -2086,6 +2199,7 @@ MeshDevice::MeshDevice(std::unique_ptr<MeshDeviceImpl> impl) : pimpl_(std::move(
 }
 
 MeshDevice::~MeshDevice() {
+    WorkerStreamStateAccess access(pimpl_->worker_stream_state_cleanup_client_);
     Inspector::mesh_device_destroyed(this->pimpl_.get());
     pimpl_->close_impl(this);
 }
@@ -2288,6 +2402,9 @@ tt_fabric::FabricNodeId MeshDevice::get_fabric_node_id(const MeshCoordinate& coo
     return pimpl_->get_fabric_node_id(coord);
 }
 DeviceIds MeshDevice::get_device_ids() const { return pimpl_->get_device_ids(); }
+std::optional<CoreCoord> MeshDevice::dispatch_timing_producer_core(ChipId chip_id) const {
+    return pimpl_->dispatch_timing_producer_core(chip_id);
+}
 size_t MeshDevice::num_devices() const { return pimpl_->num_devices(); }
 size_t MeshDevice::num_rows() const { return pimpl_->num_rows(); }
 size_t MeshDevice::num_cols() const { return pimpl_->num_cols(); }

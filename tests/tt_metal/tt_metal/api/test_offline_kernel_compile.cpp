@@ -24,6 +24,7 @@
 #include <tt-metalium/tt_metal.hpp>
 #include "impl/program/program_impl.hpp"
 #include "device_fixture.hpp"
+#include "impl/kernels/kernel.hpp"
 #include "impl/context/metal_context.hpp"
 #include "jit_build/build.hpp"
 #include "llrt/rtoptions.hpp"
@@ -37,15 +38,6 @@ namespace fs = std::filesystem;
 
 using BinaryPolicy = experimental::PrecompiledKernelConfig::FallbackPolicy;
 using CBCompileConfig = experimental::OfflineKernelCompileParams::CBCompileConfig;
-
-// CompileKernelOffline builds its own RunTimeOptions from the environment; for a non-Silicon target
-// (simulator/emulation) that disables multi-erisc mode, which shifts the firmware build_key away
-// from the precompiled-firmware bundle. The offline path does not build firmware itself, so for the
-// non-simulated arch (e.g. Wormhole) there is no weakened firmware ELF to link kernels against and
-// the build fails. Mirror that same fresh RunTimeOptions here (rather than the live MetalContext,
-// which a mock fixture forces to Mock) and skip the offline-compile tests until that path can build
-// (or locate) firmware for the simulator build_key.
-bool offline_compile_unsupported_under_simulator() { return llrt::RunTimeOptions{}.is_simulator_or_emulated(); }
 
 // CreateKernel injects ControlPlane::get_fabric_kernel_defines() (ROUTING_MODE,
 // FABRIC_1D_PKT_HDR_EXTENSION_WORDS, ...) into every data-movement and ethernet kernel whenever a
@@ -145,6 +137,25 @@ TEST_F(OfflineKernelCompileMockFixture, CPU_MetadataFromProgramDerivesConfigured
     EXPECT_EQ(*cb_compile_configs[0].tile, tile);
 }
 
+TEST_F(OfflineKernelCompileMockFixture, CPU_RuntimeKernelAllowsWatcherOptionsWithoutMockWatcher) {
+    auto& context = MetalContext::instance();
+    ASSERT_EQ(context.watcher_server().get(), nullptr);
+    auto& options = context.rtoptions();
+    const bool was_enabled = options.get_watcher_enabled();
+    options.set_watcher_enabled(true);
+    const KernelSource source = KernelSource::from_source("void kernel_main() {}");
+    const CoreRangeSet cores(CoreRange{CoreCoord{0, 0}, CoreCoord{0, 0}});
+    EXPECT_NO_THROW({
+        const DataMovementKernel kernel(DEFAULT_CONTEXT_ID, source, cores, kReaderDmConfig);
+        EXPECT_EQ(kernel.get_watcher_kernel_id(), -1);
+    });
+    EXPECT_NO_THROW({
+        const ComputeKernel kernel(DEFAULT_CONTEXT_ID, source, cores, ComputeConfig{});
+        EXPECT_EQ(kernel.get_watcher_kernel_id(), -1);
+    });
+    options.set_watcher_enabled(was_enabled);
+}
+
 TEST_F(OfflineKernelCompileMockFixture, CPU_CBCompileConfigsFromProgramDeduplicatesOverlappingCbIndex) {
     Program program = CreateProgram();
     const CoreRange left_core(CoreCoord{0, 0}, CoreCoord{0, 0});
@@ -194,6 +205,26 @@ TEST_F(OfflineKernelCompileMockFixture, CPU_CompileKernelOfflineRejectsEmptyOutp
     EXPECT_THROW(experimental::CompileKernelOffline(kReaderKernelPath, kReaderDmConfig, params), std::invalid_argument);
 }
 
+TEST_F(OfflineKernelCompileMockFixture, CPU_CompileKernelOfflineRejectsIncompleteExplicitEnvironment) {
+    using Params = experimental::OfflineKernelCompileParams;
+    Params params{
+        .mode = Params::ExplicitProduct{
+            .arch = ARCH::BLACKHOLE,
+            .core_descriptor = "blackhole_140_arch.yaml",
+            .soc_descriptor = "blackhole_140_arch.yaml",
+        },
+        .output_dir = fs::temp_directory_path() / "trex-explicit-env-output",
+        .cb_compile_configs = {},
+        .environment = Params::ExplicitEnvironment{
+            .root_dir = fs::path("/tmp/tt-metal-root-that-does-not-exist"),
+            .cache_dir = fs::temp_directory_path() / "trex-explicit-env-cache",
+        },
+    };
+    EXPECT_THROW(
+        experimental::CompileKernelOffline(kReaderKernelPath, kReaderDmConfig, params),
+        std::invalid_argument);
+}
+
 // Returns the number of subdirectories directly under `dir` whose names parse as decimal digits
 // (i.e. compile-hash buckets). Returns 0 if `dir` does not exist.
 size_t count_compile_hash_subdirs(const fs::path& dir) {
@@ -225,10 +256,6 @@ bool contains_nonempty_elf(const fs::path& dir) {
 }
 
 TEST_F(OfflineKernelCompileMockFixture, CPU_CompileKernelOfflineEmitsExpectedSubtreeForReaderKernel) {
-    if (offline_compile_unsupported_under_simulator()) {
-        GTEST_SKIP() << "CompileKernelOffline has no precompiled firmware for the simulator build_key "
-                        "(multi-erisc disabled); skipping under TT_METAL_SIMULATOR.";
-    }
     ScopedTempDir output_dir("tt_metal_offline_compile_smoke");
 
     using Params = experimental::OfflineKernelCompileParams;
@@ -259,10 +286,6 @@ TEST_F(OfflineKernelCompileMockFixture, CPU_CompileKernelOfflineEmitsExpectedSub
 // requires slow dispatch, which always resolves to WORKER and cannot catch an
 // offline/runtime ETH build-key mismatch (#53160).
 TEST_F(AnyDispatchMeshDeviceFixture, RuntimePrecompiledHitLoadsWithoutJit) {
-    if (offline_compile_unsupported_under_simulator()) {
-        GTEST_SKIP() << "CompileKernelOffline has no precompiled firmware for the simulator build_key "
-                        "(multi-erisc disabled); skipping under TT_METAL_SIMULATOR.";
-    }
     if (offline_compile_unsupported_with_fabric_defines()) {
         GTEST_SKIP() << "Fabric is active, so CreateKernel injects fabric defines that CompileKernelOffline "
                         "cannot reproduce; the offline bucket is keyed on a different compile hash.";
@@ -281,10 +304,6 @@ TEST_F(AnyDispatchMeshDeviceFixture, RuntimePrecompiledHitLoadsWithoutJit) {
 }
 
 TEST_F(AnyDispatchMeshDeviceFixture, RuntimePrecompiledHitWithCbMetadataLoadsWithoutJit) {
-    if (offline_compile_unsupported_under_simulator()) {
-        GTEST_SKIP() << "CompileKernelOffline has no precompiled firmware for the simulator build_key "
-                        "(multi-erisc disabled); skipping under TT_METAL_SIMULATOR.";
-    }
     if (offline_compile_unsupported_with_fabric_defines()) {
         GTEST_SKIP() << "Fabric is active, so CreateKernel injects fabric defines that CompileKernelOffline "
                         "cannot reproduce; the offline bucket is keyed on a different compile hash.";

@@ -33,6 +33,29 @@ void MemoryPinImpl::add_final_release_callback(std::function<void()> callback) {
     final_release_state_->callbacks.push_back(std::move(callback));
 }
 
+std::shared_ptr<void> MemoryPinImpl::share_backing() const {
+    if (is_empty()) {
+        return {};
+    }
+    struct BackingLease {
+        BackingLease(const std::function<void()>& increment, const std::function<void()>& decrement) :
+            decrement_(decrement) {
+            if (increment) {
+                increment();
+            }
+        }
+        ~BackingLease() {
+            if (decrement_) {
+                decrement_();
+            }
+        }
+        std::function<void()> decrement_;
+    };
+    // This owner deliberately has no FinalReleaseState: a cache entry must not keep its own
+    // last-user-pin eviction callback alive. UMD receipts retain only this backing lease.
+    return std::make_shared<BackingLease>(inc_, dec_);
+}
+
 void MemoryPinImpl::maybe_increment() {
     if (inc_) {
         inc_();

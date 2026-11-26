@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -51,8 +52,13 @@ struct CachedBinary {
     ll_api::BinaryMetadata metadata;
 };
 
+struct BinaryCacheEntry {
+    std::unique_ptr<const CachedBinary> binary;
+    std::exception_ptr failure;
+};
+
 struct BinaryCache {
-    std::unordered_map<std::string, std::unique_ptr<const CachedBinary>> map;
+    std::unordered_map<std::string, std::shared_ptr<BinaryCacheEntry>> map;
     std::mutex mutex;
     std::condition_variable cvar;
 };
@@ -72,11 +78,27 @@ const CachedBinary& get_cached_binary(
     BinaryCache& cache = binary_cache();
 
     std::unique_lock lock(cache.mutex);
-    auto [slot, inserted] = cache.map.try_emplace(path);
-    const CachedBinary* ptr = nullptr;
-    if (inserted) {
-        // We're the first with PATH. Create and insert.
-        lock.unlock();
+    std::shared_ptr<BinaryCacheEntry> entry;
+    bool producer = false;
+    {
+        const auto slot = cache.map.find(path);
+        if (slot == cache.map.end()) {
+            entry = std::make_shared<BinaryCacheEntry>();
+            cache.map.emplace(path, entry);
+            producer = true;
+        } else {
+            entry = slot->second;
+        }
+    }
+    if (!producer) {
+        cache.cvar.wait(lock, [&] { return entry->binary || entry->failure; });
+        if (entry->failure) std::rethrow_exception(entry->failure);
+        TT_ASSERT(entry->binary->image.get_loading() == loading);
+        return *entry->binary;
+    }
+    lock.unlock();
+    std::unique_ptr<const CachedBinary> binary;
+    try {
         // Single ELF open: harvest metadata from the pristine ELF first (from_elf may transform it in
         // place for XIP), then pack the device image.
         ll_api::ElfFile elf;
@@ -92,25 +114,19 @@ const CachedBinary& get_cached_binary(
         if (update_callback) {
             update_callback(image);
         }
-        auto* mutable_ptr = new CachedBinary{.image = std::move(image), .metadata = std::move(metadata)};
-
+        binary = std::make_unique<const CachedBinary>(CachedBinary{.image = std::move(image), .metadata = std::move(metadata)});
+    } catch (...) {
         lock.lock();
-        // maps have iterator stability, so SLOT is still valid.
-        slot->second = decltype(slot->second)(mutable_ptr);
-        ptr = mutable_ptr;
-        // We can't wake just those waiting on this slot, so wake them
-        // all. Should be a rare event anyway.
+        entry->failure = std::current_exception();
+        // Existing waiters keep this failed attempt; a new caller can retry.
+        cache.map.erase(path);
         cache.cvar.notify_all();
-    } else {
-        if (!slot->second) {
-            // Someone else is creating the initial entry, wait for them.
-            cache.cvar.wait(lock, [=] { return bool(slot->second); });
-        }
-        ptr = slot->second.get();
-        TT_ASSERT(ptr->image.get_loading() == loading);
+        throw;
     }
-
-    return *ptr;
+    lock.lock();
+    entry->binary = std::move(binary);
+    cache.cvar.notify_all();
+    return *entry->binary;
 }
 
 }  // namespace

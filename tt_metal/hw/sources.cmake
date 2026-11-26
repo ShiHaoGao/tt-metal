@@ -26,6 +26,7 @@ set(HW_JIT_API_HEADERS
     inc/api/debug/ring_buffer.h
     inc/api/debug/waypoint.h
     inc/api/debug/kernel_profiler.hpp
+    inc/api/debug/profiler_counter.hpp
     inc/api/numeric/bfloat16.h
     inc/api/numeric/float32.h
     inc/api/numeric/int32.h
@@ -237,11 +238,13 @@ set(HW_JIT_API_HEADERS
     inc/hostdev/device_print_common.h
     inc/hostdev/device_print_structures.h
     inc/hostdev/profiler_common.h
+    inc/hostdev/noc_counters.h
     inc/hostdev/profiler_zone_id.h
     inc/hostdev/realtime_profiler_msgs.h
     inc/hostdev/remote_dfb_constants.h
     inc/hostdev/remote_dfb_config_layout.h
     inc/hostdev/streaming_profiler_common.h
+    inc/hostdevcommon/dispatch_timing.hpp
     inc/hostdev/rta_constants.h
     inc/hostdev/socket.h
     inc/hostdev/fabric_edm_packet_header.hpp

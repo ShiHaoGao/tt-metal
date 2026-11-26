@@ -5,11 +5,14 @@
 #pragma once
 
 #include <tt-metalium/buffer.hpp>
+#include "impl/allocator/allocator.hpp"
+#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/hal_types.hpp>
 #include <tt-metalium/sub_device_types.hpp>
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 
@@ -24,6 +27,12 @@ public:
         ALLOCATION_REQUESTED,
         ALLOCATED,
         DEALLOCATED,
+    };
+    struct Lifetime {
+        std::mutex mutex;
+        std::atomic<size_t> l1_pins{0};
+        std::shared_ptr<AllocatorImpl::AllocationRegistration> registration;
+        std::atomic<AllocationStatus> allocation_status{AllocationStatus::ALLOCATION_REQUESTED};
     };
 
     BufferImpl(
@@ -54,9 +63,16 @@ public:
         std::optional<bool> bottom_up = std::nullopt,
         std::optional<SubDeviceId> sub_device_id = std::nullopt);
 
+    static void validate_scoped_parameters(
+        const SubDeviceL1Scope::Lease& lease, DeviceAddr size, DeviceAddr page_size,
+        BufferType buffer_type, const BufferShardingArgs& sharding_args);
+    static std::shared_ptr<Buffer> create_scoped(
+        const SubDeviceL1Scope& scope, DeviceAddr size, DeviceAddr page_size,
+        BufferType buffer_type, const BufferShardingArgs& sharding_args, std::optional<bool> bottom_up);
+
     std::shared_ptr<Buffer> view(Buffer& self, const BufferRegion& region);
 
-    bool is_allocated() const { return allocation_status_ == AllocationStatus::ALLOCATED; }
+    bool is_allocated() const { return lifetime_->allocation_status == AllocationStatus::ALLOCATED; }
     HalMemType memory_type() const;
     bool is_valid_region(const BufferRegion& region) const;
     bool is_valid_partial_region(const BufferRegion& region) const;
@@ -65,11 +81,11 @@ public:
     std::shared_ptr<Buffer> root_buffer(Buffer& self);
     BufferRegion root_buffer_region() const { return BufferRegion(root_buffer_offset_, size_); }
     std::optional<SubDeviceId> sub_device_id() const { return sub_device_id_; }
-    void mark_as_deallocated() { allocation_status_ = AllocationStatus::DEALLOCATED; }
 
-    void allocate_impl(Buffer& self);
-    void deallocate(Buffer& self);
-    void deallocate_impl(Buffer& self);
+    enum class DeallocationMode { Explicit, Destruction };
+    void allocate_impl(Buffer& self, const SubDeviceL1Scope::Lease* lease = nullptr);
+    void deallocate(Buffer& self, DeallocationMode mode = DeallocationMode::Explicit);
+    void deallocate_impl(Buffer& self, DeallocationMode mode);
     DeviceAddr translate_page_address(const Buffer& self, DeviceAddr offset, uint32_t bank_id) const;
 
     void set_per_core_addresses(std::unordered_map<CoreCoord, DeviceAddr> addrs) {
@@ -86,8 +102,12 @@ public:
 
     std::optional<SubDeviceManagerId> sub_device_manager_id_;
     AllocatorImpl* allocator_ = nullptr;
+    std::optional<SubDeviceL1Scope> l1_scope_;
 
-    AllocationStatus allocation_status_ = AllocationStatus::ALLOCATION_REQUESTED;
+    // Kept behind a movable owner because BufferImpl is moved into Buffer.
+    std::shared_ptr<Lifetime> lifetime_ = std::make_shared<Lifetime>();
+    ChipId lifetime_device_id_ = 0;
+    bool lifetime_emule_ = false;
     bool hooked_allocation_ = false;
     DeviceAddr address_ = 0;
 
@@ -98,6 +118,8 @@ public:
     std::optional<BufferDistributionSpec> buffer_distribution_spec_;
 
     bool per_core_allocation_ = false;
+    experimental::per_core_allocation::AddressMode per_core_address_mode_ =
+        experimental::per_core_allocation::AddressMode::Independent;
     std::unordered_map<CoreCoord, DeviceAddr> per_core_addresses_;
 
     // Lockstep only across the cores this buffer occupies, rather than every core on the device.
@@ -108,6 +130,12 @@ public:
 
     size_t unique_id_ = 0;
     static std::atomic<size_t> next_unique_id;
+
+private:
+    BufferImpl(
+        const SubDeviceL1Scope& scope, const SubDeviceL1Scope::Lease& lease,
+        DeviceAddr size, DeviceAddr page_size, BufferType buffer_type,
+        const BufferShardingArgs& sharding_args, std::optional<bool> bottom_up);
 };
 
 }  // namespace tt::tt_metal

@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "hostdev/profiler_zone_id.h"
+#include "hostdev/worker_stream_state_contract.h"
 
 #include <enchantum/enchantum.hpp>
 #include <fmt/base.h>
@@ -256,11 +257,20 @@ void JitBuildEnv::init(
     const std::map<std::string, std::string>& device_kernel_defines) {
     this->rtoptions_ = &rtoptions;
     // Paths
-    this->root_ = rtoptions.get_root_dir();
+    const auto& resources = rtoptions.get_runtime_resource_paths();
+    const auto directory = [](const fs::path& path) {
+        auto value = path.string();
+        if (value.empty() || value.back() != '/') value += '/';
+        return value;
+    };
+    this->root_ = directory(resources.assets);
+    this->generated_root_ = directory(resources.generated);
     this->out_root_ = get_cache_root(rtoptions);
 
     this->arch_ = config.arch;
     this->max_dfbs_ = config.max_dfbs;
+    TT_FATAL(config.hal != nullptr, "JIT build environment requires an explicit HAL");
+    this->l1_alignment_ = config.hal->get_alignment(HalMemType::L1);
 
     // Tools
     const static bool use_ccache = std::getenv("TT_METAL_CCACHE_KERNEL_SUPPORT") != nullptr;
@@ -274,7 +284,7 @@ void JitBuildEnv::init(
     // Use local sfpi for development
     // Use system sfpi for production to avoid packaging it
     // Ordered by precedence
-    const std::array<std::string, 2> sfpi_roots = {this->root_ + "runtime/sfpi", "/opt/tenstorrent/sfpi"};
+    const std::array<std::string, 2> sfpi_roots = {this->generated_root_ + "sfpi", "/opt/tenstorrent/sfpi"};
 
     bool sfpi_found = false;
     for (unsigned i = 0; i < 2; ++i) {
@@ -345,9 +355,18 @@ void JitBuildEnv::init(
         // effect on generated code.
         "--param=min-pagesize=0 ";
 
+    // The canonical host/firmware ABI participates in the same defines and
+    // final key used by JIT output and precompiled-bundle selection. Callers
+    // may repeat that value, but cannot select another firmware ABI.
+    auto defines = device_kernel_defines;
+    const auto worker_abi_version = std::to_string(tt::worker_stream_state::kVersion);
+    const auto worker_abi = defines.emplace("TT_WORKER_STREAM_STATE_ABI_VERSION", worker_abi_version).first;
+    TT_FATAL(worker_abi->second == worker_abi_version,
+             "Worker stream-state ABI override differs from the canonical host/firmware version");
+
     // Defines
     this->defines_ = "";
-    for (const auto& device_kernel_define : device_kernel_defines) {
+    for (const auto& device_kernel_define : defines) {
         this->defines_ += "-D" + device_kernel_define.first + "=" + device_kernel_define.second + " ";
     }
     this->defines_ += "-DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 ";
@@ -573,8 +592,10 @@ JitBuildState::JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& 
     // Anything that is arch-specific should be added to HalJitBuildQueryInterface instead of here.
     if (build_config.core_type == HalProgrammableCoreType::TENSIX &&
         build_config.processor_class == HalProcessorClassType::COMPUTE) {
-        this->default_compile_opt_level_ = "O3";
-        this->default_linker_opt_level_ = "O3";
+        if (!build_config.is_fw) {
+            this->default_compile_opt_level_ = "O3";
+            this->default_linker_opt_level_ = "O3";
+        }
         this->includes_ += "-I" + env_.gpp_include_dir_ + " ";
         this->process_defines_at_compile_ = false;
     } else if (build_config.core_type == HalProgrammableCoreType::ACTIVE_ETH && build_config.is_cooperative) {
@@ -636,7 +657,7 @@ JitBuildState::JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& 
         this->lflags_ += common_flags;
     }
 
-    this->linker_script_ = env_.root_ + jit_build_query.linker_script(params);
+    this->linker_script_ = env_.generated_root_ + jit_build_query.linker_script(params);
 
     // Source files
     {
@@ -665,7 +686,7 @@ JitBuildState::JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& 
     {
         auto it = std::back_inserter(this->extra_link_objs_);
         for (const auto& obj : jit_build_query.link_objs(params)) {
-            fmt::format_to(it, "{}{} ", env_.root_, obj);
+            fmt::format_to(it, "{}{} ", env_.generated_root_, obj);
         }
     }
 
@@ -948,9 +969,10 @@ void JitBuildState::link(const string& out_dir, const JitBuildSettings* settings
     // Append user args
     cmd += fmt::format("-{} ", settings ? settings->get_linker_opt_level() : this->default_linker_opt_level_);
 
-    // Elf file has dependencies other than object files:
+    // Compiled sources are tracked separately; the ELF also depends on:
     // 1. Linker script
     // 2. Weakened firmware elf (for kernels)
+    // 3. Extra link objects compiled offline
     std::vector<std::string> link_deps = {this->linker_script_};
     if (!this->is_fw_) {
         link_deps.push_back(this->weakened_firmware_name_);
@@ -958,6 +980,9 @@ void JitBuildState::link(const string& out_dir, const JitBuildSettings* settings
             cmd += "-Wl,--just-symbols=";
         }
         cmd += this->weakened_firmware_name_ + " ";
+    }
+    for (auto& obj : jit_build::utils::tokenize_flags(this->extra_link_objs_)) {
+        link_deps.push_back(std::move(obj));
     }
 
     // Append common args provided by the build state
@@ -1216,9 +1241,11 @@ tt::jit_build::TargetRecipe JitBuildState::export_target_recipe(const JitBuildSe
 
     // Build defines: start with build-state base, then enrich with kernel-specific defines.
     std::vector<std::string> defines = tt::jit_build::utils::tokenize_flags(defines_);
-    if (settings && process_defines_at_compile_) {
-        settings->process_defines([&defines](const std::string& define, const std::string& value) {
-            defines.push_back(fmt::format("-D{}={}", define, value));
+    if (settings) {
+        settings->process_defines([&defines, this](const std::string& define, const std::string& value) {
+            if (process_defines_at_compile_ || define == "DEBUG_PRINT_ENABLED") {
+                defines.push_back(fmt::format("-D{}={}", define, value));
+            }
         });
     }
     if (settings) {

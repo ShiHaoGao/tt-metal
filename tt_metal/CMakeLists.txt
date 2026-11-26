@@ -138,6 +138,7 @@ target_include_directories(
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/api>"
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/api>"
+        "$<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/generated>"
     PRIVATE
         api/tt-metalium # FIXME: Re-home the tests and remove this
 )
@@ -153,13 +154,22 @@ if(TT_METAL_USE_EMULE)
     target_link_libraries(tt_metal PRIVATE tt-emule::runtime)
 endif()
 
-add_dependencies(tt_metal hw_toolchain)
+# Device resources are owned by final SDK JIT/device consumers.
+add_dependencies(tt_metal tt_metal_version_header)
+# Only this translation unit records the SDK configuration. Keep that fact out
+# of public headers and avoid changing every SDK object's compile command.
+set_property(
+    SOURCE impl/build_identity.cpp
+    APPEND PROPERTY COMPILE_DEFINITIONS "TT_METAL_BUILD_TYPE=\"$<CONFIG>\""
+)
 
 set_target_properties(
     tt_metal
     PROPERTIES
         INSTALL_RPATH
-            "/opt/openmpi-v5.0.7-ulfm/lib;$ORIGIN"
+            "$ORIGIN"
+        INSTALL_RPATH_USE_LINK_PATH
+            FALSE
         ADDITIONAL_CLEAN_FILES
             "${PROJECT_BINARY_DIR}/lib;${PROJECT_BINARY_DIR}/obj"
 )
@@ -171,6 +181,7 @@ endif()
 # Allow internal files to access the public API "by default" and without the
 # scoping that external consumers must use.  Scoping may still be used if desired.
 include_directories(
+    ${PROJECT_BINARY_DIR}/generated
     api
     api/tt-metalium
     ${CMAKE_CURRENT_BINARY_DIR}/api
@@ -186,6 +197,13 @@ add_subdirectory(tools)
 add_subdirectory(impl)
 add_subdirectory(detail)
 add_subdirectory(distributed)
+# Preserve non-system MPI directories from the actual linked target closure.
+# FindMPI may expose an interface target rather than a shared imported target,
+# so let CMake collect link paths instead of guessing an MPI installation root.
+# Single-host builds retain only the SDK-local $ORIGIN runtime search path.
+if(ENABLE_DISTRIBUTED AND TARGET OpenMPI::MPI)
+    set_property(TARGET tt_metal PROPERTY INSTALL_RPATH_USE_LINK_PATH TRUE)
+endif()
 add_subdirectory(fabric)
 add_subdirectory(impl/experimental/udm)
 add_subdirectory(impl/experimental/noc_estimator)
@@ -194,6 +212,13 @@ if(TT_METAL_BUILD_TESTS)
 endif()
 
 if(TT_INSTALL)
+    # Native deployment adapters consume these SDK-private ownership types.
+    install(FILES llrt/worker_stream_state_provider.hpp
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/llrt COMPONENT metalium-dev)
+    install(FILES impl/context/worker_stream_state_client.hpp
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/impl/context COMPONENT metalium-dev)
+    install(DIRECTORY "${PROJECT_BINARY_DIR}/generated/tt-metalium/hal"
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/tt-metalium COMPONENT metalium-dev)
     install(
         TARGETS
             tt_metal
@@ -233,3 +258,24 @@ if(TT_INSTALL)
             DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/metalium-thirdparty
     )
 endif()
+
+# These tools open devices or compile SDK firmware; reusable host owners stay separate.
+foreach(_device_resource_consumer
+    lightmetal_runner
+    mem_bench
+    precompile_fw
+)
+    if(TARGET ${_device_resource_consumer})
+        add_dependencies(${_device_resource_consumer} hw_toolchain)
+    endif()
+endforeach()
+
+# Validation executables exist only when TT_METAL_BUILD_TESTS is enabled.
+foreach(_device_resource_consumer
+    tt-metalium-validation-smoke
+    tt-metalium-validation-basic
+)
+    if(TARGET ${_device_resource_consumer})
+        add_dependencies(${_device_resource_consumer} hw_toolchain)
+    endif()
+endforeach()

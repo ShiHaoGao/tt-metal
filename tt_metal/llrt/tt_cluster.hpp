@@ -27,7 +27,7 @@
 #include <umd/device/cluster.hpp>
 #include <umd/device/driver_atomics.hpp>
 #include <umd/device/cluster_descriptor.hpp>
-#include <umd/device/chip_helpers/sysmem_buffer.hpp>
+#include <tt-umd/chip_helpers/sysmem_buffer.hpp>
 #include <umd/device/types/core_coordinates.hpp>
 #include <umd/device/types/io_window_config.hpp>
 #include <umd/device/soc_descriptor.hpp>
@@ -73,7 +73,9 @@ public:
     Cluster(const Cluster&) = delete;
     Cluster(Cluster&& other) noexcept = delete;
 
-    Cluster(llrt::RunTimeOptions& rtoptions);
+    Cluster(
+        llrt::RunTimeOptions& rtoptions,
+        tt_metal::PhysicalChipDiscovery physical_chip_discovery = tt_metal::PhysicalChipDiscovery::AllConnected);
     ~Cluster();
 
     std::unordered_map<ChipId, EthCoord> get_user_chip_ethernet_coordinates() const;
@@ -240,7 +242,8 @@ public:
         void* buffer,
         size_t sysmem_buffer_size,
         bool map_to_noc = false,
-        tt::umd::DeviceBufferAccess device_access = tt::umd::DeviceBufferAccess::READ_WRITE) const;
+        tt::umd::DeviceBufferAccess device_access = tt::umd::DeviceBufferAccess::READ_WRITE,
+        std::shared_ptr<void> borrowed_backing = {}) const;
 
     int get_device_aiclk(const ChipId& chip_id) const;
 
@@ -498,6 +501,7 @@ private:
     // Cluster depends on RunTimeOptions and Hal to set up, but they're all initialized/accessed by MetalContext, so
     // keep a local reference for init.
     const llrt::RunTimeOptions& rtoptions_;
+    const tt_metal::PhysicalChipDiscovery physical_chip_discovery_;
     const tt_metal::Hal* hal_ = nullptr;
 };
 

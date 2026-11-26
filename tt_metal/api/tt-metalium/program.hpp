@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <vector>
+#include "hostdev/worker_stream_state_contract.h"
 
 namespace tt::tt_metal {
 
@@ -46,6 +47,15 @@ public:
 
     void set_runtime_id(ProgramId id);
     ProgramId get_runtime_id() const;
+    // One enqueue's explicit invocation identity; zero disables qualified timing.
+    void set_dispatch_timing_occurrence(uint64_t occurrence);
+    uint64_t get_dispatch_timing_occurrence() const;
+
+    // Set before compilation or kernel-group projection. This is an explicit
+    // worker-state contract, independent of kernel source/body mode. Program
+    // ownership requires an admitted firmware provider and exclusive lifetime.
+    void set_worker_stream_state_owner(tt::worker_stream_state::Owner owner);
+    tt::worker_stream_state::Owner get_worker_stream_state_owner() const;
 
     //////////////////////////////
     // Buffer related functions:

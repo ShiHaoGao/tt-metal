@@ -31,6 +31,7 @@
 #include <tt-metalium/core_coord.hpp>
 #include <tt-metalium/dispatch_core_common.hpp>  // For DispatchCoreConfig
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
+#include <tt-metalium/experimental/context/device_profiler_config.hpp>
 #include "hostdevcommon/fabric_telemetry_msgs.h"
 
 // Forward declarations — full definitions not needed in this header
@@ -182,13 +183,20 @@ inline constexpr uint32_t STREAMING_PROFILER_SPOOL_MB_MAX = 4095;
 inline constexpr uint32_t STREAMING_PROFILER_FIFO_MB_DEFAULT = 128;
 inline constexpr uint32_t STREAMING_PROFILER_FIFO_MB_MAX = 2048;  // FIFO size must be a power of two
 
+// Source assets and generated device resources have distinct owners.
+struct RuntimeResourcePaths {
+    std::filesystem::path assets;
+    std::filesystem::path generated;
+};
+
 class RunTimeOptions {
     std::string root_dir;
+    RuntimeResourcePaths runtime_resource_paths_;
 
     bool is_cache_dir_env_var_set = false;
     std::string cache_dir_;
 
-    std::string logs_dir_ = (std::filesystem::current_path() / "").string();
+    std::string logs_dir_;
 
     bool is_kernel_dir_env_var_set = false;
     std::string kernel_dir;
@@ -478,12 +486,27 @@ class RunTimeOptions {
     SanitizerSettings sanitizer_settings;
 
 public:
+    struct ExplicitBuildOptions {
+        std::string root_dir;
+        std::optional<std::string> cache_dir;
+        tt_metal::DeviceProfilerMode profiler_mode = tt_metal::DeviceProfilerMode::Disabled;
+        std::optional<std::filesystem::path> generated_root;
+    };
+
     RunTimeOptions();
+    explicit RunTimeOptions(std::optional<tt_metal::DeviceProfilerMode> profiler_mode);
+    // Construct the subset of runtime options needed by offline compilation
+    // without consulting process environment variables, the current working
+    // directory, or the process-global root override.  This is the only
+    // construction path suitable for a hermetic compiler invocation.
+    // Asset, cache and explicitly supplied generated roots must be absolute.
+    explicit RunTimeOptions(ExplicitBuildOptions options);
     RunTimeOptions(const RunTimeOptions&) = delete;
     RunTimeOptions& operator=(const RunTimeOptions&) = delete;
 
     static void set_root_dir(const std::string& root_dir);
     const std::string& get_root_dir() const;
+    const RuntimeResourcePaths& get_runtime_resource_paths() const;
 
     bool is_cache_dir_specified() const { return this->is_cache_dir_env_var_set; }
     const std::string& get_cache_dir() const;
@@ -726,6 +749,8 @@ public:
     void set_test_mode_enabled(bool enable) { test_mode_enabled.store(enable, std::memory_order_relaxed); }
 
     bool get_profiler_enabled() const { return profiler_enabled; }
+    // Check an immutable deployment request without changing a live environment.
+    void validate_device_profiler_mode(tt_metal::DeviceProfilerMode mode) const;
     bool get_profiler_do_dispatch_cores() const { return profile_dispatch_cores; }
     bool get_profiler_sync_enabled() const { return profiler_sync_enabled; }
     bool get_profiler_trace_only() const { return profiler_trace_profiler; }
@@ -1079,6 +1104,7 @@ public:
     void resolve_mesh_coords_to_chip_ids(const tt::tt_metal::distributed::SystemMesh& system_mesh);
 
 private:
+    void apply_device_profiler_mode(tt_metal::DeviceProfilerMode mode);
     // Helper functions to parse feature-specific environment variables.
     void ParseFeatureEnv(RunTimeDebugFeatures feature, const tt_metal::Hal& hal);
     void ParseFeatureCoreRange(RunTimeDebugFeatures feature, const std::string& env_var, CoreType core_type);

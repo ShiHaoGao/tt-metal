@@ -95,16 +95,16 @@ public:
         // processor_id 0, so it can never coexist with the ncrisc ones.
         objs.reserve(4);
         if (params.is_fw and params.core_type != HalProgrammableCoreType::ACTIVE_ETH) {
-            objs.push_back("runtime/hw/lib/wormhole/tmu-crt0.o");
+            objs.push_back("hw/lib/wormhole/tmu-crt0.o");
         }
         if (params.core_type == HalProgrammableCoreType::TENSIX and
             params.processor_class == HalProcessorClassType::DM and params.processor_id == 1) {
             // ncrisc wormhole kernels have an exciting entry sequence
             if (params.is_fw) {
-                objs.push_back("runtime/hw/lib/wormhole/wh-iram-trampoline.o");
-                objs.push_back("runtime/hw/lib/wormhole/tdma_xmov.o");
+                objs.push_back("hw/lib/wormhole/wh-iram-trampoline.o");
+                objs.push_back("hw/lib/wormhole/tdma_xmov.o");
             } else {
-                objs.push_back("runtime/hw/lib/wormhole/wh-iram-start.o");
+                objs.push_back("hw/lib/wormhole/wh-iram-start.o");
             }
         }
         if ((params.core_type == HalProgrammableCoreType::TENSIX and
@@ -112,9 +112,9 @@ public:
             (params.core_type == HalProgrammableCoreType::IDLE_ETH and
              params.processor_class == HalProcessorClassType::DM and params.processor_id == 0)) {
             // Brisc and Idle Erisc.
-            objs.push_back("runtime/hw/lib/wormhole/noc.o");
+            objs.push_back("hw/lib/wormhole/noc.o");
         }
-        objs.push_back("runtime/hw/lib/wormhole/substitutes.o");
+        objs.push_back("hw/lib/wormhole/substitutes.o");
         return objs;
     }
 
@@ -205,7 +205,7 @@ public:
     }
 
     std::string linker_script(const Params& params) const override {
-        const std::string_view path = "runtime/hw/toolchain/wormhole";
+        const std::string_view path = "hw/toolchain/wormhole";
         std::string_view fork = params.is_fw ? "firmware" : "kernel";
         switch (params.core_type) {
             case HalProgrammableCoreType::TENSIX:
@@ -329,7 +329,9 @@ void Hal::initialize_wh(
              (addr < NOC_OVERLAY_START_ADDR + NOC_STREAM_REG_SPACE_SIZE * NOC_NUM_STREAMS)) ||
             ((addr >= NOC0_REGS_START_ADDR) && (addr < NOC0_REGS_START_ADDR + 0x1000)) ||
             ((addr >= NOC1_REGS_START_ADDR) && (addr < NOC1_REGS_START_ADDR + 0x1000)) ||
-            (addr == RISCV_DEBUG_REG_SOFT_RESET_0));
+            (addr == RISCV_DEBUG_REG_SOFT_RESET_0) ||
+            // Coherent sampling uses live high (+4), not the low-read latch (+8).
+            (addr == RISCV_DEBUG_REG_WALL_CLOCK_L || addr == RISCV_DEBUG_REG_WALL_CLOCK_L + sizeof(uint32_t)));
     };
 
     this->noc_xy_encoding_func_ = [](uint32_t x, uint32_t y) { return NOC_XY_ENCODING(x, y); };

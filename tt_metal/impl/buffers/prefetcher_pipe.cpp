@@ -33,7 +33,7 @@
 #include <vector>
 
 #include "hostdev/remote_dfb_config_layout.h"
-#include "llrt/hal/generated/dev_msgs.hpp"
+#include <tt-metalium/hal/generated/dev_msgs.hpp>
 #include "llrt/tt_cluster.hpp"
 #include "mesh_device.hpp"
 #include "distributed/mesh_device_impl.hpp"

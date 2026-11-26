@@ -68,6 +68,7 @@ public:
 
     tt::ARCH get_arch() const { return arch_; }
     uint32_t get_max_dfbs() const { return max_dfbs_; };
+    uint32_t get_l1_alignment() const { return l1_alignment_; }
     const tt::llrt::RunTimeOptions& get_rtoptions() const { return *rtoptions_; }
     const std::string& get_root_path() const { return root_; }
     const std::string& get_out_root_path() const { return out_root_; }
@@ -88,9 +89,11 @@ private:
 
     tt::ARCH arch_{tt::ARCH::Invalid};
     uint32_t max_dfbs_{};
+    uint32_t l1_alignment_{};
 
     // Paths
     std::string root_;
+    std::string generated_root_;
     std::string out_root_;
     std::string out_firmware_root_;
     std::string out_kernel_root_;

@@ -16,6 +16,12 @@ foreach(TEST_SRC ${PERF_MICROBENCH_TESTS_SRCS})
     string(REPLACE "wormhole" "wormhole_b0" TEST_TARGET ${TEST_TARGET})
 
     add_executable(${TEST_TARGET} ${TEST_SRC})
+    # The two table/serialization benchmarks are host-only; the remaining
+    # current source-list entries construct device workloads or open meshes.
+    if(NOT TEST_SRC STREQUAL "disaggregation/bench_kv_chunk_address_table.cpp" AND
+       NOT TEST_SRC STREQUAL "disaggregation/bench_kv_chunk_address_table_serialization.cpp")
+        add_dependencies(${TEST_TARGET} hw_toolchain)
+    endif()
     tt_reuse_precompile_headers(${TEST_TARGET} metal_test_pch)
     target_link_libraries(${TEST_TARGET} PRIVATE test_metal_common_libs)
 

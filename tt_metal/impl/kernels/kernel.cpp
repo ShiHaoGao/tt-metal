@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <set>
+#include <stdexcept>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -31,6 +32,7 @@
 #include "impl/program/program_impl.hpp"
 #include "tt_memory.h"
 #include "tt_metal/jit_build/build_env_manager.hpp"
+#include "impl/experimental/native_kernel/native_kernel.hpp"
 #include "tt_metal/jit_build/genfiles.hpp"
 #include <umd/device/types/core_coordinates.hpp>
 #include <umd/device/types/arch.hpp>
@@ -43,6 +45,20 @@ namespace tt::tt_metal {
 namespace fs = std::filesystem;
 
 namespace {
+void validate_user_defines(const std::map<std::string, std::string>& defines) {
+    TT_FATAL(
+        !defines.contains("TT_METAL_NATIVE_BODY"),
+        "TT_METAL_NATIVE_BODY is reserved for the typed KernelBodyMode configuration");
+}
+
+void set_kernel_body_mode(JitBuildOptions& options, KernelBodyMode mode) {
+    TT_FATAL(mode == KernelBodyMode::Sdk || mode == KernelBodyMode::Native, "Unknown kernel body mode");
+    TT_FATAL(
+        mode != KernelBodyMode::Native || options.build_env.get_arch() == tt::ARCH::BLACKHOLE,
+        "Native kernel bodies require the Blackhole Tensix startup ABI");
+    options.body_mode = mode;
+}
+
 // Kernel path resolve:
 //
 // If the path is not an absolute path, then it must be resolved relative to:
@@ -128,6 +144,15 @@ KernelSource KernelSource::from_source(const std::string& source_code) {
     return KernelSource(source_code, SOURCE_CODE, fs::path{});
 }
 
+KernelBuildContext KernelBuildContext::from_runtime(ContextId context_id) {
+    auto& context = MetalContext::instance(context_id);
+    auto* watcher = context.watcher_server().get();
+    TT_FATAL(
+        watcher || context.get_cluster().is_mock_or_emulated(),
+        "Watcher server is unavailable, and the target is not a mock or emulated device");
+    return {context.hal(), context.rtoptions(), watcher};
+}
+
 Kernel::Kernel(
     ContextId context_id,
     HalProgrammableCoreType programmable_core_type,
@@ -144,10 +169,45 @@ Kernel::Kernel(
     const std::vector<std::string>& common_runtime_arg_names,
     const std::vector<TensorBindingHandle>& tensor_binding_handles,
     const KernelCrtaLayout& crta_layout) :
+    Kernel(
+        KernelBuildContext::from_runtime(context_id),
+        context_id,
+        programmable_core_type,
+        processor_class,
+        kernel_src,
+        core_range_set,
+        compile_args,
+        defines,
+        named_compile_args,
+        is_metal2_kernel,
+        dataflow_buffer_binding_handles,
+        semaphore_binding_handles,
+        runtime_arg_names,
+        common_runtime_arg_names,
+        tensor_binding_handles,
+        crta_layout) {}
+
+Kernel::Kernel(
+    const KernelBuildContext& build_context,
+    ContextId context_id,
+    HalProgrammableCoreType programmable_core_type,
+    HalProcessorClassType processor_class,
+    const KernelInput& input,
+    const CoreRangeSet& core_range_set,
+    const std::vector<uint32_t>& compile_args,
+    const std::map<std::string, std::string>& defines,
+    const std::unordered_map<std::string, uint32_t>& named_compile_args,
+    bool is_metal2_kernel,
+    const DataflowBufferBindingHandleMap& dataflow_buffer_binding_handles,
+    const SemaphoreBindingHandleMap& semaphore_binding_handles,
+    const std::vector<std::string>& runtime_arg_names,
+    const std::vector<std::string>& common_runtime_arg_names,
+    const std::vector<TensorBindingHandle>& tensor_binding_handles,
+    const KernelCrtaLayout& crta_layout) :
     context_id_(context_id),
     programmable_core_type_(programmable_core_type),
     processor_class_(processor_class),
-    kernel_src_(kernel_src),
+    input_(input),
     core_range_set_(core_range_set),
     compile_time_args_(compile_args),
     named_compile_time_args_(named_compile_args),
@@ -162,10 +222,13 @@ Kernel::Kernel(
     core_with_max_runtime_args_({0, 0}),
     defines_(defines),
     watcher_assert_enabled_(
-        tt::tt_metal::MetalContext::instance(context_id).rtoptions().get_watcher_enabled() &&
-        !tt::tt_metal::MetalContext::instance(context_id).rtoptions().watcher_assert_disabled()),
+        build_context.options.get_watcher_enabled() && !build_context.options.watcher_assert_disabled()),
     watcher_count_word_offset_(watcher_assert_enabled_ ? 1 : 0) {
-    this->register_kernel_with_watcher();
+    validate_user_defines(defines_);
+    TT_FATAL(
+        !is_external_binary() || !build_context.options.get_watcher_enabled(),
+        "Native ELF support does not implement Watcher deployment");
+    this->register_kernel_with_watcher(build_context.watcher);
 
     size_t max_x = 0, max_y = 0;
     for (auto core_range : this->core_range_set_.ranges()) {
@@ -184,20 +247,20 @@ Kernel::Kernel(
     this->core_to_runtime_args_data_ = {max_x + 1, std::vector<RuntimeArgsData>(max_y + 1, RuntimeArgsData{})};
 }
 
-void Kernel::register_kernel_with_watcher() {
-    auto& watcher = MetalContext::instance(context_id_).watcher_server();
+void Kernel::register_kernel_with_watcher(WatcherServer* watcher) {
+    if (is_external_binary()) {
+        watcher_kernel_id_ = watcher ? watcher->register_kernel(name()) : -1;
+        return;
+    }
     if (!watcher) {
-        // Null for mock and emulated targets (no watcher created); nothing to register.
-        TT_FATAL(
-            MetalContext::instance(context_id_).get_cluster().is_mock_or_emulated(),
-            "Watcher server is unavailable, and the target is not a mock or emulated device");
+        // Offline and mock/emulated runtime construction can omit the watcher.
         this->watcher_kernel_id_ = -1;
         return;
     }
-    if (this->kernel_src_.source_type_ == KernelSource::FILE_PATH) {
-        this->watcher_kernel_id_ = watcher->register_kernel(this->kernel_src_.source_);
+    if (this->kernel_source().source_type_ == KernelSource::FILE_PATH) {
+        this->watcher_kernel_id_ = watcher->register_kernel(this->kernel_source().source_);
     } else {
-        TT_FATAL(this->kernel_src_.source_type_ == KernelSource::SOURCE_CODE, "Unsupported kernel source type!");
+        TT_FATAL(this->kernel_source().source_type_ == KernelSource::SOURCE_CODE, "Unsupported kernel source type!");
         this->watcher_kernel_id_ = watcher->register_kernel(this->name());
     }
 }
@@ -213,7 +276,15 @@ void Kernel::register_kernel_elf_paths_with_watcher(IDevice& device, const std::
     watcher->register_kernel_elf_paths(this->watcher_kernel_id_, paths);
 }
 
-std::string Kernel::name() const { return this->kernel_src_.name(); }
+std::string Kernel::name() const {
+    if (is_native()) {
+        return std::string(native_images().images.front().label());
+    }
+    if (is_published_dispatch()) {
+        return published_dispatch_images().label;
+    }
+    return kernel_source().name();
+}
 
 const std::set<CoreCoord>& Kernel::logical_cores() const { return this->logical_cores_; }
 
@@ -240,7 +311,15 @@ CoreType Kernel::get_kernel_core_type() const {
 
 const std::string& Kernel::get_full_kernel_name() const { return this->kernel_full_name_; }
 
+std::string Kernel::get_profiler_zone_src_id() const {
+    if (is_external_binary()) {
+        throw std::logic_error("External ELF has no source profiler identity");
+    }
+    return kernel_source().profiler_zone_src_id();
+}
+
 void Kernel::add_defines(const std::map<std::string, std::string>& defines) {
+    validate_user_defines(defines);
     this->defines_.insert(defines.begin(), defines.end());
 }
 
@@ -254,15 +333,15 @@ void Kernel::process_defines(
 void DataMovementKernel::process_defines(
     const std::function<void(const std::string& define, const std::string& value)> callback) const {
     Kernel::process_defines(callback);
+    callback("TT_METAL_NATIVE_BODY", this->config_.body_mode == KernelBodyMode::Native ? "1" : "0");
     callback("NOC_INDEX", std::to_string(this->config_.noc));
     callback("NOC_MODE", std::to_string(this->config_.noc_mode));
 }
 
 void ComputeKernel::process_defines(
     const std::function<void(const std::string& define, const std::string& value)> callback) const {
-    for (const auto& [define, value] : this->defines_) {
-        callback(define, value);
-    }
+    Kernel::process_defines(callback);
+    callback("TT_METAL_NATIVE_BODY", this->config_.body_mode == KernelBodyMode::Native ? "1" : "0");
     // pass default noc mode as compute does not need it, just for compile to pass
     callback("NOC_MODE", std::to_string(NOC_MODE::DM_DEDICATED_NOC));
 }
@@ -397,8 +476,8 @@ void Kernel::process_include_paths(const std::function<void(const std::string& p
     // For FILE_PATH kernels, add the kernel source directory to the include path.
     // This enables relative includes (e.g., #include "foo.inc") to work when the kernel
     // source is transformed and inlined (as with simplified compute kernel syntax).
-    if (kernel_src_.source_type_ == KernelSource::FILE_PATH) {
-        callback(kernel_src_.path_.parent_path().string());
+    if (kernel_source().source_type_ == KernelSource::FILE_PATH) {
+        callback(kernel_source().path_.parent_path().string());
     }
     for (const auto& path : this->resolved_compiler_include_paths_) {
         callback(path);
@@ -414,6 +493,9 @@ void Kernel::set_compiler_include_paths(const std::vector<std::filesystem::path>
 }
 
 bool Kernel::binaries_exist_on_disk(const IDevice* device, const std::string& binary_root) const {
+    if (is_external_binary()) {
+        return false;
+    }
     TT_ASSERT(this->expected_num_binaries() > 0, "Kernel {} expected at least one binary", this->name());
     const uint32_t core_type = MetalContext::instance(this->get_context_id())
                                    .hal()
@@ -437,6 +519,9 @@ bool Kernel::binaries_exist_on_disk(const IDevice* device, const std::string& bi
 }
 
 std::vector<std::string> Kernel::file_paths(const IDevice& device, const std::string& binary_root) const {
+    if (is_external_binary()) {
+        return {};
+    }
     std::vector<std::string> file_paths;
     file_paths.reserve(this->expected_num_binaries());
     const auto& hal = MetalContext::instance(this->get_context_id()).hal();
@@ -456,11 +541,18 @@ std::vector<std::string> Kernel::file_paths(const IDevice& device, const std::st
 }
 
 void Kernel::set_precompiled_config(experimental::PrecompiledKernelConfig config) {
+    TT_FATAL(!is_external_binary(), "External ELF cannot use source precompiled configuration");
     precompiled_config_ = std::move(config);
 }
 
 ll_api::BufRwInfo Kernel::query_buf_rw(const IDevice& device) const {
     ll_api::BufRwInfo info;
+    if (is_external_binary()) {
+        // External images have no source-cache entry. Until their immutable
+        // metadata is admitted here, retain every operation boundary.
+        info.opaque = true;
+        return info;
+    }
     const auto context_id = extract_context_id(&device);
     const auto& hal = MetalContext::instance(context_id).hal();
     const uint32_t core_type = hal.get_programmable_core_type_index(this->get_kernel_programmable_core_type());
@@ -551,6 +643,9 @@ ResolvedBufRw Kernel::resolve_buf_rw(const IDevice& device, const detail::Progra
 
 std::vector<std::string> Kernel::elf_paths_by_processor_index(
     const IDevice& device, const std::string& binary_root) const {
+    if (is_external_binary()) {
+        return {};
+    }
     const auto paths = this->file_paths(device, binary_root);
     std::vector<std::string> elf_paths;
     for (int binary_index = 0; binary_index < this->expected_num_binaries(); ++binary_index) {
@@ -586,6 +681,7 @@ uint8_t ComputeKernel::expected_num_binaries() const {
 }
 
 const std::vector<const ll_api::memory*>& Kernel::binaries(uint64_t build_key) const {
+    TT_FATAL(!is_external_binary(), "External ELF binaries do not have a source build key");
     auto iter = binaries_.find(build_key);
     TT_FATAL(iter != binaries_.end(), "binary not found");
     if (iter->second.size() != expected_num_binaries()) {
@@ -596,6 +692,14 @@ const std::vector<const ll_api::memory*>& Kernel::binaries(uint64_t build_key) c
             this->name());
     }
     return iter->second;
+}
+
+const std::vector<const ll_api::memory*>& Kernel::binaries(const IDevice& device) const {
+    if (is_external_binary()) {
+        return static_cast<const ExternalBinaryKernel&>(*this).owned_binaries();
+    }
+    return binaries(
+        BuildEnvManager::get_instance(extract_context_id(&device)).get_device_build_env(device.build_id()).build_key());
 }
 
 uint32_t DataMovementKernel::get_kernel_processor_type(int index) const {
@@ -620,11 +724,15 @@ uint32_t ComputeKernel::get_kernel_processor_type(int index) const {
 }
 
 std::string DataMovementKernel::config_hash() const {
-    return fmt::format(
+    std::string hash = fmt::format(
         "{}_{}_{}",
         enchantum::to_string(this->config_.processor),
         enchantum::to_string(this->config_.noc),
         enchantum::to_string(this->config_.noc_mode));
+    if (this->config_.body_mode == KernelBodyMode::Native) {
+        hash += "_native";
+    }
+    return hash;
 }
 
 std::string DramKernel::config_hash() const { return fmt::format("dram_{}", enchantum::to_string(this->config_.noc)); }
@@ -640,6 +748,11 @@ std::string EthernetKernel::config_hash() const {
 }
 
 std::string ComputeKernel::config_hash() const {
+    if (this->config_.body_mode == KernelBodyMode::Native) {
+        // Numerical LLK options do not configure or change a native body.
+        // The machine extension still changes the compile recipe.
+        return this->config_.enable_trisc2_rvv ? "native_rvv" : "native";
+    }
     // This handles config hashing for unpack_to_dest_mode which can be:
     // 1. Having specific configuration (e.g. some CBs are set to UnpackToDestFp32)
     // 2. Having explicit default configuration (vector full of Default)
@@ -666,6 +779,9 @@ std::string ComputeKernel::config_hash() const {
 }
 
 uint64_t Kernel::compute_hash() const {
+    if (is_external_binary()) {
+        throw std::logic_error("External ELF has no source compilation hash");
+    }
     tt::StableHasher hasher;
     for (const auto& [define, value] : this->defines_) {
         hasher.update(define);
@@ -801,7 +917,7 @@ uint64_t Kernel::compute_hash() const {
         }
     }
     ////////////////////////////////////////////////////////////
-    hasher.update(this->kernel_src_.source_);
+    hasher.update(this->kernel_source().source_);
     hasher.update(this->compile_time_args_.begin(), this->compile_time_args_.end());
     // Prefix length baked into kernel_args_generated.h (array size / accessor bounds).
     // Independent of compile_time_args_ values: same words with a different split must not collide.
@@ -1025,9 +1141,11 @@ detail::KernelMeta Kernel::meta(IDevice* device) const {
     static constexpr std::string_view inline_source_string = "Inline source";
     detail::KernelMeta result{
         .name = this->kernel_full_name_,
-        .source = this->kernel_src_.source_type_ == KernelSource::SourceType::SOURCE_CODE
+        .source = is_native()               ? native_images().images.front().label()
+                  : is_published_dispatch() ? std::string_view{published_dispatch_images().label}
+                  : this->kernel_source().source_type_ == KernelSource::SourceType::SOURCE_CODE
                       ? inline_source_string
-                      : std::string_view{this->kernel_src_.source_},
+                      : std::string_view{this->kernel_source().source_},
         .processor_class = get_kernel_processor_class(),
         .programmable_core_type = get_kernel_programmable_core_type(),
     };
@@ -1054,6 +1172,9 @@ detail::KernelMeta Kernel::meta(IDevice* device) const {
 }
 
 uint32_t Kernel::get_binary_packed_size(IDevice* device, int index) const {
+    if (is_external_binary()) {
+        return static_cast<const ExternalBinaryKernel&>(*this).owned_binaries().at(index)->get_packed_size();
+    }
     // In testing situations we can query the size w/o a binary
     auto iter = binaries_.find(
         BuildEnvManager::get_instance(extract_context_id(device)).get_device_build_env(device->build_id()).build_key());
@@ -1061,13 +1182,24 @@ uint32_t Kernel::get_binary_packed_size(IDevice* device, int index) const {
 }
 
 uint32_t Kernel::get_binary_text_size(IDevice* device, int index) const {
+    if (is_external_binary()) {
+        return static_cast<const ExternalBinaryKernel&>(*this).owned_binaries().at(index)->get_text_size();
+    }
     // In testing situations we can query the size w/o a binary
     auto iter = binaries_.find(
         BuildEnvManager::get_instance(extract_context_id(device)).get_device_build_env(device->build_id()).build_key());
     return iter != this->binaries_.end() ? iter->second[index]->get_text_size() : 0;
 }
 
+void DataMovementKernel::set_build_options(JitBuildOptions& build_options) const {
+    set_kernel_body_mode(build_options, this->config_.body_mode);
+}
+
 void ComputeKernel::set_build_options(JitBuildOptions& build_options) const {
+    set_kernel_body_mode(build_options, this->config_.body_mode);
+    if (this->config_.body_mode == KernelBodyMode::Native) {
+        return;
+    }
     build_options.set_hlk_math_fidelity_all_cores(this->config_.math_fidelity);
     build_options.set_hlk_math_approx_mode_all_cores(this->config_.math_approx_mode);
     build_options.fp32_dest_acc_en = this->config_.fp32_dest_acc_en;
@@ -1080,7 +1212,7 @@ void DataMovementKernel::generate_binaries(IDevice* device, JitBuildOptions& /*b
     jit_build_genfiles_kernel_include(
         BuildEnvManager::get_instance(extract_context_id(device)).get_device_build_env(device->build_id()).build_env,
         *this,
-        this->kernel_src_);
+        this->kernel_source());
     uint32_t tensix_core_type = MetalContext::instance(this->get_context_id())
                                     .hal()
                                     .get_programmable_core_type_index(this->get_kernel_programmable_core_type());
@@ -1096,7 +1228,7 @@ void EthernetKernel::generate_binaries(IDevice* device, JitBuildOptions& /*build
     jit_build_genfiles_kernel_include(
         BuildEnvManager::get_instance(extract_context_id(device)).get_device_build_env(device->build_id()).build_env,
         *this,
-        this->kernel_src_);
+        this->kernel_source());
     uint32_t erisc_core_type = MetalContext::instance(this->get_context_id())
                                    .hal()
                                    .get_programmable_core_type_index(this->get_kernel_programmable_core_type());
@@ -1112,7 +1244,7 @@ void DramKernel::generate_binaries(IDevice* device, JitBuildOptions& /*build_opt
     jit_build_genfiles_kernel_include(
         BuildEnvManager::get_instance(extract_context_id(device)).get_device_build_env(device->build_id()).build_env,
         *this,
-        this->kernel_src_);
+        this->kernel_source());
     uint32_t dram_core_type = MetalContext::instance(this->get_context_id())
                                   .hal()
                                   .get_programmable_core_type_index(this->get_kernel_programmable_core_type());
@@ -1127,7 +1259,7 @@ void ComputeKernel::generate_binaries(IDevice* device, JitBuildOptions& /*build_
     jit_build_genfiles_triscs_src(
         BuildEnvManager::get_instance(extract_context_id(device)).get_device_build_env(device->build_id()).build_env,
         *this,
-        this->kernel_src_);
+        this->kernel_source());
     uint32_t tensix_core_type = MetalContext::instance(this->get_context_id())
                                     .hal()
                                     .get_programmable_core_type_index(this->get_kernel_programmable_core_type());
@@ -1138,6 +1270,7 @@ void ComputeKernel::generate_binaries(IDevice* device, JitBuildOptions& /*build_
 }
 
 void Kernel::set_binaries(uint64_t build_key, std::vector<const ll_api::memory*>&& binaries) {
+    TT_FATAL(!is_external_binary(), "External ELF binaries cannot be installed under a source build key");
     // Try inserting an empty vector, as that is cheap to construct
     // and avoids an additional move.
     auto pair = binaries_.insert({build_key, {}});
@@ -1348,7 +1481,7 @@ void experimental::quasar::DispatchEngineKernel::generate_binaries(IDevice* devi
     jit_build_genfiles_kernel_include(
         BuildEnvManager::get_instance(extract_context_id(device)).get_device_build_env(device->build_id()).build_env,
         *this,
-        this->kernel_src_);
+        this->kernel_source());
     const uint32_t dispatch_core_type =
         MetalContext::instance(this->get_context_id())
             .hal()
@@ -1505,7 +1638,7 @@ void QuasarDataMovementKernel::generate_binaries(IDevice* device, JitBuildOption
     jit_build_genfiles_kernel_include(
         BuildEnvManager::get_instance(extract_context_id(device)).get_device_build_env(device->build_id()).build_env,
         *this,
-        this->kernel_src_);
+        this->kernel_source());
     const uint32_t tensix_core_type = MetalContext::instance(this->get_context_id())
                                           .hal()
                                           .get_programmable_core_type_index(this->get_kernel_programmable_core_type());
@@ -1644,7 +1777,7 @@ void QuasarComputeKernel::generate_binaries(IDevice* device, JitBuildOptions&) c
     jit_build_genfiles_triscs_src(
         BuildEnvManager::get_instance(extract_context_id(device)).get_device_build_env(device->build_id()).build_env,
         *this,
-        this->kernel_src_);
+        this->kernel_source());
     const uint32_t tensix_core_type = MetalContext::instance(this->get_context_id())
                                           .hal()
                                           .get_programmable_core_type_index(this->get_kernel_programmable_core_type());

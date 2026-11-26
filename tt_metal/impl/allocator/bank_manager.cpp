@@ -161,6 +161,7 @@ BankManager::BankManager(
     bool disable_interleaved,
     const AllocatorDependencies& dependencies) :
     buffer_type_(buffer_type),
+    allocation_end_(alloc_offset + size_bytes),
 
     alignment_bytes_(alignment_bytes),
     allocator_dependencies_(dependencies) {
@@ -189,6 +190,7 @@ BankManager::BankManager(
     const AllocatorDependencies& dependencies) :
     buffer_type_(buffer_type),
     bank_id_to_bank_offset_(bank_id_to_bank_offset),
+    allocation_end_(alloc_offset + size_bytes),
     interleaved_address_limit_(interleaved_address_limit),
     alignment_bytes_(alignment_bytes),
     allocator_dependencies_(dependencies) {
@@ -513,7 +515,15 @@ uint64_t BankManager::allocate_buffer(
                 mem_stats.largest_free_block_bytes,
                 l1_small_hint(buffer_type_, bank_size()));
         }
-        allocated_buffers_[allocator_id.get()].insert(address.value());
+        try {
+            TT_FATAL(
+                allocated_buffers_[allocator_id.get()].insert(address.value()).second,
+                "Allocated address is already registered");
+        } catch (...) {
+            // FreeListOpt prepared every reclamation slot before publication.
+            alloc->deallocate(address.value());
+            throw;
+        }
 
         // Track allocation high water mark
         if (tracking_high_water_mark_) {
@@ -599,7 +609,14 @@ uint64_t BankManager::allocate_buffer(
 
     auto address = alloc->allocate_at_address(chosen.value(), size_per_bank);
     TT_FATAL(address.has_value(), "Allocator failed to place at chosen address {}", chosen.value());
-    allocated_buffers_[allocator_id.get()].insert(address.value());
+    try {
+        TT_FATAL(
+            allocated_buffers_[allocator_id.get()].insert(address.value()).second,
+            "Allocated address is already registered");
+    } catch (...) {
+        alloc->deallocate(address.value());
+        throw;
+    }
 
     // Track allocation high water mark
     if (tracking_high_water_mark_) {
@@ -613,6 +630,151 @@ uint64_t BankManager::allocate_buffer(
     // Allocation in this allocator invalidates caches in allocators that depend on this allocator
     this->invalidate_allocated_ranges_cache_for_dependent_allocators(allocator_id);
     return address.value();
+}
+
+std::optional<DeviceAddr> BankManager::allocation_size(
+    DeviceAddr address, AllocatorDependencies::AllocatorID allocator_id) const {
+    TT_FATAL(allocator_id.get() < allocated_buffers_.size(), "Invalid reservation allocator");
+    if (!allocated_buffers_[allocator_id.get()].contains(address)) { return std::nullopt; }
+    const auto* allocator = get_allocator_from_id(allocator_id);
+    return allocator ? allocator->get_allocation_size(address) : std::nullopt;
+}
+
+DeviceAddr BankManager::allocate_buffer_on_banks(
+    DeviceAddr size_per_bank,
+    DeviceAddr page_size,
+    bool bottom_up,
+    const CoreRangeSet& compute_grid,
+    const std::vector<AllocatorDependencies::AllocatorID>& allocator_ids,
+    const std::vector<std::pair<DeviceAddr, DeviceAddr>>& additional_occupied_ranges) {
+    TT_FATAL(buffer_type_ == BufferType::L1, "Common-core allocation requires L1 banks");
+    TT_FATAL(!allocator_ids.empty(), "Common-core allocation requires at least one bank");
+    TT_FATAL(allocator_ids.size() <= compute_grid.num_cores(), "Common-core bank count exceeds the compute grid");
+    TT_FATAL(size_per_bank > 0 && page_size > 0 && size_per_bank % page_size == 0,
+             "Common-core allocation requires positive page-multiple geometry");
+    TT_FATAL(alignment_bytes_ > 0 &&
+                 page_size <= std::numeric_limits<DeviceAddr>::max() - (alignment_bytes_ - 1),
+             "Common-core page geometry overflows alignment");
+    const DeviceAddr padded_page =
+        ((page_size + alignment_bytes_ - 1) / alignment_bytes_) * alignment_bytes_;
+    const DeviceAddr pages = size_per_bank / page_size;
+    TT_FATAL(pages <= std::numeric_limits<DeviceAddr>::max() / padded_page,
+             "Common-core padded bank geometry overflows address width");
+    const DeviceAddr bytes =
+        tt::tt_metal::detail::calculate_bank_size_spread(size_per_bank, page_size, 1, alignment_bytes_);
+
+    std::unordered_set<uint32_t> selected;
+    selected.reserve(allocator_ids.size());
+    for (const auto id : allocator_ids) {
+        TT_FATAL(id.get() > 0 && id.get() <= num_banks() &&
+                     id.get() < allocator_dependencies_.num_allocators() && selected.insert(id.get()).second,
+                 "Common-core allocation requires distinct valid non-lockstep banks");
+        const auto& dependencies = allocator_dependencies_.dependencies[id.get()];
+        TT_FATAL(dependencies.size() == 1 && dependencies.front().get() == 0,
+                 "Common-core allocation requires HYBRID per-bank dependencies");
+        TT_FATAL(get_allocator_from_id(id), "Common-core bank allocator is not initialized");
+    }
+    for (const auto& range : additional_occupied_ranges) {
+        TT_FATAL(range.first < range.second, "Common-core external reservation is empty or reversed");
+    }
+
+    // Freeze the actual free intersection before reserving anything. Each
+    // bank subtracts its own occupancy, its lockstep dependency, and only the
+    // caller-selected cores' external/persistent ranges. No allocator 0 block
+    // is created, and no unselected bank contributes an allocation constraint.
+    std::vector<std::pair<DeviceAddr, DeviceAddr>> common;
+    bool first = true;
+    for (const auto id : allocator_ids) {
+        auto available = compute_available_addresses(id, bytes, 0, additional_occupied_ranges);
+        if (first) {
+            common = std::move(available);
+            first = false;
+            continue;
+        }
+        std::vector<std::pair<DeviceAddr, DeviceAddr>> intersection;
+        size_t left = 0;
+        size_t right = 0;
+        while (left < common.size() && right < available.size()) {
+            const DeviceAddr begin = std::max(common[left].first, available[right].first);
+            const DeviceAddr end = std::min(common[left].second, available[right].second);
+            if (begin < end) {
+                intersection.emplace_back(begin, end);
+            }
+            if (common[left].second < available[right].second) {
+                ++left;
+            } else {
+                ++right;
+            }
+        }
+        common = std::move(intersection);
+    }
+    std::optional<DeviceAddr> chosen;
+    if (bottom_up) {
+        for (const auto& [begin, end] : common) {
+            const DeviceAddr remainder = begin % alignment_bytes_;
+            const DeviceAddr padding = remainder == 0 ? 0 : alignment_bytes_ - remainder;
+            if (padding <= end - begin && bytes <= end - begin - padding) {
+                chosen = begin + padding;
+                break;
+            }
+        }
+    } else {
+        for (auto range = common.rbegin(); range != common.rend(); ++range) {
+            if (bytes > range->second - range->first) {
+                continue;
+            }
+            const DeviceAddr latest = range->second - bytes;
+            const DeviceAddr aligned = latest - latest % alignment_bytes_;
+            if (aligned >= range->first) {
+                chosen = aligned;
+                break;
+            }
+        }
+    }
+    TT_FATAL(chosen.has_value(), "Out of Memory: no common aligned interval on the selected L1 banks");
+
+    // Insert all host bookkeeping before physical reservations. In particular,
+    // unordered_set node-allocation failure cannot lose a newly reserved bank.
+    // The owning AllocatorImpl mutex covers preflight, insertion and rollback.
+    size_t inserted = 0;
+    size_t attempted = 0;
+    try {
+        for (const auto id : allocator_ids) {
+            TT_FATAL(allocated_buffers_[id.get()].insert(*chosen).second,
+                     "Common-core reservation already exists in a selected bank");
+            ++inserted;
+        }
+        for (const auto id : allocator_ids) {
+            ++attempted;
+            const auto address = get_allocator_from_id(id)->allocate_at_address(*chosen, bytes);
+            TT_FATAL(address.has_value() && *address == *chosen,
+                     "Common-core bank failed to reserve its selected address");
+        }
+    } catch (...) {
+        // Include the attempted bank: a throwing algorithm may already have
+        // recorded its allocation. Never call AllocatorImpl::deallocate_buffer
+        // here, since its mutex is already held by the caller.
+        for (size_t index = 0; index < attempted; ++index) {
+            auto* allocator = get_allocator_from_id(allocator_ids[index]);
+            if (allocator->get_allocation_size(*chosen).has_value()) {
+                allocator->deallocate(*chosen);
+            }
+        }
+        for (size_t index = 0; index < inserted; ++index) {
+            allocated_buffers_[allocator_ids[index].get()].erase(*chosen);
+        }
+        for (const auto id : allocator_ids) {
+            invalidate_allocated_ranges_cache_for_dependent_allocators(id);
+        }
+        throw;
+    }
+    for (const auto id : allocator_ids) {
+        invalidate_allocated_ranges_cache_for_dependent_allocators(id);
+    }
+    if (tracking_high_water_mark_) {
+        allocation_high_water_mark_ = std::max(allocation_high_water_mark_, *chosen + bytes);
+    }
+    return *chosen;
 }
 
 void BankManager::deallocate_buffer(DeviceAddr address, BankManager::AllocatorDependencies::AllocatorID allocator_id) {
@@ -662,6 +824,7 @@ BankManager& BankManager::operator=(BankManager&& that) noexcept {
     allocated_buffers_ = std::move(that.allocated_buffers_);
     bank_id_to_bank_offset_ = std::move(that.bank_id_to_bank_offset_);
     allocators_ = std::move(that.allocators_);
+    allocation_end_ = that.allocation_end_;
     interleaved_address_limit_ = that.interleaved_address_limit_;
     alignment_bytes_ = that.alignment_bytes_;
     allocator_dependencies_ = std::move(that.allocator_dependencies_);
@@ -775,17 +938,9 @@ void BankManager::reset_size(BankManager::AllocatorDependencies::AllocatorID all
 // Allocator State Methods
 // ============================================================================
 
-AllocatorState::BufferTypeState BankManager::extract_state(
+std::vector<std::pair<DeviceAddr, DeviceAddr>> BankManager::allocated_ranges(
     BankManager::AllocatorDependencies::AllocatorID allocator_id) const {
     AllocatorState::BufferTypeState state;
-
-    // Copy metadata
-    state.buffer_type = buffer_type_;
-    state.num_banks = num_banks();
-    state.bank_size = bank_size();
-    state.interleaved_address_limit = interleaved_address_limit_;
-    state.alignment_bytes = alignment_bytes_;
-    state.bank_id_to_bank_offset = bank_id_to_bank_offset_;
 
     // Extract allocated regions from the allocator
     const auto* alloc = get_allocator_from_id(allocator_id);
@@ -802,6 +957,23 @@ AllocatorState::BufferTypeState BankManager::extract_state(
 
     // Normalize to sort and coalesce
     state.normalize();
+
+    return std::move(state.allocated_regions);
+}
+
+AllocatorState::BufferTypeState BankManager::extract_state(
+    BankManager::AllocatorDependencies::AllocatorID allocator_id) const {
+    AllocatorState::BufferTypeState state;
+
+    // Copy metadata
+    state.buffer_type = buffer_type_;
+    state.num_banks = num_banks();
+    state.bank_size = bank_size();
+    state.interleaved_address_limit = interleaved_address_limit_;
+    state.alignment_bytes = alignment_bytes_;
+    state.bank_id_to_bank_offset = bank_id_to_bank_offset_;
+
+    state.allocated_regions = allocated_ranges(allocator_id);
 
     return state;
 }
@@ -825,41 +997,11 @@ AllocatorState::BufferTypeState BankManager::extract_merged_state() const {
     return merged_state;
 }
 
-void BankManager::mark_allocated(AllocatorDependencies::AllocatorID allocator_id, DeviceAddr address, DeviceAddr size) {
-    auto* alloc = get_allocator_from_id(allocator_id);
+std::pair<DeviceAddr, DeviceAddr> BankManager::allocation_bounds(
+    AllocatorDependencies::AllocatorID allocator_id) const {
+    const auto* alloc = get_allocator_from_id(allocator_id);
     TT_FATAL(alloc, "Allocator not initialized for ID {}", allocator_id.get());
-    // Skip if this address is already marked (e.g., multiple devices mirroring the same address)
-    if (allocated_buffers_[allocator_id.get()].contains(address)) {
-        return;
-    }
-    auto stats = alloc->get_statistics();
-    auto result = alloc->allocate_at_address(address, size);
-    TT_FATAL(
-        result.has_value(),
-        "Failed to mirror allocation at address {} of size {} in allocator {} "
-        "(num_allocators={}, bank_size={}, alloc_stats: total_alloc={}, total_free={}, largest_free={})",
-        address,
-        size,
-        allocator_id.get(),
-        allocator_dependencies_.num_allocators(),
-        bank_size(),
-        stats.total_allocated_bytes,
-        stats.total_free_bytes,
-        stats.largest_free_block_bytes);
-    allocated_buffers_[allocator_id.get()].insert(address);
-    invalidate_allocated_ranges_cache_for_dependent_allocators(allocator_id);
-}
-
-void BankManager::mark_deallocated(AllocatorDependencies::AllocatorID allocator_id, DeviceAddr address) {
-    auto* alloc = get_allocator_from_id(allocator_id);
-    TT_FATAL(alloc, "Allocator not initialized for ID {}", allocator_id.get());
-    // Skip if this address is not marked (e.g., was deduplicated during mirroring)
-    if (!allocated_buffers_[allocator_id.get()].contains(address)) {
-        return;
-    }
-    alloc->deallocate(address);
-    allocated_buffers_[allocator_id.get()].erase(address);
-    invalidate_allocated_ranges_cache_for_dependent_allocators(allocator_id);
+    return {allocation_end_ - alloc->max_size_bytes(), allocation_end_};
 }
 
 void BankManager::apply_state(

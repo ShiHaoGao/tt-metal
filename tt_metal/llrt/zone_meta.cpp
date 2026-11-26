@@ -73,11 +73,11 @@ ZoneMetaRegistry& ZoneMetaRegistry::instance() {
     return inst;
 }
 
-void ZoneMetaRegistry::ingest_elf(const ll_api::ElfFile& elf, const std::string& elf_path) {
+static void ingest_image(const ll_api::ElfFile& elf, const std::string& elf_path, bool deduplicate_path) {
     State& s = state();
     {
         std::shared_lock rd(s.mtx);
-        if (s.ingested.contains(elf_path)) {
+        if (deduplicate_path && s.ingested.contains(elf_path)) {
             return;
         }
     }
@@ -129,7 +129,7 @@ void ZoneMetaRegistry::ingest_elf(const ll_api::ElfFile& elf, const std::string&
     }
 
     std::unique_lock wr(s.mtx);
-    if (!s.ingested.insert(elf_path).second) {
+    if (deduplicate_path && !s.ingested.insert(elf_path).second) {
         return;
     }
     if (skipped_foreign) {
@@ -168,6 +168,23 @@ void ZoneMetaRegistry::ingest_elf(const ll_api::ElfFile& elf, const std::string&
     }
     if (s.listener && !added.empty()) {
         s.listener(added);
+    }
+}
+
+void ZoneMetaRegistry::ingest_elf(const ll_api::ElfFile& elf, const std::string& elf_path) {
+    ingest_image(elf, elf_path, true);
+}
+
+void ZoneMetaRegistry::ingest_elf(std::span<const std::byte> image) {
+    if (image.empty()) {
+        return;
+    }
+    try {
+        ll_api::ElfFile elf;
+        elf.ReadImage(image, "native profile image");
+        ingest_image(elf, "<native image>", false);
+    } catch (const std::exception& error) {
+        log_debug(tt::LogLLRuntime, "zone-meta: could not read native image: {}", error.what());
     }
 }
 

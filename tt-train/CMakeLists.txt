@@ -10,6 +10,10 @@ endif()
 # tt-train source root for use by subdirectories
 set(TT_TRAIN_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR} CACHE INTERNAL "tt-train source root")
 
+set(TT_TRAIN_DATA_DIR "${CMAKE_CURRENT_BINARY_DIR}/data" CACHE INTERNAL
+    "tt-train generated dataset directory")
+file(MAKE_DIRECTORY "${TT_TRAIN_DATA_DIR}")
+
 # Add cmake directory to module path for flatbuffers helper
 list(PREPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 
@@ -35,3 +39,24 @@ add_custom_target(
         ttml
         ttml_tests
 )
+
+# These binding/example/test source closures initialize the actual device context.
+foreach(_device_resource_consumer
+    _ttml
+    ttml_tests
+    linear_regression
+    linear_regression_ddp
+    linear_regression_tp_dp
+    sample_app
+    mnist_mlp
+    graph_capture
+    nano_gpt
+    llama_inference
+    nano_gpt_aggregator
+    nano_gpt_optimizer
+    swiglu_fusion_benchmark
+    moe_ffn_swiglu_benchmark
+    swiglu_packed_benchmark
+)
+    add_dependencies(${_device_resource_consumer} hw_toolchain)
+endforeach()

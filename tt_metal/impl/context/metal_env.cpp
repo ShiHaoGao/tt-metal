@@ -159,7 +159,8 @@ void default_quasar_noc_att_from_path(llrt::RunTimeOptions& rtoptions) {
 }  // namespace
 
 void MetalEnvImpl::initialize_base_objects() {
-    this->rtoptions_ = std::make_unique<llrt::RunTimeOptions>();
+    descriptor_.validate();
+    this->rtoptions_ = std::make_unique<llrt::RunTimeOptions>(descriptor_.device_profiler_mode());
 
     if (descriptor_.is_mock_device()) {
         log_info(tt::LogMetal, "Using programmatically configured mock mode: {}", *descriptor_.mock_cluster_desc_path);
@@ -178,7 +179,7 @@ void MetalEnvImpl::initialize_base_objects() {
         setenv("TT_UMD_NOC_ATT", "grendel_qsr1", 0);
     }
 
-    cluster_ = std::make_unique<Cluster>(*this->rtoptions_);
+    cluster_ = std::make_unique<Cluster>(*this->rtoptions_, descriptor_.physical_chip_discovery());
     this->verify_fw_capabilities();
 
     if (platform_arch == tt::ARCH::QUASAR && this->rtoptions_->get_fast_dispatch()) {
@@ -205,6 +206,9 @@ void MetalEnvImpl::initialize_base_objects() {
         this->rtoptions_->get_eth_ptp_trace());
 
     this->rtoptions_->ParseAllFeatureEnv(*hal_);
+    if (const auto profiler_mode = descriptor_.device_profiler_mode()) {
+        this->rtoptions_->validate_device_profiler_mode(*profiler_mode);
+    }
     this->cluster_->set_hal(hal_.get());
 }
 
@@ -238,6 +242,7 @@ tt_fabric::FabricManagerMode MetalEnvImpl::get_fabric_manager() const { return f
 uint8_t MetalEnvImpl::get_num_fabric_active_routing_planes() const { return num_fabric_active_routing_planes_; }
 
 void MetalEnvImpl::configure_fabric(const FabricConfigDescriptor& fabric) {
+    descriptor_.validate_fabric_configuration(fabric);
     // The control plane is the first object built from the fabric configuration, so its existence marks the
     // configuration as committed.
     std::lock_guard<std::mutex> lock(control_plane_mutex_);
@@ -332,6 +337,12 @@ bool MetalEnvImpl::set_fabric_config(
     tt_fabric::FabricUDMMode fabric_udm_mode,
     tt_fabric::FabricManagerMode fabric_manager,
     tt_fabric::FabricRouterConfig router_config) {
+    if (descriptor_.physical_chip_discovery() == PhysicalChipDiscovery::MmioOnly &&
+        (fabric_config != tt_fabric::FabricConfig::DISABLED ||
+         fabric_tensix_config != tt_fabric::FabricTensixConfig::DISABLED ||
+         fabric_udm_mode != tt_fabric::FabricUDMMode::DISABLED)) {
+        throw std::invalid_argument("MMIO-only chip discovery does not support fabric routing");
+    }
     // Reject transitions that would reinitialize the control plane while devices are still open.
     // Callers must close the mesh device first. Going TO DISABLED is allowed
     if (fabric_config != tt_fabric::FabricConfig::DISABLED) {
@@ -491,16 +502,45 @@ bool MetalEnvImpl::consume_force_reinit() {
 // ─── Control plane ────────────────────────────────────────────────────────────
 
 int MetalEnvImpl::ensure_context_registered(MetalEnv& env) {
-    if (!registered_context_id_.has_value()) {
+    std::lock_guard lock(context_registration_mutex_);
+    if (!registered_context_id_) {
         registered_context_id_ = MetalContext::create_instance(env).get();
+    } else {
+        MetalContext::validate_registered_environment(ContextId{*registered_context_id_}, env, worker_stream_state_client_);
     }
     return *registered_context_id_;
 }
 
+bool MetalEnvImpl::has_registered_context() const {
+    std::lock_guard lock(context_registration_mutex_);
+    return registered_context_id_.has_value();
+}
+
+std::shared_ptr<const WorkerStreamStateClient> MetalEnvImpl::acquire_worker_stream_state_client(MetalEnv& env) {
+    std::lock_guard lock(context_registration_mutex_);
+    TT_FATAL(!registered_context_id_, "Worker stream-state environment already has a registered context");
+    auto created = MetalContext::create_worker_stream_state_context(env);
+    worker_stream_state_client_ = std::move(created.client);
+    registered_context_id_ = created.context_id.get();
+    return worker_stream_state_client_;
+}
+
+MetalEnvImpl::MeshContext MetalEnvImpl::acquire_mesh_context(MetalEnv& env) {
+    std::lock_guard lock(context_registration_mutex_);
+    if (registered_context_id_) {
+        MetalContext::validate_registered_environment(ContextId{*registered_context_id_}, env, worker_stream_state_client_);
+        return {*registered_context_id_, true};
+    }
+    return {MetalContext::create_instance(env).get(), false};
+}
+
 void MetalEnvImpl::teardown_registered_context() {
-    if (registered_context_id_.has_value()) {
-        MetalContext::destroy_instance(/*check_device_count=*/false, ContextId{*registered_context_id_});
+    std::lock_guard lock(context_registration_mutex_);
+    if (registered_context_id_) {
+        MetalContext::destroy_registered_environment(
+            ContextId{*registered_context_id_}, *this, worker_stream_state_client_);
         registered_context_id_.reset();
+        worker_stream_state_client_.reset();
     }
 }
 
@@ -718,6 +758,9 @@ void MetalEnvImpl::teardown_fabric_objects() {
 // ─── MetalEnv public forwarding ───────────────────────────────────────────────
 
 MetalEnv::MetalEnv(MetalEnvDescriptor descriptor) : impl_(std::make_unique<MetalEnvImpl>(std::move(descriptor))) {}
+std::shared_ptr<const WorkerStreamStateClient> MetalEnv::acquire_worker_stream_state_client() {
+    return impl_->acquire_worker_stream_state_client(*this);
+}
 
 MetalEnv::~MetalEnv() {
     // Destroy the env-owned MetalContext (if any) while impl_ is still valid: MetalContext::teardown()
@@ -799,9 +842,9 @@ std::shared_ptr<distributed::MeshDevice> MetalEnv::create_mesh_device(
     // If the control plane / system mesh was already accessed, the env owns a registered context; reuse it
     // (its lifetime is tied to the env). Otherwise create one here and let the mesh device tear it down on
     // close, preserving the legacy create_mesh_device-only behavior.
-    const bool env_owns_context = impl_->has_registered_context();
-    ContextId context_id =
-        env_owns_context ? ContextId{impl_->ensure_context_registered(*this)} : MetalContext::create_instance(*this);
+    const auto registration = impl_->acquire_mesh_context(*this);
+    const bool env_owns_context = registration.environment_owned;
+    const ContextId context_id{registration.context_id};
     TransitContextGuard context_guard(context_id, env_owns_context);
     auto mesh_device = distributed::MeshDeviceImpl::create(
         context_id,
@@ -821,9 +864,9 @@ std::shared_ptr<distributed::MeshDevice> MetalEnv::create_mesh_device(
 
 std::shared_ptr<distributed::MeshDevice> MetalEnv::create_unit_mesh(
     ChipId device_id, const CreateMeshDeviceOptions& options) {
-    const bool env_owns_context = impl_->has_registered_context();
-    ContextId context_id =
-        env_owns_context ? ContextId{impl_->ensure_context_registered(*this)} : MetalContext::create_instance(*this);
+    const auto registration = impl_->acquire_mesh_context(*this);
+    const bool env_owns_context = registration.environment_owned;
+    const ContextId context_id{registration.context_id};
     TransitContextGuard context_guard(context_id, env_owns_context);
     auto mesh_device = distributed::MeshDeviceImpl::create_unit_mesh(
         context_id,
@@ -843,9 +886,9 @@ std::shared_ptr<distributed::MeshDevice> MetalEnv::create_unit_mesh(
 
 std::map<ChipId, std::shared_ptr<distributed::MeshDevice>> MetalEnv::create_unit_meshes(
     ttsl::Span<const ChipId> device_ids, const CreateMeshDeviceOptions& options) {
-    const bool env_owns_context = impl_->has_registered_context();
-    ContextId context_id =
-        env_owns_context ? ContextId{impl_->ensure_context_registered(*this)} : MetalContext::create_instance(*this);
+    const auto registration = impl_->acquire_mesh_context(*this);
+    const bool env_owns_context = registration.environment_owned;
+    const ContextId context_id{registration.context_id};
     TransitContextGuard context_guard(context_id, env_owns_context);
     auto result = distributed::MeshDeviceImpl::create_unit_meshes(
         context_id,

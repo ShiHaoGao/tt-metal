@@ -8,6 +8,7 @@ set(TT_METAL_PUBLIC_API
     api/internal/reload_table.hpp
     api/tt-metalium/allocator.hpp
     api/tt-metalium/base_types.hpp
+    api/tt-metalium/build_identity.hpp
     api/tt-metalium/bfloat16.hpp
     api/tt-metalium/bfloat2.hpp
     api/tt-metalium/bfloat4.hpp
@@ -32,6 +33,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/allocation_context.hpp
     api/tt-metalium/experimental/allocator.hpp
     api/tt-metalium/experimental/dispatch_telemetry.hpp
+    api/tt-metalium/experimental/context/device_profiler_config.hpp
     api/tt-metalium/experimental/trace_allocation_tracker.hpp
     api/tt-metalium/experimental/context/metal_env.hpp
     api/tt-metalium/experimental/core_subset_write/buffer_write.hpp
@@ -94,6 +96,8 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/noc_estimator/noc_estimator.hpp
     api/tt-metalium/experimental/noc_estimator/types.hpp
     api/tt-metalium/experimental/offline_kernel_compile.hpp
+    api/tt-metalium/experimental/native_kernel.hpp
+    api/tt-metalium/experimental/published_deployment.hpp
     api/tt-metalium/experimental/per_core_allocation/allocator_mode.hpp
     api/tt-metalium/experimental/per_core_allocation/buffer.hpp
     api/tt-metalium/experimental/per_core_allocation/memory_config.hpp
@@ -179,6 +183,8 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/mxint.hpp
     api/tt-metalium/workload_descriptor.hpp
     api/tt-metalium/profiler_optional_metadata.hpp
+    api/tt-metalium/profiler_raw_capture.hpp
+    api/tt-metalium/profiler_raw_data.hpp
     api/tt-metalium/profiler_types.hpp
     api/tt-metalium/program.hpp
     api/tt-metalium/program_cache.hpp
@@ -203,6 +209,7 @@ set(TT_METAL_PUBLIC_API
 )
 
 set(TT_METAL_SOURCES
+    impl/build_identity.cpp
     impl/host_api/tt_metal.cpp
     impl/experimental/offline_compile/offline_kernel_compile.cpp
     impl/graph/graph_tracking.cpp

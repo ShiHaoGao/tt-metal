@@ -13,7 +13,7 @@ add_custom_command(
         ${INTF_FILE}
         ${IMPL_FILE}
     COMMAND
-        ${GENERATOR} --driver_ns tt::tt_metal::hal_structs --driver_include_path "llrt/struct_view_driver.hpp" ${SCHEMA}
+        ${GENERATOR} --driver_ns tt::tt_metal::hal_structs --driver_include_path "tt-metalium/hal/struct_view_driver.hpp" ${SCHEMA}
         ${INTF_FILE} ${IMPL_FILE}
     DEPENDS
         ${GENERATOR}
@@ -35,7 +35,7 @@ endif()
 target_include_directories(
     hal_codegen_test
     PRIVATE
-        ${PROJECT_SOURCE_DIR}/tt_metal
+        ${PROJECT_BINARY_DIR}/generated
         ${CMAKE_CURRENT_BINARY_DIR}
 )
 

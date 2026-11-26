@@ -3,6 +3,7 @@ include(sources.cmake)
 
 add_executable(distributed_unit_tests)
 target_sources(distributed_unit_tests PRIVATE ${DISTRIBUTED_UNIT_TEST_SOURCES})
+add_dependencies(distributed_unit_tests hw_toolchain)
 
 target_link_libraries(
     distributed_unit_tests
@@ -39,6 +40,7 @@ target_sources(
         benchmark_hd_sockets.cpp
         hd_socket_test_utils.cpp
 )
+add_dependencies(distributed_benchmarks hw_toolchain)
 
 target_link_libraries(
     distributed_benchmarks
@@ -87,6 +89,10 @@ foreach(spec IN LISTS LEG_BENCHMARKS)
     endif()
 
     add_executable(${name})
+    # H2H uses host RDMA only; the other leg sources create device kernels.
+    if(NOT src STREQUAL "benchmark_h2h_leg.cpp")
+        add_dependencies(${name} hw_toolchain)
+    endif()
     target_precompile_headers(${name} REUSE_FROM metal_test_pch)
     target_sources(${name} PRIVATE ${src})
     # Not a library: its .cpp is otherwise compiled only into distributed_benchmarks.
@@ -132,6 +138,7 @@ endforeach()
 
 add_executable(multiproc_loopback_test)
 target_sources(multiproc_loopback_test PRIVATE test_multiproc_loopback.cpp)
+add_dependencies(multiproc_loopback_test hw_toolchain)
 
 target_link_libraries(
     multiproc_loopback_test
@@ -155,3 +162,4 @@ set_target_properties(
 )
 
 add_subdirectory(multiprocess)
+add_dependencies(distributed_multiprocess_tests hw_toolchain)

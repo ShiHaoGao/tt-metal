@@ -571,6 +571,60 @@ TEST_F(ServiceCoreFdFixture, ServiceWorkloadReenqueueRequiresRelease) {
     MetalContext::instance().get_service_core_manager().release(device, {svc_core});
 }
 
+// Repeated logical cores retire one planning claim, including before any launch.
+TEST_F(ServiceCoreFdFixture, DuplicateUnlaunchedServiceReleaseRetiresClaimOnce) {
+    auto& mesh_device = this->devices_[0];
+    IDevice* device = mesh_device->get_device(MeshCoordinate(0, 0));
+    auto& services = MetalContext::instance().get_service_core_manager();
+    const auto claimable = services.get_claimable_cores(device);
+    ASSERT_FALSE(claimable.empty());
+    const CoreCoord svc_core = claimable.front();
+    ASSERT_NO_THROW(services.claim(device, {svc_core}));
+
+    ASSERT_NO_THROW(services.release(device, {svc_core, svc_core}));
+    EXPECT_TRUE(services.claimed_cores(device->id()).empty());
+    EXPECT_NO_THROW(services.release(device, {svc_core, svc_core}));
+    ASSERT_NO_THROW(services.claim(device, {svc_core}));
+    EXPECT_NO_THROW(services.impl().validate_launch(device->id(), svc_core));
+    EXPECT_NO_THROW(services.release(device, {svc_core, svc_core}));
+}
+
+TEST_F(ServiceCoreFdFixture, DuplicateLaunchedServiceReleaseRetiresClaimOnce) {
+    auto& mesh_device = this->devices_[0];
+    IDevice* device = mesh_device->get_device(MeshCoordinate(0, 0));
+    auto& services = MetalContext::instance().get_service_core_manager();
+    const auto claimable = services.get_claimable_cores(device);
+    ASSERT_FALSE(claimable.empty());
+    const CoreCoord svc_core = claimable.front();
+    auto build_service_workload = [&]() {
+        Program program;
+        CreateKernel(
+            program,
+            "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
+            CoreRangeSet(CoreRange(svc_core)),
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        auto workload = std::make_shared<MeshWorkload>();
+        workload->add_program(MeshCoordinateRange(MeshCoordinate{0, 0}, MeshCoordinate{0, 0}), std::move(program));
+        return workload;
+    };
+    ASSERT_NO_THROW(services.claim(device, {svc_core}));
+    auto workload = build_service_workload();
+    ASSERT_NO_THROW(EnqueueMeshWorkload(mesh_device->mesh_command_queue(), *workload, false));
+    // This exercises production launch-once admission, not a Mock submission
+    // that returns before setting CoreState::launched.
+    EXPECT_THROW(services.impl().validate_launch(device->id(), svc_core), std::exception);
+    ASSERT_NO_THROW(services.wait_done(device, svc_core));
+
+    ASSERT_NO_THROW(services.release(device, {svc_core, svc_core}));
+    EXPECT_TRUE(services.claimed_cores(device->id()).empty());
+    EXPECT_NO_THROW(services.release(device, {svc_core, svc_core}));
+    ASSERT_NO_THROW(services.claim(device, {svc_core}));
+    auto next_workload = build_service_workload();
+    ASSERT_NO_THROW(EnqueueMeshWorkload(mesh_device->mesh_command_queue(), *next_workload, false));
+    ASSERT_NO_THROW(services.wait_done(device, svc_core));
+    EXPECT_NO_THROW(services.release(device, {svc_core, svc_core}));
+}
+
 // No-mixing contract (service_core_manager.hpp): a single program must target only claimed service
 // cores or only worker-grid cores, never both. EnqueueMeshWorkload TT_FATALs on a program that spans
 // a claimed service core and an unclaimed worker core.

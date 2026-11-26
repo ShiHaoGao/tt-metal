@@ -81,6 +81,11 @@ public:
     // them. Do not wait on the device (e.g. Finish) while paused: its sync check needs the receiver. Shutdown
     // drains regardless.
     void pause_receiver_for_testing(bool paused) { receiver_paused_.store(paused, std::memory_order_release); }
+    // Return the exact virtual dispatch tile whose queue GO records are
+    // monitored by the co-located completion observer for a physical chip.
+    // No value means this chip has no qualified producer (for example, the
+    // dispatch core was not allocated or profiler setup skipped the chip).
+    std::optional<CoreCoord> dispatch_timing_producer_core(uint32_t chip_id) const;
     size_t num_active_devices() const { return devices_.size(); }
 
 private:
@@ -95,6 +100,8 @@ private:
         // Dispatch stalls reported for this device (receiver thread only until shutdown joins it).
         uint64_t dispatch_stall_events = 0;
         uint64_t dispatch_stall_cycles = 0;
+        CoreCoord dispatch_timing_core;
+        bool dispatch_timing_available = false;
         std::unique_ptr<D2HSocket> socket;
         // Owns the BRISC+NCRISC program to keep its kernels (and their metadata for tt-inspector) alive for the
         // manager's lifetime.
@@ -134,8 +141,6 @@ private:
 
     using RecordRing = BroadcastRing<tt::ProgramRealtimeRecord>;
 
-    enum class ConsumerStopMode : uint8_t { Running, StopWithoutDrain, DrainThenStop };
-
     struct Consumer {
         Consumer(
             RecordRing::Reader reader,
@@ -145,16 +150,19 @@ private:
         RecordRing::Reader reader;
         tt::ProgramRealtimeProfilerCallback callback;
         tt::ProgramRealtimeProfilerCallbackHandle handle;
-        std::atomic<ConsumerStopMode> stop_mode{ConsumerStopMode::Running};
+        std::mutex read_mutex;
+        std::optional<tt::RealtimeProfilerCallbackStopMode> stop_mode;
+        std::optional<RecordRing::Reader::PublishedPrefix> stop_prefix;
         uint64_t dropped = 0;
         std::thread thread;
     };
 
     void run_consumer(Consumer& consumer);
-    void stop_consumer(Consumer& consumer, ConsumerStopMode stop_mode);
+    void stop_consumer(Consumer& consumer, tt::RealtimeProfilerCallbackStopMode stop_mode);
     void on_callback_registered(
         tt::ProgramRealtimeProfilerCallbackHandle handle, const tt::ProgramRealtimeProfilerCallback& callback) override;
-    void on_callback_unregistered(tt::ProgramRealtimeProfilerCallbackHandle handle) override;
+    void on_callback_unregistered(
+        tt::ProgramRealtimeProfilerCallbackHandle handle, tt::RealtimeProfilerCallbackStopMode mode) override;
 
     // Receiver thread entry point: drain every device socket, advance the finish-sync handshake, and
     // publish decoded records to the ring for consumer threads to read.

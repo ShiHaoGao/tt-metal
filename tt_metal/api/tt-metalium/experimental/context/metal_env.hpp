@@ -10,6 +10,10 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <stdexcept>
+#include <tt-metalium/cluster.hpp>
+#include <tt-metalium/experimental/published_deployment.hpp>
+#include <tt-metalium/experimental/context/device_profiler_config.hpp>
 #include <tt-umd/types/arch.hpp>
 #include <tt_stl/span.hpp>
 #include <tt-metalium/device_types.hpp>
@@ -21,6 +25,7 @@
 #include <tt-metalium/mesh_config.hpp>
 
 namespace tt::tt_metal {
+class WorkerStreamStateClient;
 
 // Describes the fabric topology and routing configuration for the devices in the environment.
 // These parameters determine how devices are interconnected and how data is routed between them.
@@ -35,6 +40,15 @@ struct FabricConfigDescriptor {
     tt_fabric::FabricRouterConfig router_config = {};
 };
 
+// Validated execution state is a value member so MetalEnvDescriptor retains the
+// upstream aggregate/public-mock ABI. Only its descriptor performs mutations.
+class MetalEnvExecutionOptions {
+    friend struct MetalEnvDescriptor;
+    PhysicalChipDiscovery physical_chip_discovery_ = PhysicalChipDiscovery::AllConnected;
+    std::optional<DeviceProfilerMode> device_profiler_mode_;
+    std::shared_ptr<const experimental::PublishedDeployment> published_deployment_;
+};
+
 // Configuration for a MetalEnv. The default targets the physical cluster.
 //
 // Set mock_cluster_desc_path to bind a mock cluster instead: a path, or a bare filename that is searched for in the
@@ -44,8 +58,49 @@ struct FabricConfigDescriptor {
 // number of mock clusters.
 struct MetalEnvDescriptor {
     std::optional<std::string> mock_cluster_desc_path = std::nullopt;
+    MetalEnvExecutionOptions execution_options;
 
     bool is_mock_device() const { return mock_cluster_desc_path.has_value() && !mock_cluster_desc_path->empty(); }
+
+    PhysicalChipDiscovery physical_chip_discovery() const { return execution_options.physical_chip_discovery_; }
+    void validate() const {
+        if (physical_chip_discovery() == PhysicalChipDiscovery::MmioOnly && is_mock_device())
+            throw std::invalid_argument("MMIO-only chip discovery requires physical silicon");
+    }
+    void set_physical_chip_discovery(PhysicalChipDiscovery mode) {
+        if (mode != PhysicalChipDiscovery::AllConnected && mode != PhysicalChipDiscovery::MmioOnly)
+            throw std::invalid_argument("unknown physical chip discovery mode");
+        if (mode == PhysicalChipDiscovery::MmioOnly && is_mock_device())
+            throw std::invalid_argument("MMIO-only chip discovery requires physical silicon");
+        execution_options.physical_chip_discovery_ = mode;
+    }
+    void validate_fabric_configuration(const FabricConfigDescriptor& fabric) const {
+        validate();
+        if (physical_chip_discovery() == PhysicalChipDiscovery::MmioOnly &&
+            (fabric.fabric_config != tt_fabric::FabricConfig::DISABLED ||
+             fabric.fabric_tensix_config != tt_fabric::FabricTensixConfig::DISABLED ||
+             fabric.fabric_udm_mode != tt_fabric::FabricUDMMode::DISABLED))
+            throw std::invalid_argument("MMIO-only chip discovery does not support fabric routing");
+    }
+    std::optional<DeviceProfilerMode> device_profiler_mode() const { return execution_options.device_profiler_mode_; }
+    void set_device_profiler_mode(DeviceProfilerMode mode) {
+        const auto& deployment = execution_options.published_deployment_;
+        if (deployment && deployment->configuration().profiler_mode() != mode)
+            throw std::invalid_argument("profiler mode differs from published deployment");
+        execution_options.device_profiler_mode_ = mode;
+    }
+    const std::shared_ptr<const experimental::PublishedDeployment>& published_deployment() const {
+        return execution_options.published_deployment_;
+    }
+    void set_published_deployment(experimental::PublishedDeployment deployment) {
+        const auto mode = deployment.configuration().profiler_mode();
+        if (device_profiler_mode() && *device_profiler_mode() != mode)
+            throw std::invalid_argument("published deployment differs from selected profiler mode");
+        auto owned = std::make_shared<const experimental::PublishedDeployment>(std::move(deployment));
+        execution_options.device_profiler_mode_ = mode;
+        execution_options.published_deployment_ = std::move(owned);
+    }
+
 };
 
 // Options for creating a MeshDevice from a MetalEnv.
@@ -121,6 +176,7 @@ class MetalEnv {
 public:
     // Construct and initialize a MetalEnv using the provided descriptor.
     explicit MetalEnv(MetalEnvDescriptor descriptor = {});
+    std::shared_ptr<const WorkerStreamStateClient> acquire_worker_stream_state_client();
     ~MetalEnv();
 
     MetalEnv(const MetalEnv&) = delete;

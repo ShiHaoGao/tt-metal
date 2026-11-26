@@ -38,6 +38,8 @@ std::shared_ptr<distributed::MeshBuffer> create_on_single_device(
     const distributed::DeviceLocalBufferConfig& device_local_config,
     distributed::MeshDevice* mesh_device,
     const distributed::MeshCoordinate& coord) {
+    TT_FATAL(!device_local_config.sub_device_id,
+             "create_on_single_device does not support subdevice-scoped allocation");
     const DeviceAddr device_local_size = std::visit(
         ttsl::overloaded{
             [](const distributed::ReplicatedBufferConfig& c) { return c.size; },
@@ -64,6 +66,7 @@ std::shared_ptr<distributed::MeshBuffer> create_on_single_device(
         device_local_config.sub_device_id);
 
     mesh_buffer->buffers_.at(coord) = distributed::MaybeRemote<std::shared_ptr<Buffer>>::local(std::move(buffer));
+    mesh_buffer->lifetime_owner_ = mesh_buffer;
     return mesh_buffer;
 }
 

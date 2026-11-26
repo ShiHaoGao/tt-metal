@@ -16,6 +16,7 @@
 #include <tt_stl/overloaded.hpp>
 #include <algorithm>
 #include <atomic>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <string>
@@ -145,18 +146,10 @@ bool is_l1_impl(BufferType buffer_type) { return buffer_type == BufferType::L1 o
 // ~ProgramImpl during device teardown). This runs inside ~Buffer (noexcept), so an escaping
 // throw would std::terminate. Treat that case as non-emule: the range registry is being torn
 // down anyway, so skipping the removal is harmless (and hardware already returns false here).
-// Latched true the first time an emule device is seen (always via a valid device). A process is
-// emule xor hardware, so deallocate() can read this instead of dereferencing a device_ that may
-// already be dangling at teardown. See Buffer::deallocate().
-std::atomic<bool> emule_device_seen{false};
-
 inline bool is_emule_device(const IDevice* device) {
     try {
         bool emule = MetalContext::instance(extract_context_id(device)).get_cluster().get_target_device_type() ==
                      tt::TargetDevice::Emule;
-        if (emule) {
-            emule_device_seen.store(true, std::memory_order_relaxed);
-        }
         return emule;
     } catch (const std::bad_weak_ptr&) {
         return false;
@@ -501,6 +494,7 @@ BufferImpl::BufferImpl(
     shard_spec_(sharding_args.shard_spec()),
     buffer_distribution_spec_(sharding_args.buffer_distribution_spec()),
     per_core_allocation_(experimental::per_core_allocation::is_per_core_allocation(sharding_args)),
+    per_core_address_mode_(experimental::per_core_allocation::get_address_mode(sharding_args)),
     range_lockstep_allocation_(experimental::range_lockstep_allocation::is_range_lockstep_allocation(sharding_args)) {
     TT_FATAL(this->device_ != nullptr, "Device needs to not be null.");
     // BufferShardingArgs does not know the buffer type; this is the first point where both are visible.
@@ -508,6 +502,9 @@ BufferImpl::BufferImpl(
         !this->range_lockstep_allocation_ || buffer_type == BufferType::L1,
         "range_lockstep_allocation is only supported for L1 buffers, but this buffer is {}",
         enchantum::to_string(buffer_type));
+    TT_FATAL(
+        !this->per_core_allocation_ || !this->sub_device_id_.has_value(),
+        "per-core allocation with sub-device-scoped allocator is unsupported");
     if (this->sub_device_id_.has_value()) {
         validate_sub_device_id(this->sub_device_id_, this->device_, buffer_type, shard_spec_);
         this->sub_device_manager_id_ = this->device_->get_active_sub_device_manager_id();
@@ -524,7 +521,59 @@ BufferImpl::BufferImpl(
         buffer_distribution_spec_,
         *this->allocator_,
         this->device_);
+    lifetime_device_id_ = device_->id();
+    lifetime_emule_ = is_emule_device(device_);
     unique_id_ = next_unique_id.fetch_add(1);
+}
+
+BufferImpl::BufferImpl(
+    const SubDeviceL1Scope& scope, const SubDeviceL1Scope::Lease& lease,
+    DeviceAddr size, DeviceAddr page_size, BufferType buffer_type,
+    const BufferShardingArgs& sharding_args, std::optional<bool> bottom_up) :
+    device_(&lease.device()), size_(size), buffer_type_(buffer_type),
+    buffer_layout_(sharding_args.buffer_layout()), bottom_up_(bottom_up.value_or(false)),
+    sub_device_id_(lease.sub_device_id()), owns_data_(true),
+    sub_device_manager_id_(lease.manager_id()), allocator_(&lease.allocator()), l1_scope_(scope),
+    page_size_(page_size), shard_spec_(sharding_args.shard_spec()),
+    buffer_distribution_spec_(sharding_args.buffer_distribution_spec()),
+    per_core_allocation_(experimental::per_core_allocation::is_per_core_allocation(sharding_args)),
+    per_core_address_mode_(experimental::per_core_allocation::get_address_mode(sharding_args)),
+    range_lockstep_allocation_(experimental::range_lockstep_allocation::is_range_lockstep_allocation(sharding_args)) {
+    validate_scoped_parameters(lease, size, page_size, buffer_type, sharding_args);
+    lifetime_device_id_ = device_->id();
+    lifetime_emule_ = is_emule_device(device_);
+    unique_id_ = next_unique_id.fetch_add(1);
+}
+
+void BufferImpl::validate_scoped_parameters(
+    const SubDeviceL1Scope::Lease& lease, DeviceAddr size, DeviceAddr page_size,
+    BufferType buffer_type, const BufferShardingArgs& sharding_args) {
+    const auto& shard = sharding_args.shard_spec();
+    TT_FATAL(buffer_type == BufferType::L1 &&
+                 experimental::per_core_allocation::is_per_core_allocation(sharding_args) &&
+                 experimental::per_core_allocation::get_address_mode(sharding_args) ==
+                     experimental::per_core_allocation::AddressMode::Common &&
+                 !experimental::range_lockstep_allocation::is_range_lockstep_allocation(sharding_args) &&
+                 shard && lease.cores().contains(shard->tensor_shard_spec.grid),
+             "Scoped owner accepts only Common L1 shards inside its exact Tensix group");
+    validate_buffer_parameters(size, page_size, buffer_type, sharding_args.buffer_layout(), shard,
+                               sharding_args.buffer_distribution_spec(), lease.allocator(), &lease.device());
+}
+
+std::shared_ptr<Buffer> BufferImpl::create_scoped(
+    const SubDeviceL1Scope& scope, DeviceAddr size, DeviceAddr page_size, BufferType buffer_type,
+    const BufferShardingArgs& sharding_args, std::optional<bool> bottom_up) {
+    auto lease = scope.acquire();
+    auto buffer = std::make_shared<Buffer>(
+        BufferImpl(scope, lease, size, page_size, buffer_type, sharding_args, bottom_up));
+    buffer->impl().allocator_->register_buffer(*buffer);
+    if (size == 0) {
+        buffer->impl().lifetime_->allocation_status = AllocationStatus::ALLOCATED;
+    } else {
+        // Lease covers ctor, original registration, reservation and observers.
+        buffer->impl().allocate_impl(*buffer, &lease);
+    }
+    return buffer;
 }
 
 Buffer::Buffer(BufferImpl impl) : impl_(std::make_unique<BufferImpl>(std::move(impl))) {}
@@ -552,8 +601,10 @@ std::shared_ptr<Buffer> BufferImpl::create(
     auto buffer = std::make_shared<Buffer>(BufferImpl(
         device, size, page_size, buffer_type, sharding_args, bottom_up, sub_device_id, true /* owns data */));
 
+    buffer->impl().allocator_->register_buffer(*buffer);
+
     if (buffer->impl().size_ == 0) {
-        buffer->impl().allocation_status_ = BufferImpl::AllocationStatus::ALLOCATED;
+        buffer->impl().lifetime_->allocation_status = BufferImpl::AllocationStatus::ALLOCATED;
         return buffer;
     }
 
@@ -587,8 +638,9 @@ std::shared_ptr<Buffer> BufferImpl::create(
     auto buffer = std::make_shared<Buffer>(BufferImpl(
         device, size, page_size, buffer_type, sharding_args, bottom_up, sub_device_id, false /* owns data */));
 
+    buffer->impl().allocator_->register_buffer(*buffer);
     buffer->impl().address_ = address;
-    buffer->impl().allocation_status_ = BufferImpl::AllocationStatus::ALLOCATED;
+    buffer->impl().lifetime_->allocation_status = BufferImpl::AllocationStatus::ALLOCATED;
 
     // Explicit-address (non-owning) buffers skip allocate_impl(), so register their
     // extent here (removed in deallocate()): per-core for L1,
@@ -662,14 +714,21 @@ std::shared_ptr<Buffer> BufferImpl::view(Buffer& self, const BufferRegion& regio
 
 Allocator* Buffer::allocator() const { return impl_->allocator_->view().get(); }
 
-void BufferImpl::allocate_impl(Buffer& self) {
+void BufferImpl::allocate_impl(Buffer& self, const SubDeviceL1Scope::Lease* lease) {
     if (GraphTracker::instance().hook_allocate(&self)) {
         address_ = 0;
         hooked_allocation_ = true;
     } else {
-        validate_sub_device_manager_id(sub_device_manager_id_, device_);
-
-        address_ = allocator_->allocate_buffer(&self);
+        if (l1_scope_) {
+            TT_FATAL(lease, "Scoped allocation requires its admitted original lease");
+            address_ = allocator_->allocate_scoped_l1(self, *lease);
+        } else {
+            validate_sub_device_manager_id(sub_device_manager_id_, device_);
+            address_ = allocator_->allocate_buffer(&self);
+        }
+        // From this point an observer/emulation registration failure must unwind
+        // the real bank allocation through the normal owning cleanup path.
+        lifetime_->allocation_status = AllocationStatus::ALLOCATED;
 
         // Assertion here because buffer class returns a u32 when address is queried
         // Requires updating all use cases of buffer address to accept a u64 to remove
@@ -703,74 +762,129 @@ void BufferImpl::allocate_impl(Buffer& self) {
     }
 
     // Important! Graph tracker must called after the allocation status is updated.
-    allocation_status_ = AllocationStatus::ALLOCATED;
+    lifetime_->allocation_status = AllocationStatus::ALLOCATED;
 
     GraphTracker::instance().track_allocate(&self);
 }
 
-void BufferImpl::deallocate(Buffer& self) {
+void BufferImpl::deallocate(Buffer& self, DeallocationMode mode) {
     if (!owns_data_) {
-        // device_ may be dangling here during teardown, so read the latch instead of touching it.
-        if (emule_device_seen.load(std::memory_order_relaxed)) {
-            // Mirror the Buffer::create registration; non-owning buffers skip deallocate_impl().
-            // Guard on status: the explicit-call + destructor double-deallocate must remove once.
-            if (allocation_status_ == AllocationStatus::ALLOCATED && size_ != 0) {
-                if (buffer_type_ == BufferType::L1 || buffer_type_ == BufferType::L1_SMALL) {
-                    tt::tt_metal::emule::LiveL1Ranges::remove(device_->id(), unique_id_);
-                } else if (buffer_type_ == BufferType::DRAM) {
-                    tt::tt_metal::emule::LiveDramRanges::remove(device_->id(), unique_id_);
-                }
+        std::lock_guard lock(lifetime_->mutex);
+        // Explicit deallocation of an ordinary non-owning projection is a no-op.
+        // Its allocator registration still invalidates it when that owner leaves.
+        if (lifetime_emule_ && lifetime_->allocation_status == AllocationStatus::ALLOCATED && size_ != 0) {
+            if (buffer_type_ == BufferType::L1 || buffer_type_ == BufferType::L1_SMALL) {
+                tt::tt_metal::emule::LiveL1Ranges::remove(lifetime_device_id_, unique_id_);
+            } else if (buffer_type_ == BufferType::DRAM) {
+                tt::tt_metal::emule::LiveDramRanges::remove(lifetime_device_id_, unique_id_);
             }
-            allocation_status_ = AllocationStatus::DEALLOCATED;
+            lifetime_->allocation_status = AllocationStatus::DEALLOCATED;
         }
         return;
     }
-    this->deallocate_impl(self);
+    this->deallocate_impl(self, mode);
 }
 
-void BufferImpl::deallocate_impl(Buffer& self) {
-    if (allocation_status_ != AllocationStatus::ALLOCATED) {
+void BufferImpl::deallocate_impl(Buffer& self, DeallocationMode mode) {
+    std::lock_guard lifetime_lock(lifetime_->mutex);
+    TT_FATAL(
+        lifetime_->l1_pins.load(std::memory_order_acquire) == 0,
+        "Cannot deallocate an original Buffer with live L1 pins");
+    const auto registration = lifetime_->registration;
+    if (!registration) {
+        lifetime_->allocation_status = AllocationStatus::DEALLOCATED;
+        return;
+    }
+    auto release = registration->acquire_release();
+    const bool owns_allocation = release.owns_allocation();
+    if (!release.allocator() ||
+        (l1_scope_ ? !owns_allocation : lifetime_->allocation_status != AllocationStatus::ALLOCATED)) {
+        lifetime_->allocation_status = AllocationStatus::DEALLOCATED;
+        registration->retire();
         return;
     }
 
-    if (device_->is_initialized() && size_ != 0) {
-        // address_ is only modified from this thread, no sync required
-        GraphTracker::instance().track_deallocate(&self);
+    std::exception_ptr observer_error;
+    const auto observe = [&](auto&& observer) {
+        try {
+            observer();
+        } catch (...) {
+            if (!observer_error) {
+                observer_error = std::current_exception();
+            }
+        }
+    };
+    // The ALLOCATED state and original-domain tickets authorize this cleanup.
+    // They protect its existing resources without re-running a facade status
+    // query (MeshDevice::is_initialized itself allocates a device vector).
+    if (release.device_access() && lifetime_->allocation_status == AllocationStatus::ALLOCATED && size_ != 0) {
+        // Observers can allocate (including the default SHM processor). An
+        // observer failure must not prevent owned bank or mirror reclamation.
+        observe([&] { GraphTracker::instance().track_deallocate(&self); });
+        // Hooks control allocation, unlike observers. Preserve their decision
+        // and propagate hook/invariant failures rather than swallowing them.
         if (!GraphTracker::instance().hook_deallocate(&self) && !hooked_allocation_) {
 #if defined(TRACY_ENABLE)
-            if (tt::tt_metal::MetalContext::instance(extract_context_id(device_))
-                    .rtoptions()
-                    .get_profiler_buffer_usage_enabled()) {
-                TracyFreeN(
-                    reinterpret_cast<const void*>(self.address()),
-                    get_buffer_location_name(buffer_type_, device_->id()));
-            }
+            observe([&] {
+                if (tt::tt_metal::MetalContext::instance(extract_context_id(device_))
+                        .rtoptions()
+                        .get_profiler_buffer_usage_enabled()) {
+                    TracyFreeN(
+                        reinterpret_cast<const void*>(self.address()),
+                        get_buffer_location_name(buffer_type_, device_->id()));
+                }
+            });
 #endif
-            validate_sub_device_manager_id(sub_device_manager_id_, device_);
-            if (is_emule_device(device_)) {
+            if (!l1_scope_) { validate_sub_device_manager_id(sub_device_manager_id_, device_); }
+            if (lifetime_emule_) {
                 if (buffer_type_ == BufferType::L1 || buffer_type_ == BufferType::L1_SMALL) {
-                    tt::tt_metal::emule::LiveL1Ranges::remove(device_->id(), unique_id_);
-                    tt::tt_metal::emule::LiveL1PaddingRanges::clear(device_->id(), static_cast<uint32_t>(address_));
+                    tt::tt_metal::emule::LiveL1Ranges::remove(lifetime_device_id_, unique_id_);
+                    tt::tt_metal::emule::LiveL1PaddingRanges::clear(
+                        lifetime_device_id_, static_cast<uint32_t>(address_));
                 } else if (buffer_type_ == BufferType::DRAM) {
-                    tt::tt_metal::emule::LiveDramRanges::remove(device_->id(), unique_id_);
+                    tt::tt_metal::emule::LiveDramRanges::remove(lifetime_device_id_, unique_id_);
                 }
             }
-            allocator_->deallocate_buffer(&self);
+            release.allocator()->deallocate_buffer(&self);
         }
 
-        // Capture deallocates here instead of higher levels.
-        LIGHT_METAL_TRACE_FUNCTION_ENTRY();
-        LIGHT_METAL_TRACE_FUNCTION_CALL(CaptureBufferDeallocate, self);
+        // Capture remains observational; a failed recording cannot retain L1.
+        observe([&] {
+            LIGHT_METAL_TRACE_FUNCTION_ENTRY();
+            LIGHT_METAL_TRACE_FUNCTION_CALL(CaptureBufferDeallocate, self);
+        });
+    } else if (size_ != 0 && !hooked_allocation_) {
+        // A missing physical/facade domain excludes all
+        // Device/Graph/SHM/tracing access. Logical bank and mirror authority can
+        // still be retired without consulting a raw Device or manager.
+        release.allocator()->deallocate_buffer(&self);
     }
 
-    allocation_status_ = AllocationStatus::DEALLOCATED;
+    lifetime_->allocation_status = AllocationStatus::DEALLOCATED;
+    // Finish mirror release while all admitted device and logical tickets live.
+    registration->retire();
+    if (observer_error && mode == DeallocationMode::Explicit) {
+        std::rethrow_exception(observer_error);
+    }
 }
 
 Buffer::~Buffer() {
     LIGHT_METAL_TRACE_FUNCTION_ENTRY();
-    LIGHT_METAL_TRACE_FUNCTION_CALL(CaptureBufferDelete, *this);
-    if (impl_ && impl_->allocation_status_ != BufferImpl::AllocationStatus::DEALLOCATED) {
-        impl_->deallocate(*this);
+    try {
+        // CaptureBufferDelete reads only buffer identity/extent and capture
+        // state, never Device state. Its allocation failure cannot precede and
+        // prevent noexcept owning cleanup.
+        LIGHT_METAL_TRACE_FUNCTION_CALL(CaptureBufferDelete, *this);
+    } catch (...) {
+        // Only this observational capture is isolated. Allocator failures and
+        // authoritative hook failures below retain their existing contract.
+    }
+    if (impl_ && (impl_->l1_scope_ ||
+                  impl_->lifetime_->allocation_status != BufferImpl::AllocationStatus::DEALLOCATED)) {
+        impl_->deallocate(*this, BufferImpl::DeallocationMode::Destruction);
+    }
+    if (impl_ && impl_->lifetime_->registration) {
+        impl_->lifetime_->registration->retire();
     }
 }
 
@@ -784,7 +898,7 @@ size_t Buffer::unique_id() const { return impl_->unique_id_; }
 
 uint32_t Buffer::address() const {
     TT_FATAL(
-        impl_->allocation_status_ != BufferImpl::AllocationStatus::ALLOCATION_REQUESTED,
+        impl_->lifetime_->allocation_status != BufferImpl::AllocationStatus::ALLOCATION_REQUESTED,
         "Can only query the address of a buffer that has been allocated");
     return impl_->address_;
 }

@@ -6,6 +6,11 @@ foreach(TEST_SRC ${BENCHMARK_SRCS})
     get_filename_component(TEST_DIR ${TEST_SRC} DIRECTORY)
 
     add_executable(${TEST_TARGET} ${TEST_SRC})
+    # Host tilizer and row-major padding sources do not dispatch SDK kernels.
+    if(NOT TEST_SRC STREQUAL "host_tilizer_untilizer/tilizer_untilizer.cpp" AND
+       NOT TEST_SRC STREQUAL "padding/pad_rm.cpp")
+        add_dependencies(${TEST_TARGET} hw_toolchain)
+    endif()
 
     target_link_libraries(
         ${TEST_TARGET}

@@ -15,7 +15,7 @@
 #include "tt_metal/distributed/mesh_device_impl.hpp"
 #include "tt_metal/impl/context/metal_env_impl.hpp"
 #include "tt_metal/llrt/hal.hpp"
-#include "tt_metal/llrt/hal/generated/fabric_telemetry.hpp"
+#include <tt-metalium/hal/generated/fabric_telemetry.hpp>
 #include "tt_metal/llrt/tt_cluster.hpp"
 #include "tt_stl/assert.hpp"
 #include "umd/device/types/core_coordinates.hpp"

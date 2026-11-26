@@ -143,6 +143,25 @@ PHDRS {
 
 SECTIONS
 {
+#if defined(TYPE_FIRMWARE)
+  /* Host-only ABI record retained in the exact firmware ELF, never in PT_LOAD. */
+  .tt_worker_stream_state 0x6800000 (INFO) :
+  {
+    KEEP(*(.tt_worker_stream_state))
+  } :NONE
+  .tt_native_image 0x6900000 (INFO) :
+  {
+    KEEP(*(.tt_native_image))
+  } :NONE
+#endif
+  /* Algorithm qualification comes from the verified algorithm object. Keep
+     it host-only even when LLVM represents the input constant as ALLOC. */
+#if defined(TYPE_KERNEL)
+  .tt_native_noc 0x6a00000 (INFO) :
+  {
+    KEEP(*(.tt_native_noc))
+  } :NONE
+#endif
   /* DEVICE_PRINT string table – file-only section, VMA = 0x6400000 */
   .device_print_strings 0x6400000 (INFO) :
   {

@@ -23,6 +23,7 @@
 #include <tt-metalium/experimental/pinned_memory.hpp>
 #include <tt-metalium/host_buffer.hpp>
 #include <tt-metalium/memory_pin.hpp>
+#include <tt-umd/chip_helpers/sysmem_buffer.hpp>
 #include <tt-metalium/mesh_buffer.hpp>
 #include <tt-metalium/mesh_command_queue.hpp>
 #include <tt-metalium/mesh_coord.hpp>
@@ -215,6 +216,91 @@ TEST_F(PinnedMemoryTestSuite, PinnedMemoryCacheReadWriteRequestRejectsHeldReadOn
     auto read_write =
         cache.try_pin(*mesh_device_, range, host_buffer, true, experimental::PinnedMemoryDeviceAccess::ReadWrite);
     EXPECT_EQ(read_write, nullptr);
+}
+
+
+// These are explicit IOMMU/pinned-memory qualifications. Their requested prerequisites must fail
+// visibly when absent; they do not turn a missing hardware run into a skipped acceptance result.
+TEST_F(PinnedMemoryTestSuite, PinnedMemoryRetainsBackingAfterHostBufferDestruction) {
+    ASSERT_GT(experimental::GetMemoryPinningParameters(*mesh_device_).max_pins, 0u);
+    auto storage = std::make_shared<vector_aligned<uint32_t>>(1024, 0);
+    std::weak_ptr<vector_aligned<uint32_t>> weak = storage;
+    std::shared_ptr<experimental::PinnedMemory> pinned;
+    const auto coord = *MeshCoordinateRange(mesh_device_->shape()).begin();
+    const auto range = MeshCoordinateRangeSet(MeshCoordinateRange(coord, coord));
+    {
+        HostBuffer host(ttsl::Span<uint32_t>(storage->data(), storage->size()), MemoryPin(storage));
+        pinned = experimental::PinnedMemory::Create(*mesh_device_, range, host, false);
+        ASSERT_TRUE(pinned);
+        storage.reset();
+    }
+    ASSERT_FALSE(weak.expired());
+    std::vector<tt::umd::SysmemRetirementReceipt> receipts;
+    for (auto id : pinned->get_device_ids()) {
+        receipts.push_back(pinned->get_buffer(id).retirement_receipt());
+    }
+    pinned.reset();
+    for (const auto& receipt : receipts) {
+        ASSERT_EQ(receipt.status().state, tt::umd::SysmemRetirementState::Released);
+    }
+    EXPECT_TRUE(weak.expired());
+}
+
+TEST_F(PinnedMemoryTestSuite, PinnedMemoryCacheFinalHostPinEvictsWithoutBackingCycle) {
+    ASSERT_GT(experimental::GetMemoryPinningParameters(*mesh_device_).max_pins, 0u);
+    auto storage = std::make_shared<vector_aligned<uint32_t>>(1024, 0);
+    std::weak_ptr<vector_aligned<uint32_t>> weak = storage;
+    std::weak_ptr<experimental::PinnedMemory> weak_mapping;
+    const auto coord = *MeshCoordinateRange(mesh_device_->shape()).begin();
+    const auto range = MeshCoordinateRangeSet(MeshCoordinateRange(coord, coord));
+    {
+        HostBuffer host(ttsl::Span<uint32_t>(storage->data(), storage->size()), MemoryPin(storage));
+        auto pinned = experimental::PinnedMemoryCache::instance().try_pin(*mesh_device_, range, host, false);
+        ASSERT_TRUE(pinned) << "Requires a nonzero pinned-memory cache budget";
+        weak_mapping = pinned;
+        storage.reset();
+        pinned.reset();
+        EXPECT_FALSE(weak_mapping.expired());
+    }
+    EXPECT_TRUE(weak_mapping.expired());
+    EXPECT_TRUE(weak.expired());
+}
+
+TEST_F(PinnedMemoryTestSuite, PinnedMemoryCacheReleaseKeepsHeldMappingBacking) {
+    ASSERT_GT(experimental::GetMemoryPinningParameters(*mesh_device_).max_pins, 0u);
+    auto storage = std::make_shared<vector_aligned<uint32_t>>(1024, 0);
+    std::weak_ptr<vector_aligned<uint32_t>> weak = storage;
+    std::shared_ptr<experimental::PinnedMemory> pinned;
+    const auto coord = *MeshCoordinateRange(mesh_device_->shape()).begin();
+    const auto range = MeshCoordinateRangeSet(MeshCoordinateRange(coord, coord));
+    {
+        HostBuffer host(ttsl::Span<uint32_t>(storage->data(), storage->size()), MemoryPin(storage));
+        auto& cache = experimental::PinnedMemoryCache::instance();
+        pinned = cache.try_pin(*mesh_device_, range, host, false);
+        ASSERT_TRUE(pinned) << "Requires a nonzero pinned-memory cache budget";
+        auto cached = cache.try_pin(*mesh_device_, range, host, false);
+        ASSERT_EQ(cached, pinned);
+        storage.reset();
+        cache.release(host.view_bytes().data());
+    }
+    ASSERT_FALSE(weak.expired());
+    std::vector<tt::umd::SysmemRetirementReceipt> receipts;
+    for (auto id : pinned->get_device_ids()) {
+        receipts.push_back(pinned->get_buffer(id).retirement_receipt());
+    }
+    pinned.reset();
+    for (const auto& receipt : receipts) {
+        ASSERT_EQ(receipt.status().state, tt::umd::SysmemRetirementState::Released);
+    }
+    EXPECT_TRUE(weak.expired());
+}
+
+TEST_F(PinnedMemoryTestSuite, PinnedMemoryRejectsBorrowWithoutBackingOwner) {
+    auto storage = std::make_shared<vector_aligned<uint32_t>>(1024, 0);
+    HostBuffer ownerless(ttsl::Span<uint32_t>(storage->data(), storage->size()), MemoryPin{});
+    const auto coord = *MeshCoordinateRange(mesh_device_->shape()).begin();
+    const auto range = MeshCoordinateRangeSet(MeshCoordinateRange(coord, coord));
+    EXPECT_THROW(experimental::PinnedMemory::Create(*mesh_device_, range, ownerless, false), std::exception);
 }
 
 }  // namespace

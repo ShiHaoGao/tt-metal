@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
+#include <stdexcept>
+#include <type_traits>
+#include "tt_metal/llrt/tt_cluster.hpp"
 #include <sys/wait.h>
 #include <unistd.h>
 #include <limits>
@@ -375,6 +378,179 @@ TEST(MetalEnv, FailedCreateUnitMeshesDoesNotLeakContext) {
     }
 
     EXPECT_EQ(next_free_context_id(mock_path).get(), baseline.get());
+}
+
+
+TEST(MetalEnv, DescriptorWithFabricConfig) {
+    FabricConfigDescriptor fc;
+    fc.fabric_config = tt_fabric::FabricConfig::FABRIC_1D;
+    fc.reliability_mode = tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE;
+    fc.num_routing_planes = 4;
+    fc.fabric_tensix_config = tt_fabric::FabricTensixConfig::MUX;
+
+    auto mock_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1);
+    MetalEnvDescriptor settings{.mock_cluster_desc_path = mock_path};
+
+    EXPECT_TRUE(settings.is_mock_device());
+    MetalEnv env(settings);
+    env.configure_fabric(fc);
+    const auto& stored = env.get_fabric_config_descriptor();
+    EXPECT_EQ(stored.fabric_config, tt_fabric::FabricConfig::FABRIC_1D);
+    EXPECT_EQ(stored.reliability_mode, tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE);
+    EXPECT_TRUE(stored.num_routing_planes.has_value());
+    EXPECT_EQ(stored.num_routing_planes.value(), 4);
+    EXPECT_EQ(stored.fabric_tensix_config, tt_fabric::FabricTensixConfig::MUX);
+}
+
+TEST(MetalEnv, DefaultDescriptorFabricConfigIsDisabled) {
+    MetalEnvDescriptor settings{.mock_cluster_desc_path =
+        experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1)};
+    MetalEnv env(settings);
+    EXPECT_EQ(env.get_fabric_config_descriptor().fabric_config, tt_fabric::FabricConfig::DISABLED);
+}
+
+TEST(MetalEnv, PhysicalChipDiscoveryDefaultsToAllConnected) {
+    MetalEnvDescriptor settings;
+    EXPECT_EQ(settings.physical_chip_discovery(), PhysicalChipDiscovery::AllConnected);
+}
+
+TEST(MetalEnv, PhysicalChipDiscoveryExplicitlySelectsMmioOnly) {
+    MetalEnvDescriptor settings;
+    settings.set_physical_chip_discovery(PhysicalChipDiscovery::MmioOnly);
+    EXPECT_EQ(settings.physical_chip_discovery(), PhysicalChipDiscovery::MmioOnly);
+    EXPECT_FALSE(settings.is_mock_device());
+    settings.set_physical_chip_discovery(PhysicalChipDiscovery::AllConnected);
+    EXPECT_EQ(settings.physical_chip_discovery(), PhysicalChipDiscovery::AllConnected);
+}
+
+TEST(MetalEnv, PhysicalChipDiscoveryRejectsUnknownModeWithoutMutation) {
+    MetalEnvDescriptor settings;
+    EXPECT_THROW(
+        settings.set_physical_chip_discovery(static_cast<PhysicalChipDiscovery>(255)), std::invalid_argument);
+    EXPECT_EQ(settings.physical_chip_discovery(), PhysicalChipDiscovery::AllConnected);
+    settings.set_physical_chip_discovery(PhysicalChipDiscovery::MmioOnly);
+    EXPECT_THROW(
+        settings.set_physical_chip_discovery(static_cast<PhysicalChipDiscovery>(255)), std::invalid_argument);
+    EXPECT_EQ(settings.physical_chip_discovery(), PhysicalChipDiscovery::MmioOnly);
+}
+
+TEST(MetalEnv, PhysicalChipDiscoveryRejectsMockWithoutMutation) {
+    MetalEnvDescriptor settings{.mock_cluster_desc_path = std::optional<std::string>{"mock-wormhole.yaml"}};
+    EXPECT_THROW(settings.set_physical_chip_discovery(PhysicalChipDiscovery::MmioOnly), std::invalid_argument);
+    EXPECT_EQ(settings.physical_chip_discovery(), PhysicalChipDiscovery::AllConnected);
+}
+
+TEST(MetalEnv, PhysicalChipDiscoveryRejectsFabricWithoutMutation) {
+    FabricConfigDescriptor fabric;
+    fabric.fabric_config = tt_fabric::FabricConfig::FABRIC_1D;
+    MetalEnvDescriptor settings;
+    settings.set_physical_chip_discovery(PhysicalChipDiscovery::MmioOnly);
+    EXPECT_THROW(settings.validate_fabric_configuration(fabric), std::invalid_argument);
+    EXPECT_EQ(settings.physical_chip_discovery(), PhysicalChipDiscovery::MmioOnly);
+}
+
+TEST(MetalEnv, PhysicalChipDiscoveryRejectsFabricTensixWithoutMutation) {
+    FabricConfigDescriptor fabric;
+    fabric.fabric_tensix_config = tt_fabric::FabricTensixConfig::MUX;
+    MetalEnvDescriptor settings;
+    settings.set_physical_chip_discovery(PhysicalChipDiscovery::MmioOnly);
+    EXPECT_THROW(settings.validate_fabric_configuration(fabric), std::invalid_argument);
+    EXPECT_EQ(settings.physical_chip_discovery(), PhysicalChipDiscovery::MmioOnly);
+}
+
+TEST(MetalEnv, PhysicalChipDiscoveryRejectsFabricUdmWithoutMutation) {
+    FabricConfigDescriptor fabric;
+    fabric.fabric_udm_mode = tt_fabric::FabricUDMMode::ENABLED;
+    MetalEnvDescriptor settings;
+    settings.set_physical_chip_discovery(PhysicalChipDiscovery::MmioOnly);
+    EXPECT_THROW(settings.validate_fabric_configuration(fabric), std::invalid_argument);
+    EXPECT_EQ(settings.physical_chip_discovery(), PhysicalChipDiscovery::MmioOnly);
+}
+
+TEST(MetalEnv, PhysicalChipDiscoveryClusterRejectsUnknownModeBeforeOpeningDriver) {
+    llrt::RunTimeOptions options;
+    EXPECT_THROW((Cluster{options, static_cast<PhysicalChipDiscovery>(255)}), std::invalid_argument);
+}
+
+TEST(MetalEnv, PhysicalChipDiscoveryClusterRejectsMockBeforeOpeningDriver) {
+    llrt::RunTimeOptions options;
+    options.set_mock_cluster_desc("mock-wormhole.yaml");
+    EXPECT_THROW((Cluster{options, PhysicalChipDiscovery::MmioOnly}), std::invalid_argument);
+}
+
+TEST(MetalEnv, FabricConfigPreservedThroughEnv) {
+    FabricConfigDescriptor fc;
+    fc.fabric_config = tt_fabric::FabricConfig::FABRIC_2D;
+
+    auto mock_path = experimental::get_mock_cluster_desc_name(tt::ARCH::BLACKHOLE, 2);
+    MetalEnvDescriptor settings{.mock_cluster_desc_path = mock_path};
+    MetalEnv env(settings);
+
+    env.configure_fabric(fc);
+    const auto& stored = env.get_fabric_config_descriptor();
+    EXPECT_EQ(stored.fabric_config, tt_fabric::FabricConfig::FABRIC_2D);
+}
+
+TEST(MetalEnv, AccessorFabricConfigMatchesDescriptor) {
+    FabricConfigDescriptor fc;
+    fc.fabric_config = tt_fabric::FabricConfig::FABRIC_1D_RING;
+    fc.fabric_udm_mode = tt_fabric::FabricUDMMode::ENABLED;
+
+    auto mock_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1);
+    MetalEnvDescriptor settings{.mock_cluster_desc_path = mock_path};
+    MetalEnv env(settings);
+    env.configure_fabric(fc);
+
+    MetalEnvImpl& accessor = MetalEnvAccessor(env).impl();
+
+    EXPECT_EQ(accessor.get_fabric_config(), tt_fabric::FabricConfig::FABRIC_1D_RING);
+    EXPECT_EQ(accessor.get_fabric_udm_mode(), tt_fabric::FabricUDMMode::ENABLED);
+}
+
+// --- System mesh tests ---
+
+TEST(MetalEnv, ReconfigureFabricForDispatch) {
+    auto mock_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 2);
+    MetalEnvDescriptor settings{.mock_cluster_desc_path = mock_path};
+    MetalEnv env(settings);
+
+    // MetalEnv cannot be reconfigured after init so use the internal accessor
+    MetalEnvImpl& accessor = MetalEnvAccessor(env).impl();
+
+    EXPECT_EQ(accessor.get_fabric_config(), tt_fabric::FabricConfig::DISABLED);
+
+    auto& mesh_before = env.get_system_mesh();
+    EXPECT_GT(mesh_before.shape().mesh_size(), 0);
+    auto& cp_before = accessor.get_control_plane();
+    EXPECT_EQ(cp_before.get_fabric_config(), tt_fabric::FabricConfig::DISABLED);
+    const auto* cp_ptr_before = &cp_before;
+
+    accessor.set_fabric_config(
+        tt_fabric::FabricConfig::FABRIC_1D, tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE, 1);
+
+    EXPECT_EQ(accessor.get_fabric_config(), tt_fabric::FabricConfig::FABRIC_1D);
+
+    auto& cp_after = accessor.get_control_plane();
+    EXPECT_EQ(cp_after.get_fabric_config(), tt_fabric::FabricConfig::FABRIC_1D);
+    EXPECT_NE(cp_ptr_before, &cp_after);
+
+    auto& mesh_after = env.get_system_mesh();
+    EXPECT_GT(mesh_after.shape().mesh_size(), 0);
+}
+
+TEST(MetalEnv, DescriptorRemainsAggregateWithPublicMockField) {
+    static_assert(std::is_aggregate_v<MetalEnvDescriptor>);
+    MetalEnvDescriptor settings{.mock_cluster_desc_path = "mock.yaml"};
+    EXPECT_TRUE(settings.is_mock_device());
+    settings.mock_cluster_desc_path = "";
+    EXPECT_FALSE(settings.is_mock_device());
+}
+
+TEST(MetalEnv, DescriptorMutationCannotBypassPhysicalDiscoveryPrecondition) {
+    MetalEnvDescriptor settings;
+    settings.set_physical_chip_discovery(PhysicalChipDiscovery::MmioOnly);
+    settings.mock_cluster_desc_path = "mock.yaml";
+    EXPECT_THROW(MetalEnv{settings}, std::invalid_argument);
 }
 
 }  // namespace tt::tt_metal

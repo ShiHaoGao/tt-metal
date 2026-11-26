@@ -279,7 +279,7 @@ public:
         // Upper bound: crt0-tls.o, crt0.o, noc.o and substitutes.o.
         objs.reserve(4);
         std::string_view cpu = params.processor_class == HalProcessorClassType::DM ? "tt-qsr64" : "tt-qsr32";
-        std::string_view dir = "runtime/hw/lib/quasar";
+        std::string_view dir = "hw/lib/quasar";
         objs.push_back(fmt::format("{}/{}-crt0-tls.o", dir, cpu));
         if (params.is_fw) {
             objs.push_back(fmt::format("{}/{}-crt0.o", dir, cpu));
@@ -433,31 +433,31 @@ public:
                 switch (params.processor_class) {
                     case HalProcessorClassType::DM: {
                         return fmt::format(
-                            "runtime/hw/toolchain/quasar/{}_dm.ld", params.is_fw ? "firmware" : "kernel");
+                            "hw/toolchain/quasar/{}_dm.ld", params.is_fw ? "firmware" : "kernel");
                     }
                     case HalProcessorClassType::COMPUTE:
                         return fmt::format(
-                            "runtime/hw/toolchain/quasar/{}_trisc.ld", params.is_fw ? "firmware" : "kernel");
+                            "hw/toolchain/quasar/{}_trisc.ld", params.is_fw ? "firmware" : "kernel");
                 }
                 break;
             case HalProgrammableCoreType::ACTIVE_ETH:
-                return params.is_fw ? "runtime/hw/toolchain/quasar/firmware_aerisc.ld"
-                                    : "runtime/hw/toolchain/quasar/kernel_aerisc.ld";
+                return params.is_fw ? "hw/toolchain/quasar/firmware_aerisc.ld"
+                                    : "hw/toolchain/quasar/kernel_aerisc.ld";
             case HalProgrammableCoreType::IDLE_ETH:
                 switch (params.processor_id) {
                     case 0:
-                        return params.is_fw ? "runtime/hw/toolchain/quasar/firmware_ierisc.ld"
-                                            : "runtime/hw/toolchain/quasar/kernel_ierisc.ld";
+                        return params.is_fw ? "hw/toolchain/quasar/firmware_ierisc.ld"
+                                            : "hw/toolchain/quasar/kernel_ierisc.ld";
                     case 1:
-                        return params.is_fw ? "runtime/hw/toolchain/quasar/firmware_subordinate_ierisc.ld"
-                                            : "runtime/hw/toolchain/quasar/kernel_subordinate_ierisc.ld";
+                        return params.is_fw ? "hw/toolchain/quasar/firmware_subordinate_ierisc.ld"
+                                            : "hw/toolchain/quasar/kernel_subordinate_ierisc.ld";
                     default: TT_THROW("Invalid processor id {}", params.processor_id);
                 }
             case HalProgrammableCoreType::DISPATCH:
                 switch (params.processor_class) {
                     case HalProcessorClassType::DM: {
                         return fmt::format(
-                            "runtime/hw/toolchain/quasar/{}_dm.ld", params.is_fw ? "firmware" : "kernel");
+                            "hw/toolchain/quasar/{}_dm.ld", params.is_fw ? "firmware" : "kernel");
                     }
                     case HalProcessorClassType::COMPUTE: TT_THROW("DISPATCH cores do not have compute processors");
                 }

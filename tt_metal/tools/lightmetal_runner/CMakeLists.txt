@@ -1,6 +1,7 @@
 include(sources.cmake)
 
 add_executable(lightmetal_runner ${LIGHTMETAL_RUNNER_SOURCES})
+add_dependencies(lightmetal_runner hw_toolchain)
 target_link_libraries(
     lightmetal_runner
     PRIVATE

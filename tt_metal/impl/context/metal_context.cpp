@@ -13,6 +13,8 @@
 #include <tracy/Tracy.hpp>
 
 #include "metal_context.hpp"
+#include "niu_admission.hpp"
+#include "impl/lightmetal/lightmetal_capture.hpp"
 #include "context_types.hpp"
 #include <internal/service/service_core_manager.hpp>
 #include "context/metal_env_accessor.hpp"
@@ -59,6 +61,16 @@
 
 namespace tt::tt_metal {
 
+WorkerStreamStateAccess::WorkerStreamStateAccess(
+    std::shared_ptr<const WorkerStreamStateClient> client)
+    : client_(std::move(client)), previous_(current_) {
+    current_ = client_.get();
+}
+
+WorkerStreamStateAccess::~WorkerStreamStateAccess() {
+    current_ = previous_;
+}
+
 // MetalContext destructor is private, so we can't use a unique_ptr to manage the instance.
 std::array<std::atomic<MetalContext*>, MAX_CONTEXT_COUNT> g_instances{};
 std::atomic<MetalEnv*> g_default_env =
@@ -104,9 +116,10 @@ void validate_worker_l1_size(size_t& worker_l1_size, const Hal& hal) {
 }  // namespace
 
 ContextId extract_context_id(const IDevice* device) {
-    // get_mesh_device is not const
-    if (const_cast<IDevice*>(device)->get_mesh_device() != nullptr) {
-        const auto& mesh_device = const_cast<IDevice*>(device)->get_mesh_device();
+    // Context identity does not acquire ownership. In particular, worker-state
+    // cleanup can query it from MeshDevice's destructor after the last shared
+    // owner has gone; get_mesh_device() would call shared_from_this() there.
+    if (const auto* mesh_device = dynamic_cast<const distributed::MeshDevice*>(device)) {
         return mesh_device->impl().get_context_id();
     }
     // Must be a Device if not MeshDevice
@@ -142,6 +155,7 @@ void MetalContext::initialize_device_manager(
     size_t worker_l1_size,
     bool init_profiler,
     bool initialize_fabric_and_dispatch_fw) {
+    validate_worker_stream_state_access();
     initialize(dispatch_core_config, num_hw_cqs, {l1_bank_remap.begin(), l1_bank_remap.end()}, worker_l1_size);
     init_context_descriptor(num_hw_cqs, l1_small_size, trace_region_size, worker_l1_size);
     device_manager_->initialize(device_ids, init_profiler, initialize_fabric_and_dispatch_fw, context_descriptor_);
@@ -153,6 +167,7 @@ void MetalContext::initialize(
     const BankMapping& l1_bank_remap,
     size_t worker_l1_size,
     bool minimal) {
+    validate_worker_stream_state_access();
     ZoneScoped;
 
     // Workaround for galaxy, need to always re-init
@@ -334,11 +349,13 @@ void MetalContext::reinitialize_dispatch_managers() {
 }
 
 void MetalContext::set_fast_dispatch_mode(bool enable) {
+    validate_worker_stream_state_access();
     rtoptions().set_fast_dispatch(enable);
     reinitialize_dispatch_managers();
 }
 
 void MetalContext::teardown() {
+    validate_worker_stream_state_access();
     ZoneScoped;
 
     if (!initialized_) {
@@ -382,6 +399,93 @@ void MetalContext::teardown() {
     inspector_data_.reset();
 
     noc_debug_state_.reset();
+}
+
+std::shared_ptr<const WorkerStreamStateProvider>
+MetalContext::worker_stream_state_provider(ChipId device_id) const {
+    return risc_firmware_initializer_ ? risc_firmware_initializer_->worker_stream_state_provider(device_id) : nullptr;
+}
+
+std::shared_ptr<const experimental::native_detail::LoadedFirmware>
+MetalContext::native_firmware(ChipId device_id) const {
+    return niu_admission_->native_firmware(device_id);
+}
+
+WorkerStreamStateAdmission::WorkerStreamStateAdmission()
+    : lock_([]() -> std::mutex& { static std::mutex mutex; return mutex; }()) {}
+
+std::shared_ptr<const WorkerStreamStateClient>
+MetalContext::acquire_worker_stream_state_client(DeviceProfilerMode profiler_mode) {
+    TT_FATAL(profiler_mode == DeviceProfilerMode::Disabled || profiler_mode == DeviceProfilerMode::Program,
+             "Invalid worker stream-state profiler deployment");
+    WorkerStreamStateAdmission admission;
+    TT_FATAL(!LightMetalCaptureContext::get().is_tracing(),
+             "Worker stream-state clients cannot enter an active LightMetal capture");
+    std::lock_guard lock(g_instance_mutex);
+    auto* context = g_instances[DEFAULT_CONTEXT_ID.get()].load(std::memory_order_acquire);
+    auto client = std::shared_ptr<const WorkerStreamStateClient>(new WorkerStreamStateClient);
+    if (context) {
+        auto state = context->worker_stream_state_client_state_.load(std::memory_order_acquire);
+        TT_FATAL(state, "Worker stream-state deployment cannot reuse an uncoordinated SDK context");
+        TT_FATAL(state->client.expired(), "Worker stream-state context already has a live client");
+        TT_FATAL(!context->device_manager_ || context->device_manager_->get_all_active_devices().empty(),
+                 "Retired worker stream-state client still has live devices");
+        context->rtoptions().validate_device_profiler_mode(profiler_mode);
+        TT_FATAL(!context->rtoptions().get_profiler_sync_enabled() &&
+                     !context->rtoptions().get_streaming_profiler_enabled(),
+                 "Worker stream-state deployment cannot run uncoordinated profiler worker programs");
+        context->worker_stream_state_client_state_.store(
+            std::make_shared<const WorkerStreamStateClientState>(client), std::memory_order_release);
+    } else {
+        // The helper constructs exclusive state before publishing g_instances.
+        // An ordinary lock-free instance() reader can never observe a temporary
+        // nonexclusive context while acquisition still holds g_instance_mutex.
+        create_default_instance_implicit_locked(profiler_mode, client);
+        register_handlers_locked();
+    }
+    return client;
+}
+
+void MetalContext::validate_worker_stream_state_client(
+    const std::shared_ptr<const WorkerStreamStateClient>& client) const {
+    auto state = worker_stream_state_client_state_.load(std::memory_order_acquire);
+    if (!state) {
+        TT_FATAL(!client, "Worker stream-state client belongs to another SDK context");
+        return;
+    }
+    auto live = state->client.lock();
+    TT_FATAL(live && client == live,
+             "Worker stream-state context rejects an uncoordinated or stale SDK client");
+}
+
+void MetalContext::validate_worker_stream_state_access() const {
+    auto state = worker_stream_state_client_state_.load(std::memory_order_acquire);
+    if (!state)
+        return;
+    auto live = state->client.lock();
+    TT_FATAL(live && WorkerStreamStateAccess::current_ == live.get(),
+             "Worker stream-state context lifecycle requires its exclusive client");
+}
+
+std::shared_ptr<const WorkerStreamStateClient> MetalContext::retain_worker_stream_state_client() const {
+    auto state = worker_stream_state_client_state_.load(std::memory_order_acquire);
+    if (!state)
+        return {};
+    auto live = state->client.lock();
+    TT_FATAL(live && WorkerStreamStateAccess::current_ == live.get(),
+             "Worker stream-state context lifecycle requires its exclusive client");
+    return live;
+}
+
+void MetalContext::validate_worker_stream_state_trace() const {
+    TT_FATAL(!has_exclusive_worker_stream_state(),
+             "SDK trace capture and replay have no retained worker stream-state client/provider binding");
+}
+
+void MetalContext::validate_all_worker_stream_state_traces() {
+    std::lock_guard lock(g_instance_mutex);
+    for (const auto& slot : g_instances)
+        if (auto* context = slot.load(std::memory_order_acquire)) context->validate_worker_stream_state_trace();
 }
 
 bool MetalContext::instance_exists(ContextId context_id) {
@@ -432,7 +536,32 @@ MetalContext& MetalContext::instance(ContextId context_id) {
     return *instance;
 }
 
-ContextId MetalContext::create_default_instance_implicit_locked() {
+MetalContext& MetalContext::instance(ContextId context_id, DeviceProfilerMode profiler_mode) {
+    check_context_id(context_id);
+    // Reject invalid input before creating the environment or physical cluster.
+    TT_FATAL(
+        profiler_mode == DeviceProfilerMode::Disabled || profiler_mode == DeviceProfilerMode::Program,
+        "Invalid device profiler deployment mode.");
+    std::lock_guard lock(g_instance_mutex);
+    MetalContext* instance = g_instances[context_id.get()].load(std::memory_order_acquire);
+    if (!instance) {
+        TT_FATAL(
+            context_id == DEFAULT_CONTEXT_ID,
+            "No MetalContext instance for context_id {}. Create one via create_instance().",
+            context_id);
+        // Unlike the legacy overload, an explicit deployment request must not
+        // fall back to an unrelated non-default context.
+        create_default_instance_implicit_locked(profiler_mode);
+        register_handlers_locked();
+        instance = g_instances[context_id.get()].load(std::memory_order_acquire);
+    }
+    instance->rtoptions().validate_device_profiler_mode(profiler_mode);
+    return *instance;
+}
+
+ContextId MetalContext::create_default_instance_implicit_locked(
+    std::optional<DeviceProfilerMode> profiler_mode,
+    std::shared_ptr<const WorkerStreamStateClient> worker_client) {
     if (g_instances[DEFAULT_CONTEXT_ID.get()].load(std::memory_order_acquire) != nullptr) {
         TT_THROW("Only one silicon MetalContext instance may exist; context_id 0 is already in use.");
     }
@@ -442,8 +571,23 @@ ContextId MetalContext::create_default_instance_implicit_locked() {
         log_info(tt::LogMetal, "Using programmatically configured mock mode: {}", *mock_cluster_desc);
         desc.mock_cluster_desc_path = std::move(*mock_cluster_desc);
     }
-    g_default_env = new MetalEnv(std::move(desc));
-    MetalContext* instance = new MetalContext(DEFAULT_CONTEXT_ID, *g_default_env);
+    if (profiler_mode) {
+        desc.set_device_profiler_mode(*profiler_mode);
+    }
+    // Allocate immutable admission before publication. A failed environment or
+    // profiler admission leaves no partially published context or dangling env.
+    std::shared_ptr<const WorkerStreamStateClientState> worker_state;
+    if (worker_client)
+        worker_state = std::make_shared<const WorkerStreamStateClientState>(worker_client);
+    auto environment = std::make_unique<MetalEnv>(std::move(desc));
+    if (worker_client) {
+        const auto& options = MetalEnvAccessor(*environment).impl().get_rtoptions();
+        TT_FATAL(!options.get_profiler_sync_enabled() && !options.get_streaming_profiler_enabled(),
+                 "Worker stream-state deployment cannot run uncoordinated profiler worker programs");
+    }
+    MetalContext* instance = new MetalContext(DEFAULT_CONTEXT_ID, *environment);
+    instance->worker_stream_state_client_state_.store(std::move(worker_state), std::memory_order_release);
+    g_default_env = environment.release();
     // Set the env_owned_ to true so the MetalContext destructor will delete the env_
     instance->env_owned_ = true;
 
@@ -457,26 +601,72 @@ ContextId MetalContext::create_default_instance_implicit_locked() {
 
 ContextId MetalContext::create_instance(MetalEnv& env_to_use) {
     std::lock_guard lock(g_instance_mutex);
-    register_handlers_locked();
+    return create_instance_locked(env_to_use);
+}
 
-    // Allow only one instance connected to a silicon cluster
-    if (!MetalEnvAccessor(env_to_use).impl().get_rtoptions().get_mock_enabled()) {
-        if (g_instances[DEFAULT_CONTEXT_ID.get()].load(std::memory_order_acquire) != nullptr) {
-            TT_THROW("Only one silicon MetalContext instance may exist; context_id 0 is already in use.");
+ContextId MetalContext::create_instance_locked(
+    MetalEnv& env, std::shared_ptr<const WorkerStreamStateClient> client) {
+    // Preserve ordinary mock contexts, but never let an ordinary factory race
+    // an exclusive acquisition into a second context for the same environment.
+    for (const auto& slot : g_instances) {
+        if (auto* existing = slot.load(std::memory_order_acquire); existing && existing->env_ == &env) {
+            TT_FATAL(!client && !existing->has_exclusive_worker_stream_state(),
+                     "Worker stream-state deployment cannot reuse an uncoordinated SDK context or create a second context");
         }
-        MetalContext* instance = new MetalContext(DEFAULT_CONTEXT_ID, env_to_use);
-        g_instances[DEFAULT_CONTEXT_ID.get()].store(instance, std::memory_order_release);
-        // Seed the per-context BuildEnvManager slot with this context's HAL on first call.
-        // By-HAL form avoids re-entering MetalContext::instance() while holding g_instance_mutex.
-        BuildEnvManager::seed_if_unseeded_with_hal(DEFAULT_CONTEXT_ID, instance->hal());
-        return DEFAULT_CONTEXT_ID;
     }
+    auto& options = MetalEnvAccessor(env).impl().get_rtoptions();
+    const ContextId id = options.get_mock_enabled() ? find_free_context_id_locked() : DEFAULT_CONTEXT_ID;
+    TT_FATAL(!g_instances[id.get()].load(std::memory_order_acquire),
+             "Only one silicon MetalContext instance may exist; context_id 0 is already in use.");
+    std::shared_ptr<const WorkerStreamStateClientState> state;
+    if (client) state = std::make_shared<const WorkerStreamStateClientState>(client);
+    register_handlers_locked();
+    // The local deleter can access the private destructor. Both construction
+    // and build-environment seeding finish before any lock-free reader sees it.
+    auto deleter = [](MetalContext* context) { delete context; };
+    std::unique_ptr<MetalContext, decltype(deleter)> instance(new MetalContext(id, env), deleter);
+    BuildEnvManager::seed_if_unseeded_with_hal(id, instance->hal());
+    instance->worker_stream_state_client_state_.store(std::move(state), std::memory_order_release);
+    g_instances[id.get()].store(instance.release(), std::memory_order_release);
+    return id;
+}
 
-    ContextId context_id = find_free_context_id_locked();
-    MetalContext* instance = new MetalContext(context_id, env_to_use);
-    g_instances[context_id.get()].store(instance, std::memory_order_release);
-    BuildEnvManager::seed_if_unseeded_with_hal(context_id, instance->hal());
-    return context_id;
+MetalContext::EnvironmentWorkerClient MetalContext::create_worker_stream_state_context(MetalEnv& env) {
+    const auto mode = env.get_descriptor().device_profiler_mode();
+    TT_FATAL(mode.has_value(), "Worker stream-state environment requires an explicitly selected profiler mode");
+    auto& options = MetalEnvAccessor(env).impl().get_rtoptions();
+    options.validate_device_profiler_mode(*mode);
+    TT_FATAL(!options.get_profiler_sync_enabled() && !options.get_streaming_profiler_enabled(),
+             "Worker stream-state deployment cannot run uncoordinated profiler worker programs");
+    WorkerStreamStateAdmission admission;
+    TT_FATAL(!LightMetalCaptureContext::get().is_tracing(),
+             "Worker stream-state clients cannot enter an active LightMetal capture");
+    std::lock_guard lock(g_instance_mutex);
+    auto client = std::shared_ptr<const WorkerStreamStateClient>(new WorkerStreamStateClient);
+    const ContextId id = create_instance_locked(env, client);
+    return {id, std::move(client)};
+}
+
+void MetalContext::validate_registered_environment(
+    ContextId id, MetalEnv& env, const std::shared_ptr<const WorkerStreamStateClient>& client) {
+    check_context_id(id);
+    std::lock_guard lock(g_instance_mutex);
+    auto* context = g_instances[id.get()].load(std::memory_order_acquire);
+    TT_FATAL(context && context->env_ == &env, "Registered MetalEnv context is absent or belongs to another environment");
+    context->validate_worker_stream_state_client(client);
+}
+
+void MetalContext::destroy_registered_environment(
+    ContextId id, MetalEnvImpl& env, const std::shared_ptr<const WorkerStreamStateClient>& client) {
+    check_context_id(id);
+    // Teardown, as with destroy_instance(), requires callers to have stopped
+    // using this environment. A recycled slot must never destroy another env.
+    auto* context = g_instances[id.get()].load(std::memory_order_acquire);
+    if (!context || &MetalEnvAccessor(*context->env_).impl() != &env) return;
+    const auto state = context->worker_stream_state_client_state_.load(std::memory_order_acquire);
+    if (client ? (!state || state->client.lock() != client) : bool(state)) return;
+    WorkerStreamStateAccess access(client);
+    destroy_instance(false, id);
 }
 
 void MetalContext::destroy_instance(bool check_device_count, ContextId context_id) {
@@ -488,6 +678,7 @@ void MetalContext::destroy_instance(bool check_device_count, ContextId context_i
     if (!instance) {
         return;
     }
+    instance->validate_worker_stream_state_access();
     if (check_device_count && instance->device_manager() && instance->device_manager()->is_initialized() &&
         !instance->device_manager()->get_all_active_devices().empty()) {
         TT_THROW("Cannot destroy MetalContext while devices are still open. Close all devices first.");
@@ -511,6 +702,11 @@ void MetalContext::register_handlers_locked() {
         std::atexit([]() {
             // Don't check device count because the destruction order is complicated and we can't guarantee that the
             // client isn't holding onto devices on process exit.
+            // Process termination owns final teardown, after user admission has
+            // ceased. Ordinary explicit destroy calls still require the client.
+            for (auto& slot : g_instances)
+                if (auto* context = slot.load(std::memory_order_acquire))
+                    context->worker_stream_state_client_state_.store({}, std::memory_order_release);
             MetalContext::destroy_all_instances(false);
         });
         registered_handlers = true;
@@ -525,7 +721,7 @@ void MetalContext::teardown_dispatch_state() {
 }
 
 MetalContext::MetalContext(ContextId context_id, tt::tt_metal::MetalEnv& metal_env) :
-    env_(&metal_env), context_id_(context_id) {
+    env_(&metal_env), context_id_(context_id), niu_admission_(std::make_shared<NiuAdmission>()) {
     check_context_id(context_id);
     // Construct before the dispatch managers: dispatch core (re)initialization queries it to exclude
     // claimed service cores from the FD pool.
@@ -615,6 +811,7 @@ tt::tt_fabric::ControlPlane& MetalContext::get_control_plane() {
 }
 
 void MetalContext::initialize_control_plane() {
+    validate_worker_stream_state_access();
     TT_ASSERT(env_ != nullptr, "Missing MetalEnv for this MetalContext");
     MetalEnvAccessor(*env_).impl().initialize_control_plane();
 }
@@ -627,6 +824,7 @@ distributed::SystemMesh& MetalContext::get_system_mesh() {
 void MetalContext::set_custom_fabric_topology(
     const std::string& mesh_graph_desc_file,
     const std::map<tt_fabric::FabricNodeId, ChipId>& logical_mesh_chip_id_to_physical_chip_id_mapping) {
+    validate_worker_stream_state_access();
     TT_FATAL(
         !device_manager_->is_initialized() || device_manager_->get_all_active_devices().empty(),
         "Modifying control plane requires no devices to be active");
@@ -636,6 +834,7 @@ void MetalContext::set_custom_fabric_topology(
 }
 
 void MetalContext::set_default_fabric_topology() {
+    validate_worker_stream_state_access();
     TT_FATAL(
         !device_manager_->is_initialized() || device_manager_->get_all_active_devices().empty(),
         "Modifying control plane requires no devices to be active");
@@ -651,6 +850,7 @@ void MetalContext::set_fabric_config(
     tt_fabric::FabricUDMMode fabric_udm_mode,
     tt_fabric::FabricManagerMode fabric_manager,
     tt_fabric::FabricRouterConfig router_config) {
+    validate_worker_stream_state_access();
     TT_FATAL(env_ != nullptr, "Missing MetalEnv for this MetalContext");
     // This env pointer was provided to both descriptors so they
     // will see the updated config as well
@@ -665,11 +865,13 @@ void MetalContext::set_fabric_config(
 }
 
 void MetalContext::initialize_fabric_config() {
+    validate_worker_stream_state_access();
     TT_FATAL(env_ != nullptr, "Missing MetalEnv for this MetalContext");
     MetalEnvAccessor(*env_).impl().initialize_fabric_config();
 }
 
 void MetalContext::initialize_fabric_tensix_datamover_config() {
+    validate_worker_stream_state_access();
     TT_FATAL(env_ != nullptr, "Missing MetalEnv for this MetalContext");
     auto& env_impl = MetalEnvAccessor(*env_).impl();
     if (!tt_fabric::is_tt_fabric_config(env_impl.get_fabric_config()) ||

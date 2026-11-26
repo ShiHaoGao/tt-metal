@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <map>
 #include <memory>
@@ -25,6 +26,7 @@
 #include "jit_build/jit_device_config.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/rtoptions.hpp"
+#include "llrt/tt_elffile.hpp"
 
 namespace tt::tt_metal {
 
@@ -260,6 +262,9 @@ void BuildEnvManager::add_build_env(
 void BuildEnvManager::add_build_env_locked(
     ChipId device_id, const JitDeviceConfig& dev_config, const llrt::RunTimeOptions& rtoptions) {
     auto& dev_build_env = device_id_to_build_env_[device_id];
+    // A retained bundle belongs to the preceding environment. Invalidate it
+    // before rebuilding any configuration so failure cannot expose old ELF.
+    dev_build_env.native_firmware.reset();
     uint64_t build_key = compute_build_key(dev_config, rtoptions);
     auto device_kernel_defines = initialize_device_kernel_defines(dev_config);
     dev_build_env.build_env.init(build_key, dev_config, rtoptions, device_kernel_defines);
@@ -284,6 +289,15 @@ const DeviceBuildEnv& BuildEnvManager::get_device_build_env(ChipId device_id) {
     const std::lock_guard<std::mutex> lock(this->lock);
     TT_ASSERT(device_id_to_build_env_.contains(device_id), "Couldn't find build env for device {}.", device_id);
     return device_id_to_build_env_[device_id];
+}
+
+const DeviceBuildEnv* BuildEnvManager::find_device_build_env(ChipId device_id) {
+    const std::lock_guard<std::mutex> lock(this->lock);
+    auto it = device_id_to_build_env_.find(device_id);
+    if (it == device_id_to_build_env_.end()) {
+        return nullptr;
+    }
+    return &it->second;
 }
 
 const JitBuildState& BuildEnvManager::get_firmware_build_state(
@@ -359,6 +373,7 @@ void BuildEnvManager::build_firmware(ChipId device_id, bool ignore_precompiled) 
             tt::LogBuildKernels,
             "Using pre-compiled firmware from: {}",
             build_env.build_env.get_firmware_binary_root());
+        retain_native_firmware(device_id);
         return;
     }
     // Dedup each firmware target on (build key, target) rather than the whole set on the build key: contexts
@@ -394,6 +409,48 @@ void BuildEnvManager::build_firmware(ChipId device_id, bool ignore_precompiled) 
             jit_build_once(target_keys[i], [&states, i] { states[i].build(nullptr); });
         }
     }
+    retain_native_firmware(device_id);
+}
+
+void BuildEnvManager::retain_native_firmware(ChipId device_id) {
+    const auto& selected = get_device_build_env(device_id);
+    if (selected.build_env.get_arch() != tt::ARCH::BLACKHOLE) return;
+    {
+        const std::lock_guard<std::mutex> guard(lock);
+        if (selected.native_firmware) return;
+    }
+    const auto core = HalProgrammableCoreType::TENSIX;
+    // Blackhole TENSIX is the first programmable core in the SDK mapping.
+    const auto core_index = static_cast<uint32_t>(core);
+    std::array<std::vector<std::byte>, TT_NATIVE_ROLE_COUNT> bytes;
+    std::array<std::span<const std::byte>, TT_NATIVE_ROLE_COUNT> spans;
+    unsigned records = 0;
+    for (uint32_t role = 0; role != TT_NATIVE_ROLE_COUNT; ++role) {
+        const auto path = get_firmware_binary_path(device_id, core_index,
+            static_cast<uint32_t>(role < 2 ? HalProcessorClassType::DM : HalProcessorClassType::COMPUTE),
+            role < 2 ? role : role - 2);
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        TT_FATAL(file.good(), "Cannot snapshot firmware {}", path);
+        const auto size = file.tellg();
+        TT_FATAL(size > 0, "Empty firmware {}", path);
+        bytes[role].resize(static_cast<size_t>(size));
+        file.seekg(0);
+        file.read(reinterpret_cast<char*>(bytes[role].data()), size);
+        TT_FATAL(file.good(), "Incomplete firmware read {}", path);
+        spans[role] = bytes[role];
+        ll_api::ElfFile elf;
+        elf.ReadImage(spans[role], path);
+        records += !elf.GetMetadataSection(TT_NATIVE_IMAGE_SECTION).empty();
+    }
+    // Independent legacy SDK bundles remain usable, but cannot admit native
+    // images or mint a native firmware receipt.
+    if (!records) return;
+    TT_FATAL(records == TT_NATIVE_ROLE_COUNT, "Incomplete native firmware role bundle");
+    auto bundle = experimental::FirmwareBundle::from_images(spans);
+    const std::lock_guard<std::mutex> guard(lock);
+    auto& target = device_id_to_build_env_.at(device_id).native_firmware;
+    if (target) TT_FATAL(target->matches(bundle), "Firmware changed while capturing native bundle");
+    else target = std::move(bundle);
 }
 
 std::string BuildEnvManager::get_firmware_binary_path(

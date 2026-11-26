@@ -117,7 +117,7 @@ public:
             // For 2 erisc, erisc0 is launched from base firmware so it's not needed
             if (!(params.core_type == HalProgrammableCoreType::ACTIVE_ETH && params.processor_id == 0 &&
                   enable_2_erisc_mode_)) {
-                objs.push_back("runtime/hw/lib/blackhole/tmu-crt0.o");
+                objs.push_back("hw/lib/blackhole/tmu-crt0.o");
             }
         }
         if ((params.core_type == HalProgrammableCoreType::TENSIX and
@@ -127,9 +127,9 @@ public:
             (params.core_type == HalProgrammableCoreType::DRAM and
              params.processor_class == HalProcessorClassType::DM and params.processor_id == 0)) {
             // Brisc, Idle Erisc, and DRISC.
-            objs.push_back("runtime/hw/lib/blackhole/noc.o");
+            objs.push_back("hw/lib/blackhole/noc.o");
         }
-        objs.push_back("runtime/hw/lib/blackhole/substitutes.o");
+        objs.push_back("hw/lib/blackhole/substitutes.o");
         return objs;
     }
 
@@ -274,7 +274,7 @@ public:
 
     std::string linker_script(const Params& params) const override {
         const std::string_view fork = params.is_fw ? "firmware" : "kernel";
-        const std::string_view path = "runtime/hw/toolchain/blackhole";
+        const std::string_view path = "hw/toolchain/blackhole";
         switch (params.core_type) {
             case HalProgrammableCoreType::TENSIX:
                 switch (params.processor_class) {
@@ -426,6 +426,7 @@ void Hal::initialize_bh(
             ((addr >= NOC1_REGS_START_ADDR) && (addr < NOC1_REGS_START_ADDR + 0x1000)) ||
             (addr == RISCV_DEBUG_REG_SOFT_RESET_0) ||
             (addr == RISCV_DEBUG_REG_WALL_CLOCK_L ||
+             addr == RISCV_DEBUG_REG_WALL_CLOCK_L + sizeof(uint32_t) ||
              addr == RISCV_DEBUG_REG_WALL_CLOCK_H) ||                // read by the streaming profiler's clock sync
             (addr == IERISC_RESET_PC ||
              addr == SUBORDINATE_IERISC_RESET_PC) ||                // used to program start addr for eth FW

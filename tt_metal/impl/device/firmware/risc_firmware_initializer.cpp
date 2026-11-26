@@ -17,6 +17,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "context/metal_context.hpp"
+#include "context/niu_admission.hpp"
 #include "impl/context/context_descriptor.hpp"
 #include "core_coord.hpp"
 #include "hal_types.hpp"
@@ -28,12 +29,14 @@
 #include "impl/dispatch/dispatch_engine_cores.hpp"
 #include "jit_build/build.hpp"
 #include "jit_build/build_env_manager.hpp"
+#include "jit_build/jit_device_config.hpp"
 #include "llrt/llrt.hpp"
 #include "common/executor.hpp"
 #include <experimental/fabric/control_plane.hpp>
 #include <experimental/fabric/fabric_types.hpp>
 #include "fabric/fabric_builder_context.hpp"
 #include "fabric/fabric_context.hpp"
+#include "hostdev/tensix_boot_state_contract.h"
 #include "hostdevcommon/common_values.hpp"
 #include <tt-metalium/math.hpp>
 #include "tt_align.hpp"
@@ -107,10 +110,31 @@ void RiscFirmwareInitializer::init(
 }
 
 void RiscFirmwareInitializer::run_async_build_phase(const std::set<tt::ChipId>& device_ids) {
+    // This phase can clear worker L1 before firmware compilation starts. No
+    // earlier boot receipt may remain visible during a rebuild or its failure.
+    withdraw_worker_stream_state();
+    firmware_images_.clear();
     ZoneScopedN("FW builds and Device Inits");
 
     std::vector<std::shared_future<void>> futures;
     futures.reserve(device_ids.size());
+
+    decltype(firmware_images_) admitted_images;
+    const auto& published = descriptor_->env_impl().get_descriptor().published_deployment();
+    if (published) {
+        TT_FATAL(cluster_.get_target_device_type() != tt::TargetDevice::Emule,
+                 "Published RISC-V firmware cannot boot through source-based emulation");
+        TT_FATAL(!rtoptions_.get_skip_loading_fw(), "Published firmware requires loading the admitted bytes");
+        // Validate and retain all images before any asynchronous device writes.
+        // This branch never creates a source/JIT build environment.
+        admitted_images.reserve(device_ids.size());
+        const auto context_id = descriptor_->metal_context().get_context_id();
+        for (const auto device_id : device_ids) {
+            auto [image, inserted] = admitted_images.try_emplace(
+                device_id, *published, create_jit_device_config(device_id, num_hw_cqs_, context_id), rtoptions_);
+            experimental::native_detail::NativeImageAccess::validate_niu_handoff(image->second.tensix(), hal_);
+        }
+    }
 
     // Reserve tables per device ID (single-threaded)
     dram_bank_offset_map_.reserve(device_ids.size());
@@ -155,15 +179,6 @@ void RiscFirmwareInitializer::run_async_build_phase(const std::set<tt::ChipId>& 
     for (auto refs : table_refs) {
         futures.emplace_back(detail::async([this, refs]() {
             tt::ChipId device_id = refs.device_id;
-            // Clear L1/DRAM if requested - skip for mock devices (no memory), but do for emulated (memory-backed)
-            if (cluster_.get_target_device_type() != tt::TargetDevice::Mock) {
-                if (rtoptions_.get_clear_l1()) {
-                    clear_l1_state(device_id);
-                }
-                if (rtoptions_.get_clear_dram()) {
-                    clear_dram_state(device_id);
-                }
-            }
             [[maybe_unused]] int ai_clk = cluster_.get_device_aiclk(device_id);
             log_debug(tt::LogMetal, "AI CLK for device {} is:   {} MHz", device_id, ai_clk);
             generate_device_bank_to_noc_tables(
@@ -178,33 +193,17 @@ void RiscFirmwareInitializer::run_async_build_phase(const std::set<tt::ChipId>& 
                     device_id, *refs.worker_logical_col_to_virtual_col, *refs.worker_logical_row_to_virtual_row);
             }
 
-            // Register the build env unconditionally so JIT compilation (CompileProgram) works on mock
-            // and emulated devices too. The build env is HAL/arch-derived and does not probe hardware.
-            const ContextId ctx_id = descriptor_->metal_context().get_context_id();
-            BuildEnvManager::get_instance(ctx_id).add_build_env(device_id, num_hw_cqs_, ctx_id);
-            // build_firmware() is a pure compile/link step that doesn't touch hardware, and the
-            // resulting ELFs export symbols (e.g. __fw_export_text_end) that kernel linker scripts
-            // depend on -- without them, JIT-compiling kernels on a mock device fails with
-            // "non constant or forward reference address expression". So we run it for mock as
-            // well as real devices, with two exceptions:
-            //   1. Mock devices whose arch has no firmware sources packaged (currently Quasar).
-            //      cc1plus would fatal on missing source files; mock kernel JIT on Quasar is not
-            //      yet supported and would require a separate sources fix.
-            //   2. Emule devices on any arch. Emule's kernel JIT uses an x86 toolchain, so the
-            //      riscv firmware ELFs are never linked or consumed.
-            const bool skip_fw_build = cluster_.get_target_device_type() == tt::TargetDevice::Emule ||
-                                       (cluster_.get_target_device_type() == tt::TargetDevice::Mock &&
-                                        !mock_firmware_sources_available_for(cluster_.arch()));
-            if (!skip_fw_build) {
-                BuildEnvManager::get_instance(ctx_id).build_firmware(device_id);
-            }
-            if (!cluster_.is_mock_or_emulated()) {
-                // Clear the entire launch message ring buffer on ethernet cores before application firmware is
-                // activated. This is required since ethernet cores context switch between application and routing
-                // firmware. If ERISC application firmware is activated before the launch messages are cleared, it
-                // can enter an undefined state by reading a corrupted launch message. Routing firmware will never
-                // run in this case, causing UMD issued transactions to hang.
-                clear_launch_messages_on_eth_cores(device_id);
+            if (!descriptor_->env_impl().get_descriptor().published_deployment()) {
+                // Ordinary SDK source programs retain their build environment, including mock/emulated devices.
+                const ContextId ctx_id = descriptor_->metal_context().get_context_id();
+                BuildEnvManager::get_instance(ctx_id).add_build_env(device_id, num_hw_cqs_, ctx_id);
+                // Source kernel linking also needs firmware exports on supported mock devices.
+                // Emule uses x86 kernels; Quasar mock has no packaged firmware sources.
+                const bool skip_fw_build = cluster_.get_target_device_type() == tt::TargetDevice::Emule ||
+                                           (cluster_.get_target_device_type() == tt::TargetDevice::Mock &&
+                                            !mock_firmware_sources_available_for(cluster_.arch()));
+                if (!skip_fw_build)
+                    BuildEnvManager::get_instance(ctx_id).build_firmware(device_id);
             }
         }));
     }
@@ -212,35 +211,87 @@ void RiscFirmwareInitializer::run_async_build_phase(const std::set<tt::ChipId>& 
     for (auto& fut : futures) {
         fut.get();
     }
+    // All source builds and every chip's immutable image admission must finish
+    // before the first L1/DRAM/launch write. A late bad image cannot partially
+    // reset or prepare an earlier chip in this batch.
+    if (!published) {
+        for (const auto device_id : device_ids)
+            if (const auto* native = native_firmware_bundle(device_id))
+                experimental::native_detail::NativeImageAccess::validate_niu_handoff(*native, hal_);
+    }
+    futures.clear();
+    for (const auto device_id : device_ids) {
+        futures.emplace_back(detail::async([this, device_id]() {
+            // Emule has memory; Mock does not. Preserve the existing clearing
+            // policy after the complete, side-effect-free firmware admission.
+            if (cluster_.get_target_device_type() != tt::TargetDevice::Mock) {
+                if (rtoptions_.get_clear_l1()) clear_l1_state(device_id);
+                if (rtoptions_.get_clear_dram()) clear_dram_state(device_id);
+            }
+            // Ethernet may context-switch into its application after launch;
+            // clear the whole ring before any firmware is activated.
+            if (!cluster_.is_mock_or_emulated()) clear_launch_messages_on_eth_cores(device_id);
+        }));
+    }
+    for (auto& fut : futures) fut.get();
+    // Publish the entire prepared set only after admission and preparation
+    // succeed. A failed rebuild cannot leave a partially admitted launch set.
+    firmware_images_ = std::move(admitted_images);
 }
 
 void RiscFirmwareInitializer::run_launch_phase(const std::set<tt::ChipId>& device_ids) {
-    // Launch FW on each device sequentially, since a multithreaded launch leads to initialization hangs.
-    // See https://github.com/tenstorrent/tt-metal/issues/35701
-    ZoneScopedN("Resets and FW Launch");
-    if (!cluster_.is_mock_or_emulated()) {
-        terminate_active_ethernet_cores_on_all_chips();
-
-        for (tt::ChipId device_id : device_ids) {
-            ClearNocData(descriptor_->env_impl(), device_id);
-            // Wait for base FW to finish its eth_init() on all idle ETH cores before
-            // asserting reset (otherwise we could kill it mid-init)
-            for (const auto& eth_core : this->get_control_plane_().get_inactive_ethernet_cores(device_id)) {
-                CoreCoord virtual_core =
-                    cluster_.get_virtual_coordinate_from_logical_coordinates(device_id, eth_core, CoreType::ETH);
-                if (!wait_for_eth_fw_ready(device_id, virtual_core)) {
-                    TT_THROW(
-                        "Device {}: eth base firmware not ready on core ({},{}), cannot proceed with reset",
-                        device_id,
-                        virtual_core.x,
-                        virtual_core.y);
-                }
-            }
-            reset_cores(device_id);
-            initialize_and_launch_firmware(device_id);
+    // This initializer publishes one completed launch phase. Earlier successful
+    // device boots stay inaccessible if a later device fails; a subsequent phase
+    // also cannot expose receipts left over from that incomplete attempt.
+    withdraw_worker_stream_state();
+    if (descriptor_->env_impl().get_descriptor().published_deployment()) {
+        // Validate every requested device before resets or any firmware writes.
+        // Withdrawing a boot receipt must retain the admitted immutable images
+        // that this launch is about to consume.
+        for (const auto device_id : device_ids) {
+            TT_FATAL(firmware_images_.contains(device_id),
+                     "Published firmware was not admitted for device {}", device_id);
         }
     }
-    initialized_ = true;
+    for (const auto device_id : device_ids)
+        if (const auto* native = native_firmware_bundle(device_id))
+            experimental::native_detail::NativeImageAccess::validate_niu_handoff(*native, hal_);
+    try {
+        // Launch FW on each device sequentially, since a multithreaded launch leads to initialization hangs.
+        // See https://github.com/tenstorrent/tt-metal/issues/35701
+        ZoneScopedN("Resets and FW Launch");
+        if (!cluster_.is_mock_or_emulated()) {
+            terminate_active_ethernet_cores_on_all_chips();
+
+            for (tt::ChipId device_id : device_ids) {
+                ClearNocData(descriptor_->env_impl(), device_id);
+                // Wait for base FW to finish its eth_init() on all idle ETH cores before
+                // asserting reset (otherwise we could kill it mid-init)
+                for (const auto& eth_core : this->get_control_plane_().get_inactive_ethernet_cores(device_id)) {
+                    CoreCoord virtual_core =
+                        cluster_.get_virtual_coordinate_from_logical_coordinates(device_id, eth_core, CoreType::ETH);
+                    if (!wait_for_eth_fw_ready(device_id, virtual_core)) {
+                        TT_THROW(
+                            "Device {}: eth base firmware not ready on core ({},{}), cannot proceed with reset",
+                            device_id,
+                            virtual_core.x,
+                            virtual_core.y);
+                    }
+                }
+                reset_cores(device_id);
+                initialize_and_launch_firmware(device_id);
+            }
+        }
+        auto& admission = descriptor_->metal_context().niu_admission();
+        std::lock_guard lock(admission.mutex_);
+        admission.publish_boots_locked(native_firmware_, native_niu_ledgers_);
+        initialized_ = true;
+    } catch (...) {
+        // A later chip or publication failure revokes every tentative boot;
+        // no partial set can become an admission provider.
+        withdraw_worker_stream_state();
+        throw;
+    }
 }
 
 void RiscFirmwareInitializer::configure() {}
@@ -266,6 +317,8 @@ void RiscFirmwareInitializer::teardown_simulator_ethernet_cores() {
 }
 
 void RiscFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& /*init_done*/) {
+    withdraw_worker_stream_state();
+    firmware_images_.clear();
     auto all_devices = cluster_.all_chip_ids();
 
     if (!cluster_.is_mock_or_emulated()) {
@@ -297,10 +350,29 @@ void RiscFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& /*ini
     // Keep simulator routing firmware alive until all cleanup that may access remote chips is done.
     teardown_simulator_ethernet_cores();
 
-    initialized_ = false;
 }
 
 bool RiscFirmwareInitializer::is_initialized() const { return initialized_; }
+
+void RiscFirmwareInitializer::withdraw_worker_stream_state() {
+    NiuAdmission::Retirement retired;
+    {
+        auto& admission = descriptor_->metal_context().niu_admission();
+        std::lock_guard lock(admission.mutex_);
+        initialized_ = false;
+        for (const auto& [device, firmware] : native_firmware_) firmware->withdraw();
+        retired = admission.withdraw_boots_locked(native_firmware_);
+        // This also closes ledgers from a launch phase which failed before
+        // publication and therefore never entered the coordinator.
+        for (const auto& [device, ledger] : native_niu_ledgers_) ledger->withdraw();
+        native_firmware_.clear();
+        native_niu_ledgers_.clear();
+    }
+    native_loaded_roles_.clear();
+    native_boot_generations_.clear();
+    worker_providers_.clear();
+    worker_images_.clear();
+}
 
 void RiscFirmwareInitializer::clear_l1_state(tt::ChipId device_id) {
     log_debug(tt::LogMetal, "Clearing L1 for device {}", device_id);
@@ -1090,6 +1162,42 @@ dev_msgs::core_info_msg_t RiscFirmwareInitializer::populate_core_info_msg(
     return buffer;
 }
 
+const experimental::FirmwareBundle* RiscFirmwareInitializer::native_firmware_bundle(tt::ChipId device_id) const {
+    if (descriptor_->env_impl().get_descriptor().published_deployment()) {
+        auto found = firmware_images_.find(device_id);
+        TT_FATAL(found != firmware_images_.end(), "Published firmware was not admitted for this device");
+        return &found->second.tensix();
+    }
+    const auto* dev_env = BuildEnvManager::get_instance(descriptor_->metal_context().get_context_id())
+                              .find_device_build_env(device_id);
+    if (dev_env == nullptr || !dev_env->native_firmware) {
+        return nullptr;
+    }
+    return &*dev_env->native_firmware;
+}
+
+const ll_api::memory& RiscFirmwareInitializer::firmware_image(
+    tt::ChipId device_id, HalProcessorIdentifier processor) const {
+    if (descriptor_->env_impl().get_descriptor().published_deployment()) {
+        auto found = firmware_images_.find(device_id);
+        TT_FATAL(found != firmware_images_.end(), "Published firmware was not admitted for this device");
+        return found->second.image(processor);
+    }
+    if (processor.core_type == HalProgrammableCoreType::TENSIX) {
+        if (const auto* native = native_firmware_bundle(device_id)) {
+            const auto role = static_cast<experimental::TensixKernelRole>(
+                processor.processor_class == HalProcessorClassType::DM
+                    ? processor.processor_type : 2 + processor.processor_type);
+            return experimental::native_detail::NativeImageAccess::memory(*native, role);
+        }
+    }
+    const auto path = BuildEnvManager::get_instance(descriptor_->metal_context().get_context_id())
+                          .get_firmware_binary_path(
+                              device_id, hal_.get_programmable_core_type_index(processor.core_type),
+                              static_cast<uint32_t>(processor.processor_class), processor.processor_type);
+    return llrt::get_risc_binary(path);
+}
+
 void RiscFirmwareInitializer::initialize_firmware(
     tt::ChipId device_id,
     const HalProgrammableCoreType& core_type,
@@ -1098,8 +1206,6 @@ void RiscFirmwareInitializer::initialize_firmware(
     dev_msgs::go_msg_t::ConstView go_msg,
     std::optional<CoreCoord> end_core) {
     ZoneScoped;
-
-    const ContextId ctx_id = descriptor_->metal_context().get_context_id();
 
     TT_FATAL(
         core_type != HalProgrammableCoreType::TENSIX or end_core.has_value(),
@@ -1182,13 +1288,41 @@ void RiscFirmwareInitializer::initialize_firmware(
 
     switch (core_type) {
         case HalProgrammableCoreType::TENSIX: {
+            const auto* native = native_firmware_bundle(device_id);
+            const auto handoff_size = hal_.get_dev_size(core_type, HalL1MemAddrType::NIU_HANDOFF);
+            if (handoff_size) {
+                // Clear this boot's request and receipt before releasing any
+                // processor. No retained request may authorize a new boot.
+                const std::vector<std::byte> empty_handoff(handoff_size);
+                cluster_.noc_multicast_write(
+                    empty_handoff.data(), empty_handoff.size(), device_id, start_core, end_core.value(),
+                    hal_.get_dev_addr(core_type, HalL1MemAddrType::NIU_HANDOFF));
+            }
+            const uint64_t boot_generation =
+                experimental::native_detail::LoadedFirmware::allocate_boot_cookie();
+            native_boot_generations_[device_id] = boot_generation;
+            const auto boot_state_size = hal_.get_dev_size(core_type, HalL1MemAddrType::TENSIX_BOOT_STATE);
+            if (boot_state_size) {
+                TT_FATAL(
+                    boot_state_size == sizeof(tt_tensix_boot_state_region),
+                    "Unexpected TENSIX_BOOT_STATE size {}",
+                    boot_state_size);
+                tt_tensix_boot_state_region boot_state{};
+                boot_state.control.abi_version = TT_TENSIX_BOOT_STATE_ABI_VERSION;
+                boot_state.control.boot_generation_lo = static_cast<uint32_t>(boot_generation);
+                boot_state.control.boot_generation_hi = static_cast<uint32_t>(boot_generation >> 32);
+                cluster_.noc_multicast_write(
+                    &boot_state, sizeof(boot_state), device_id, start_core, end_core.value(),
+                    hal_.get_dev_addr(core_type, HalL1MemAddrType::TENSIX_BOOT_STATE));
+            }
             for (uint32_t processor_class = 0; processor_class < processor_class_count; processor_class++) {
-                auto [_, num_build_states] = BuildEnvManager::get_instance(ctx_id).get_build_index_and_state_count(
-                    core_type_idx, processor_class, true);
+                const auto num_build_states = hal_.get_processor_class_num_fw_binaries(core_type_idx, processor_class);
                 for (uint32_t riscv_id = 0; riscv_id < num_build_states; riscv_id++) {
-                    auto fw_path = BuildEnvManager::get_instance(ctx_id).get_firmware_binary_path(
-                        device_id, core_type_idx, processor_class, riscv_id);
-                    const ll_api::memory& binary_mem = llrt::get_risc_binary(fw_path);
+                    const auto role = static_cast<experimental::TensixKernelRole>(
+                        processor_class == static_cast<uint32_t>(HalProcessorClassType::DM) ? riscv_id : 2 + riscv_id);
+                    const ll_api::memory& binary_mem = firmware_image(
+                        device_id, {core_type, static_cast<HalProcessorClassType>(processor_class),
+                                    static_cast<int>(riscv_id)});
                     uint32_t fw_size = binary_mem.get_text_size();
                     hal_.set_iram_text_size(
                         launch_msg, core_type, static_cast<HalProcessorClassType>(processor_class), riscv_id, fw_size);
@@ -1203,6 +1337,14 @@ void RiscFirmwareInitializer::initialize_firmware(
                             core_type_idx,
                             processor_class,
                             riscv_id);
+                        if (native) native_loaded_roles_[device_id] |= 1u << static_cast<uint8_t>(role);
+                        if ((cluster_.arch() == ARCH::BLACKHOLE || cluster_.arch() == ARCH::WORMHOLE_B0) &&
+                            riscv_id == 0 && processor_class < 2) {
+                            auto& images = worker_images_[device_id];
+                            auto*& slot = images.loaded[processor_class];
+                            images.mismatch |= slot != nullptr && slot != &binary_mem;
+                            slot = &binary_mem;
+                        }
                     }
                 }
             }
@@ -1258,9 +1400,9 @@ void RiscFirmwareInitializer::initialize_firmware(
                 for (uint32_t processor_class = 0; processor_class < processor_class_count; processor_class++) {
                     auto num_build_states = hal_.get_processor_types_count(core_type_idx, processor_class);
                     for (uint32_t eriscv_id = 0; eriscv_id < num_build_states; eriscv_id++) {
-                        auto fw_path = BuildEnvManager::get_instance(ctx_id).get_firmware_binary_path(
-                            device_id, core_type_idx, processor_class, eriscv_id);
-                        const ll_api::memory& binary_mem = llrt::get_risc_binary(fw_path);
+                        const ll_api::memory& binary_mem = firmware_image(
+                            device_id, {core_type, static_cast<HalProcessorClassType>(processor_class),
+                                        static_cast<int>(eriscv_id)});
                         llrt::test_load_write_read_risc_binary(
                             descriptor_->env_impl(),
                             binary_mem,
@@ -1317,9 +1459,9 @@ void RiscFirmwareInitializer::initialize_firmware(
                 for (uint32_t processor_class = 0; processor_class < processor_class_count; processor_class++) {
                     auto num_build_states = hal_.get_processor_types_count(core_type_idx, processor_class);
                     for (uint32_t drisc_id = 0; drisc_id < num_build_states; drisc_id++) {
-                        auto fw_path = BuildEnvManager::get_instance(ctx_id).get_firmware_binary_path(
-                            device_id, core_type_idx, processor_class, drisc_id);
-                        const ll_api::memory& binary_mem = llrt::get_risc_binary(fw_path);
+                        const ll_api::memory& binary_mem = firmware_image(
+                            device_id, {core_type, static_cast<HalProcessorClassType>(processor_class),
+                                        static_cast<int>(drisc_id)});
                         llrt::test_load_write_read_risc_binary(
                             descriptor_->env_impl(),
                             binary_mem,
@@ -1363,9 +1505,9 @@ void RiscFirmwareInitializer::initialize_firmware(
                 for (uint32_t processor_class = 0; processor_class < processor_class_count; processor_class++) {
                     auto num_build_states = hal_.get_processor_types_count(core_type_idx, processor_class);
                     for (uint32_t dm_id = 0; dm_id < num_build_states; dm_id++) {
-                        auto fw_path = BuildEnvManager::get_instance(ctx_id).get_firmware_binary_path(
-                            device_id, core_type_idx, processor_class, dm_id);
-                        const ll_api::memory& binary_mem = llrt::get_risc_binary(fw_path);
+                        const ll_api::memory& binary_mem = firmware_image(
+                            device_id, {core_type, static_cast<HalProcessorClassType>(processor_class),
+                                        static_cast<int>(dm_id)});
                         uint32_t fw_size = binary_mem.get_text_size();
                         hal_.set_iram_text_size(
                             launch_msg,
@@ -1401,6 +1543,9 @@ void RiscFirmwareInitializer::initialize_firmware(
 
 void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_id) {
     ZoneScoped;
+
+    if (const auto* native = native_firmware_bundle(device_id))
+        experimental::native_detail::NativeImageAccess::validate_niu_handoff(*native, hal_);
 
     log_debug(tt::LogMetal, "Initializing worker cores");
     std::unordered_set<CoreCoord> not_done_cores;
@@ -1620,6 +1765,38 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
         }
         log_info(LogDevice, "Dispatch-engine firmware init complete");
     }
+    const auto selected = worker_images_.find(device_id);
+    if (selected != worker_images_.end() && !selected->second.mismatch) {
+        const auto& images = selected->second.loaded;
+        using namespace tt::worker_stream_state;
+        if (images[0] && images[1] &&
+            acceptsImage(images[0]->worker_stream_state_image(), FirmwareRole::Brisc) &&
+            acceptsImage(images[1]->worker_stream_state_image(), FirmwareRole::Trisc0)) {
+            worker_providers_[device_id] = std::shared_ptr<const WorkerStreamStateProvider>(
+                new WorkerStreamStateProvider(kVersion));
+        }
+    }
+    if (native_loaded_roles_[device_id] == (1u << TT_NATIVE_ROLE_COUNT) - 1) {
+        const auto* native = native_firmware_bundle(device_id);
+        TT_FATAL(native, "Loaded native firmware snapshot disappeared");
+        auto ledger = std::make_shared<detail::NiuLedger>();
+        native_niu_ledgers_.emplace(device_id, ledger);
+        const auto gen_it = native_boot_generations_.find(device_id);
+        const uint64_t boot_cookie =
+            gen_it != native_boot_generations_.end()
+                ? gen_it->second
+                : experimental::native_detail::LoadedFirmware::allocate_boot_cookie();
+        native_firmware_[device_id] = std::shared_ptr<const experimental::native_detail::LoadedFirmware>(
+            new experimental::native_detail::LoadedFirmware(*native, std::move(ledger), boot_cookie));
+    }
+}
+
+std::shared_ptr<const WorkerStreamStateProvider>
+RiscFirmwareInitializer::worker_stream_state_provider(tt::ChipId device_id) const {
+    if (!initialized_)
+        return {};
+    auto found = worker_providers_.find(device_id);
+    return found == worker_providers_.end() ? nullptr : found->second;
 }
 
 }  // namespace tt::tt_metal

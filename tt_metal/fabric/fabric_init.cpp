@@ -10,6 +10,7 @@
 #include "tt_metal/fabric/fabric_builder.hpp"
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include "impl/context/metal_env_impl.hpp"
+#include "impl/context/metal_context.hpp"
 #include "impl/dispatch/dispatch_core_common.hpp"
 #include "impl/program/program_impl.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
@@ -24,6 +25,7 @@ namespace tt::tt_fabric {
 
 std::unique_ptr<tt::tt_metal::Program> create_and_compile_tt_fabric_program(
     FabricContext& fabric_context, CoreType dispatch_core_type, tt::tt_metal::IDevice* device) {
+    tt::tt_metal::MetalContext::instance(tt::tt_metal::extract_context_id(device)).validate_worker_stream_state_access();
     auto fabric_program_ptr = std::make_unique<tt::tt_metal::Program>();
 
     // Use FabricBuilder to coordinate the build phases
@@ -40,6 +42,10 @@ std::unique_ptr<tt::tt_metal::Program> create_and_compile_tt_fabric_program(
     builder.compile_ancillary_kernels();
     builder.create_kernels();
 
+    fabric_program_ptr->impl().bind_internal_worker_stream_state_client(
+        tt::tt_metal::MetalContext::instance(tt::tt_metal::extract_context_id(device)), device->id(),
+        tt::tt_metal::detail::ProgramImpl::InternalWorkerStreamStateOwner::Fabric);
+
     // Compile the program
     fabric_program_ptr->impl().compile(device, fabric_context.get_rtoptions().get_fast_dispatch());
 
@@ -50,6 +56,7 @@ std::unique_ptr<tt::tt_metal::Program> create_and_compile_fabric_program(
     tt::tt_metal::MetalEnvImpl& env_impl,
     const tt::tt_metal::DispatchCoreConfig& dispatch_core_config,
     tt::tt_metal::IDevice* device) {
+    tt::tt_metal::MetalContext::instance(tt::tt_metal::extract_context_id(device)).validate_worker_stream_state_access();
     if (tt_fabric::is_tt_fabric_config(env_impl.get_fabric_config())) {
         return create_and_compile_tt_fabric_program(
             env_impl.get_control_plane().get_fabric_context(),
