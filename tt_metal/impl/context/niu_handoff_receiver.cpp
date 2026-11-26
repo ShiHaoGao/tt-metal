@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -11,6 +12,7 @@
 
 #include "llrt/hal.hpp"
 #include "llrt/tt_cluster.hpp"
+#include "hostdev/tensix_boot_state_contract.h"
 
 namespace tt::tt_metal::detail {
 
@@ -190,6 +192,14 @@ tt_niu_handoff_region decode_region(std::span<const std::byte> bytes) {
     return region;
 }
 
+bool supported_traffic_contract(uint32_t contract) {
+    return contract == TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1 || contract == TT_NATIVE_TRAFFIC_ISSUER_LOCAL_V1;
+}
+
+uint32_t payload_noc_mask(bool has_payload, uint32_t contract) {
+    return has_payload && contract == TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1 ? all_nocs : 0;
+}
+
 bool valid_request(const tt_niu_handoff_request& request) {
     return request.abi_version == TT_NIU_HANDOFF_VERSION && request.request_generation != 0 &&
            (request.challenge_lo || request.challenge_hi) && (request.boot_cookie_lo || request.boot_cookie_hi) &&
@@ -197,7 +207,7 @@ bool valid_request(const tt_niu_handoff_request& request) {
            request.final_go_count != 0 && request.first_go_sequence != 0 &&
            request.first_go_sequence <= std::numeric_limits<uint32_t>::max() - (request.final_go_count - 1) &&
            request.selector_mask_noc0 == 0xffff && request.selector_mask_noc1 == 0xffff &&
-           request.traffic_contract == TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1 &&
+           supported_traffic_contract(request.traffic_contract) &&
            request.required_processor_mask == TT_NIU_HANDOFF_PROCESSOR_MASK && request.reserved1 == 0;
 }
 
@@ -224,7 +234,8 @@ struct MailboxAddress {
 };
 
 MailboxAddress mailbox_address(
-    const Cluster& cluster, const Hal& hal, ChipId chip, CoreCoord physical_worker) {
+    const Cluster& cluster, const Hal& hal, ChipId chip, CoreCoord physical_worker,
+    HalL1MemAddrType type = HalL1MemAddrType::NIU_HANDOFF) {
     const auto& soc = cluster.get_soc_desc(chip);
     if (soc.arch != hal.get_arch())
         throw std::invalid_argument("NIU handoff Cluster and HAL architectures differ");
@@ -232,10 +243,13 @@ MailboxAddress mailbox_address(
         throw std::invalid_argument("NIU handoff requires a physical Worker in the original chip");
 
     constexpr auto core_type = HalProgrammableCoreType::TENSIX;
-    const auto local_base = hal.get_dev_addr(core_type, HalL1MemAddrType::NIU_HANDOFF);
-    const auto size = hal.get_dev_size(core_type, HalL1MemAddrType::NIU_HANDOFF);
-    if (size != sizeof(tt_niu_handoff_region) || local_base == 0 ||
-        local_base % TT_NIU_HANDOFF_ALIGNMENT != 0 || soc.worker_l1_size <= 0 ||
+    const auto local_base = hal.get_dev_addr(core_type, type);
+    const auto size = hal.get_dev_size(core_type, type);
+    const bool tensix_boot = type == HalL1MemAddrType::TENSIX_BOOT_STATE;
+    const size_t expected_size = tensix_boot ? sizeof(tt_tensix_boot_state_region) : sizeof(tt_niu_handoff_region);
+    const auto alignment = tensix_boot ? TT_TENSIX_BOOT_STATE_ALIGNMENT : TT_NIU_HANDOFF_ALIGNMENT;
+    if (size != expected_size || local_base == 0 ||
+        local_base % alignment != 0 || soc.worker_l1_size <= 0 ||
         local_base > static_cast<uint64_t>(soc.worker_l1_size) ||
         size > static_cast<uint64_t>(soc.worker_l1_size) - local_base)
         throw std::invalid_argument("NIU handoff HAL mailbox does not fit the Worker L1 layout");
@@ -243,7 +257,7 @@ MailboxAddress mailbox_address(
     if (local_base > std::numeric_limits<uint64_t>::max() - noc_offset ||
         local_base + noc_offset > std::numeric_limits<uint64_t>::max() - size)
         throw std::invalid_argument("NIU handoff HAL mailbox NoC address overflows");
-    const auto base = hal.get_dev_noc_addr(core_type, HalL1MemAddrType::NIU_HANDOFF);
+    const auto base = hal.get_dev_noc_addr(core_type, type);
     const auto translated = soc.translate_coord_to(
         physical_worker, tt::CoordSystem::NOC0, tt::CoordSystem::TRANSLATED);
     return {tt_cxy_pair(chip, translated.x, translated.y), base, size};
@@ -580,6 +594,26 @@ NiuHandoffReadResult NiuHandoffReceiver::read(const Read& read) {
     return {NiuHandoffReadStatus::Observed, NiuHandoffObservation(region)};
 }
 
+bool NiuHandoffReceiver::completed_tensix_reset(const Read& read, uint64_t generation) {
+    // The supported SDK hosts and this wire ABI both use little-endian words.
+    static_assert(std::endian::native == std::endian::little);
+    tt_tensix_boot_state_region first{}, second{};
+    auto receive = [&](auto& region) {
+        return read(0, std::as_writable_bytes(std::span{&region, 1})) == NiuHandoffIoStatus::Complete;
+    };
+    return generation && receive(first) && tt::tensix_boot_state::wire::completed_reset(first, generation) &&
+           receive(second) && std::memcmp(&first, &second, sizeof(first)) == 0;
+}
+
+bool NiuHandoffReceiver::completed_tensix_reset(
+    const Cluster& cluster, const Hal& hal, ChipId chip, CoreCoord worker, uint64_t generation) {
+    const auto address = mailbox_address(cluster, hal, chip, worker, HalL1MemAddrType::TENSIX_BOOT_STATE);
+    return completed_tensix_reset([&](uint32_t offset, std::span<std::byte> bytes) {
+        cluster.read_core(bytes.data(), static_cast<uint32_t>(bytes.size()), address.core, address.base + offset);
+        return NiuHandoffIoStatus::Complete;
+    }, generation);
+}
+
 NiuHandoffWriteStatus NiuHandoffReceiver::write_request(
     const Write& write, const Read& read, const tt_niu_handoff_request& request) {
     if (!valid_request(request)) return NiuHandoffWriteStatus::InvalidRequest;
@@ -636,12 +670,13 @@ NiuHandoffWriteStatus NiuHandoffReceiver::write_request(
 }
 
 std::optional<NiuHandoffExpectedExecution> NiuHandoffReceiver::initial_execution(
-    const NiuHandoffObservation& observation, uint64_t boot_cookie, uint64_t invocation_id, bool has_source) {
+    const NiuHandoffObservation& observation, uint64_t boot_cookie, uint64_t invocation_id, bool has_payload,
+    uint32_t traffic_contract) {
     const auto& region = observation.wire();
     const auto& receipt = region.receipt;
     const auto& header = receipt.header;
     const tt_niu_handoff_request empty_request{};
-    if (!boot_cookie || !invocation_id ||
+    if (!supported_traffic_contract(traffic_contract) || !boot_cookie || !invocation_id ||
         std::memcmp(&region.request, &empty_request, sizeof(empty_request)) != 0 ||
         header.publish_sequence != 2 || header.abi_version != TT_NIU_HANDOFF_VERSION ||
         header.status != TT_NIU_HANDOFF_BOOT_READY || header.error != TT_NIU_HANDOFF_ERROR_NONE ||
@@ -674,10 +709,10 @@ std::optional<NiuHandoffExpectedExecution> NiuHandoffReceiver::initial_execution
     request.boot_cookie_hi = static_cast<uint32_t>(boot_cookie >> 32);
     request.group_generation = request.final_go_count = request.first_go_sequence = 1;
     request.selector_mask_noc0 = request.selector_mask_noc1 = 0xffff;
-    request.traffic_contract = TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1;
+    request.traffic_contract = traffic_contract;
     request.required_processor_mask = TT_NIU_HANDOFF_PROCESSOR_MASK;
     expected.completed_stage_count = 1;
-    expected.source_valid_noc_mask = has_source ? all_nocs : 0;
+    expected.source_valid_noc_mask = payload_noc_mask(has_payload, traffic_contract);
     return expected;
 }
 
@@ -691,11 +726,12 @@ bool NiuHandoffReceiver::closed_selector(
     return counters.outstanding == 0 && counters.outgoing == 0;
 }
 
-std::optional<NiuHandoffExpectedExecution> NiuHandoffJournal::prepare_request(
-    const NiuHandoffObservation& observation, uint64_t boot_cookie, uint64_t invocation_id, bool has_source) {
+std::optional<NiuHandoffExpectedExecution> NiuHandoffJournal::next_request(
+    const NiuHandoffObservation& observation, uint64_t boot_cookie, uint64_t invocation_id, bool has_payload,
+    uint32_t traffic_contract) const {
     std::optional<NiuHandoffExpectedExecution> next;
     if (state_ == State::Initial) {
-        next = NiuHandoffReceiver::initial_execution(observation, boot_cookie, invocation_id, has_source);
+        next = NiuHandoffReceiver::initial_execution(observation, boot_cookie, invocation_id, has_payload, traffic_contract);
         if (!next) {
             return std::nullopt;
         }
@@ -711,7 +747,7 @@ std::optional<NiuHandoffExpectedExecution> NiuHandoffJournal::prepare_request(
         // A new expected request comes only from this retained host journal.
         // Receipt echo cannot invent a missing history, and an unobserved GO
         // or control publication cannot replace the original clean baseline.
-        if (boot_cookie != original_boot || !invocation_id || invocation_id == previous_invocation ||
+        if (traffic_contract != previous.traffic_contract || boot_cookie != original_boot || !invocation_id || invocation_id == previous_invocation ||
             previous_challenge == UINT64_MAX ||
             std::memcmp(&observation.wire(), &predecessor_->wire(), sizeof(tt_niu_handoff_region)) != 0 ||
             previous.request_generation == UINT32_MAX || previous.group_generation == UINT32_MAX ||
@@ -732,10 +768,28 @@ std::optional<NiuHandoffExpectedExecution> NiuHandoffJournal::prepare_request(
         // The current actual issue inventory is one non-reload GO per Worker.
         // Multi-GO, reload and ordered groups retain their separate rejection.
         request.final_go_count = next->completed_stage_count = 1;
-        next->source_valid_noc_mask = has_source ? all_nocs : 0;
+        next->source_valid_noc_mask = payload_noc_mask(has_payload, traffic_contract);
     }
+    return next;
+}
+
+std::optional<uint8_t> NiuHandoffJournal::missing_worker_states(
+    const NiuHandoffObservation& observation, uint64_t boot_cookie, uint64_t invocation_id, uint8_t required,
+    uint32_t traffic_contract) const {
+    if (!next_request(observation, boot_cookie, invocation_id, true, traffic_contract)) return std::nullopt;
+    return static_cast<uint8_t>(required & ~retained_worker_states_);
+}
+
+std::optional<NiuHandoffExpectedExecution> NiuHandoffJournal::prepare_request(
+    const NiuHandoffObservation& observation, uint64_t boot_cookie, uint64_t invocation_id, bool has_payload,
+    uint8_t required_worker_states, uint32_t traffic_contract) {
+    if ((required_worker_states & ~retained_worker_states_) || (!has_payload && required_worker_states))
+        return std::nullopt;
+    const auto next = next_request(observation, boot_cookie, invocation_id, has_payload, traffic_contract);
+    if (!next) return std::nullopt;
     expected_ = next;
     predecessor_ = observation;
+    pending_worker_states_ = has_payload ? required_worker_states : retained_worker_states_;
     state_ = State::Prepared;
     return next;
 }
@@ -772,6 +826,9 @@ bool NiuHandoffJournal::record_clean(
     }
     predecessor_ = observation;
     state_ = State::Clean;
+    // Never recover an independently poisoned resource from a later receipt.
+    // Empty GO preserves both resources; undeclared payload effects lose both.
+    retained_worker_states_ &= pending_worker_states_;
     return true;
 }
 
@@ -805,7 +862,8 @@ NiuHandoffCheck NiuHandoffReceiver::check(
         header.completed_stage_count != expected.completed_stage_count ||
         header.completed_processor_mask != request.required_processor_mask)
         return NiuHandoffCheck::StageMismatch;
-    if ((expected.source_valid_noc_mask != 0 && expected.source_valid_noc_mask != all_nocs) ||
+    if ((request.traffic_contract == TT_NATIVE_TRAFFIC_ISSUER_LOCAL_V1 && expected.source_valid_noc_mask != 0) ||
+        (expected.source_valid_noc_mask != 0 && expected.source_valid_noc_mask != all_nocs) ||
         header.source_valid_noc_mask != expected.source_valid_noc_mask)
         return NiuHandoffCheck::SourceMismatch;
     for (unsigned noc = 0; noc != TT_NIU_HANDOFF_NOC_COUNT; ++noc) {

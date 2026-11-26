@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#include "llrt/worker_reset_origin.hpp"
 
 #include <functional>
 #include <optional>
@@ -92,7 +93,7 @@ private:
         dev_msgs::launch_msg_t::View launch_msg,
         dev_msgs::go_msg_t::ConstView go_msg,
         std::optional<CoreCoord> end_core = std::nullopt);
-    void initialize_and_launch_firmware(tt::ChipId device_id);
+    void initialize_and_launch_firmware(tt::ChipId device_id, std::optional<::tt::WorkerResetOrigin> origin);
     const ll_api::memory& firmware_image(tt::ChipId, HalProcessorIdentifier) const;
     const experimental::FirmwareBundle* native_firmware_bundle(tt::ChipId) const;
     dev_msgs::core_info_msg_t populate_core_info_msg(

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #include "gtest/gtest.h"
+#include "tt-metalium/host_api.hpp"
 #include "tt-metalium/tt_metal.hpp"
 #include "tt-metalium/experimental/mock_device/mock_device.hpp"
 #include "impl/program/program_impl.hpp"

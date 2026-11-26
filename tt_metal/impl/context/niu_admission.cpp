@@ -533,6 +533,16 @@ bool NiuAdmission::mark_issued_locked(const Guard& guard, const Token& token, st
     }
     // Every binding and every physical NIU passed before any reservation is
     // issued. The single admission lock protects this no-fail commit.
+    // An ordinary Program or infrastructure owner can change either physical
+    // selector without updating the managed predecessor. Invalidate before
+    // issuing, including workers used before their first managed GO.
+    if (record->kind == Kind::Ordinary) {
+        for (const auto& niu : record->nius) {
+            const auto binding = record->bindings.find(niu.chip);
+            if (binding != record->bindings.end())
+                (*binding->second.boot.handoffs)[niu.physical_worker].journal.invalidate_worker_state();
+        }
+    }
     for (auto* allocation : prepared) detail::NiuLedger::commit_issue(*allocation);
     record->state = State::Issued;
     error.clear();
@@ -728,7 +738,12 @@ void NiuAdmission::publish_boots_locked(const FirmwareSet& firmware, const Ledge
         auto ledger = ledgers.find(chip);
         if (!boot || !boot->live() || ledger == ledgers.end() || !ledger->second || boots_.contains(chip))
             throw std::runtime_error("NIU publication requires fresh actual firmware boots");
-        pending_boots.emplace(chip, BootState{boot, ledger->second, std::make_shared<WorkerHandoffs>()});
+        auto handoffs = std::make_shared<WorkerHandoffs>();
+        if (boot->reset_origin_) {
+            const auto& origin = *boot->reset_origin_;
+            handoffs->emplace(origin.physical_worker(), WorkerHandoff{detail::NiuHandoffJournal(origin), nullptr});
+        }
+        pending_boots.emplace(chip, BootState{boot, ledger->second, std::move(handoffs)});
     }
 
     std::map<uint64_t, std::map<ChipId, Binding>> pending_bindings;
@@ -757,6 +772,8 @@ void NiuAdmission::publish_boots_locked(const FirmwareSet& firmware, const Ledge
             if (!firmware.contains(chip)) continue;
             std::string error;
             if (!binding.boot.ledger->mark_issued(binding.token, error)) throw std::runtime_error(error);
+            for (const auto& niu : records_.at(id).nius)
+                if (niu.chip == chip) (*binding.boot.handoffs)[niu.physical_worker].journal.invalidate_worker_state();
             if (state == State::Stopped && !binding.boot.ledger->record_stop(binding.token, error))
                 throw std::runtime_error(error);
         }

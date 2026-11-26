@@ -10,6 +10,8 @@
 #include <future>
 #include <set>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include <enchantum/enchantum.hpp>
 #include <tracy/Tracy.hpp>
@@ -261,9 +263,14 @@ void RiscFirmwareInitializer::run_launch_phase(const std::set<tt::ChipId>& devic
         // See https://github.com/tenstorrent/tt-metal/issues/35701
         ZoneScopedN("Resets and FW Launch");
         if (!cluster_.is_mock_or_emulated()) {
+            // Consume the selected worker's origin before any chip in this
+            // batch starts termination or reset. A failed launch cannot retry it.
+            std::vector<std::pair<ChipId, std::optional<::tt::WorkerResetOrigin>>> launches;
+            launches.reserve(device_ids.size());
+            for (const auto chip : device_ids)
+                launches.emplace_back(chip, cluster_.take_worker_reset_origin(chip));
             terminate_active_ethernet_cores_on_all_chips();
-
-            for (tt::ChipId device_id : device_ids) {
+            for (auto& [device_id, origin] : launches) {
                 ClearNocData(descriptor_->env_impl(), device_id);
                 // Wait for base FW to finish its eth_init() on all idle ETH cores before
                 // asserting reset (otherwise we could kill it mid-init)
@@ -279,7 +286,7 @@ void RiscFirmwareInitializer::run_launch_phase(const std::set<tt::ChipId>& devic
                     }
                 }
                 reset_cores(device_id);
-                initialize_and_launch_firmware(device_id);
+                initialize_and_launch_firmware(device_id, std::move(origin));
             }
         }
         auto& admission = descriptor_->metal_context().niu_admission();
@@ -1298,11 +1305,14 @@ void RiscFirmwareInitializer::initialize_firmware(
                     empty_handoff.data(), empty_handoff.size(), device_id, start_core, end_core.value(),
                     hal_.get_dev_addr(core_type, HalL1MemAddrType::NIU_HANDOFF));
             }
-            const uint64_t boot_generation =
-                experimental::native_detail::LoadedFirmware::allocate_boot_cookie();
-            native_boot_generations_[device_id] = boot_generation;
             const auto boot_state_size = hal_.get_dev_size(core_type, HalL1MemAddrType::TENSIX_BOOT_STATE);
             if (boot_state_size) {
+                // This generation identifies the reset protocol, independently
+                // of the NIU handoff cookie assigned to a loaded deployment.
+                static std::atomic<uint64_t> next_tensix_boot_generation{1};
+                const auto boot_generation =
+                    experimental::native_detail::next_handoff_identity(next_tensix_boot_generation);
+                native_boot_generations_[device_id] = boot_generation;
                 TT_FATAL(
                     boot_state_size == sizeof(tt_tensix_boot_state_region),
                     "Unexpected TENSIX_BOOT_STATE size {}",
@@ -1541,7 +1551,7 @@ void RiscFirmwareInitializer::initialize_firmware(
     }
 }
 
-void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_id) {
+void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_id, std::optional<::tt::WorkerResetOrigin> origin) {
     ZoneScoped;
 
     if (const auto* native = native_firmware_bundle(device_id))
@@ -1782,12 +1792,16 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
         auto ledger = std::make_shared<detail::NiuLedger>();
         native_niu_ledgers_.emplace(device_id, ledger);
         const auto gen_it = native_boot_generations_.find(device_id);
-        const uint64_t boot_cookie =
-            gen_it != native_boot_generations_.end()
-                ? gen_it->second
-                : experimental::native_detail::LoadedFirmware::allocate_boot_cookie();
+        const uint64_t tensix_generation = gen_it == native_boot_generations_.end() ? 0 : gen_it->second;
+        if (origin) {
+            TT_FATAL(tensix_generation && origin->current(cluster_, device_id) &&
+                         detail::NiuHandoffReceiver::completed_tensix_reset(
+                             cluster_, hal_, device_id, origin->physical_worker(), tensix_generation),
+                     "Worker reset origin lost its original physical worker, lease or completed firmware generation");
+        }
         native_firmware_[device_id] = std::shared_ptr<const experimental::native_detail::LoadedFirmware>(
-            new experimental::native_detail::LoadedFirmware(*native, std::move(ledger), boot_cookie));
+            new experimental::native_detail::LoadedFirmware(*native, std::move(ledger),
+                experimental::native_detail::LoadedFirmware::allocate_boot_cookie(), tensix_generation, std::move(origin)));
     }
 }
 

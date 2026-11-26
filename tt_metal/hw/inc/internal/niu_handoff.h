@@ -4,6 +4,7 @@
 
 #include "hostdev/niu_handoff_contract.h"
 #include "hostdev/niu_item_witness_contract.h"
+#include "hostdev/native_kernel_contract.h"
 
 // The firmware compiler otherwise completely peels the two-NoC loops during
 // LTO, even with the per-loop unroll directive. Preserve the receiver's loops
@@ -378,7 +379,10 @@ private:
 // The IO boundary is the actual firmware MMIO/L1 adapter. No caller can
 // supply a clean flag: source counts, command readiness and hardware responses
 // are read here, after the last issuing processor has returned.
-class Receiver {
+template <uint32_t traffic_contract>
+class TrafficReceiver {
+    static_assert(traffic_contract == TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1 ||
+                  traffic_contract == TT_NATIVE_TRAFFIC_ISSUER_LOCAL_V1);
 public:
     using ItemPublisher = ItemWitnessPublisher;
     using ItemWitnessRequest = tt_niu_item_witness_request;
@@ -527,6 +531,7 @@ public:
     void beginStage(IO& io, Source source, uint32_t processor_mask) {
         if (!active_ || fault_) return;
         if (stage_open_ || (processor_mask & ~TT_NIU_HANDOFF_PROCESSOR_MASK) != 0 ||
+            (traffic_contract == TT_NATIVE_TRAFFIC_ISSUER_LOCAL_V1 && source != Source::None) ||
             (source != Source::None && source != Source::BlackholeDynamic)) {
             reject(TT_NIU_HANDOFF_ERROR_SOURCE);
             return;
@@ -673,7 +678,7 @@ private:
                request.first_go_sequence <= UINT32_MAX - (request.final_go_count - 1) &&
                request.selector_mask_noc0 == 0xffff &&
                request.selector_mask_noc1 == 0xffff &&
-               request.traffic_contract == TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1 &&
+               request.traffic_contract == traffic_contract &&
                request.required_processor_mask == TT_NIU_HANDOFF_PROCESSOR_MASK &&
                request.reserved1 == 0;
     }
@@ -737,6 +742,8 @@ private:
     bool stage_open_ = false;
     bool fault_ = false;
 };
+using Receiver = TrafficReceiver<TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1>;
+using WormholeReceiver = TrafficReceiver<TT_NATIVE_TRAFFIC_ISSUER_LOCAL_V1>;
 }  // namespace tt::niu_handoff
 
 #if defined(__riscv) && defined(__GNUC__) && !defined(__clang__)

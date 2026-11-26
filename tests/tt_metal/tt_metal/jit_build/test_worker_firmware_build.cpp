@@ -258,6 +258,17 @@ TEST_F(WorkerFirmwareBuild, CallerCannotOverrideCanonicalWorkerAbi) {
 
 TEST_F(WorkerFirmwareBuild, ExplicitProfileModeDoesNotReadAmbientDeployment) {
     for (const auto mode : {DeviceProfilerMode::Disabled, DeviceProfilerMode::Program}) {
+#if !defined(TRACY_ENABLE)
+        if (mode == DeviceProfilerMode::Program) {
+            EXPECT_THROW(
+                (llrt::RunTimeOptions(llrt::RunTimeOptions::ExplicitBuildOptions{
+                    .root_dir = scratch.string(),
+                    .cache_dir = (scratch / "explicit-cache").string(),
+                    .profiler_mode = mode})),
+                std::runtime_error);
+            continue;
+        }
+#endif
         llrt::RunTimeOptions options(llrt::RunTimeOptions::ExplicitBuildOptions{
             .root_dir = scratch.string(), .cache_dir = (scratch / "explicit-cache").string(), .profiler_mode = mode});
         EXPECT_EQ(options.get_profiler_enabled(), mode == DeviceProfilerMode::Program);
@@ -268,6 +279,9 @@ TEST_F(WorkerFirmwareBuild, ExplicitProfileModeDoesNotReadAmbientDeployment) {
 }
 
 TEST_F(WorkerFirmwareBuild, ReconfiguredDeviceUsesItsNewFiveRoleFirmwareSnapshot) {
+#if !defined(TRACY_ENABLE)
+    GTEST_SKIP() << "Requires a Tracy-enabled build (ENABLE_TRACY=ON).";
+#endif
     llrt::RunTimeOptions disabled(DeviceProfilerMode::Disabled);
     llrt::RunTimeOptions profiled(DeviceProfilerMode::Program);
     disabled.set_disable_precompiled_fw(true);
@@ -316,6 +330,9 @@ TEST_F(WorkerFirmwareBuild, OfflineDisabledImagesCarryLoaderRecords) {
 }
 
 TEST_F(WorkerFirmwareBuild, OfflineProgramProfilerImagesCarryLoaderRecords) {
+#if !defined(TRACY_ENABLE)
+    GTEST_SKIP() << "Requires a Tracy-enabled build (ENABLE_TRACY=ON).";
+#endif
     buildImages(DeviceProfilerMode::Program, tt::ARCH::BLACKHOLE);
 }
 
@@ -324,6 +341,9 @@ TEST_F(WorkerFirmwareBuild, OfflineWormholeDisabledImagesCarryLoaderRecords) {
 }
 
 TEST_F(WorkerFirmwareBuild, OfflineWormholeProgramProfilerImagesCarryLoaderRecords) {
+#if !defined(TRACY_ENABLE)
+    GTEST_SKIP() << "Requires a Tracy-enabled build (ENABLE_TRACY=ON).";
+#endif
     buildImages(DeviceProfilerMode::Program, tt::ARCH::WORMHOLE_B0);
 }
 

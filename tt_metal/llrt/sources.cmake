@@ -1,5 +1,4 @@
 set(LLRT_SRC
-    native_elf.cpp
     llrt.cpp
     binary_metadata.cpp
     core_descriptor.cpp

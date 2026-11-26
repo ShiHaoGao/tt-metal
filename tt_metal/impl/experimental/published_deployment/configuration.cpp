@@ -20,7 +20,8 @@ deployment_detail::BuildConfiguration build_configuration(const llrt::RunTimeOpt
     // Other instrumentation requires its own typed protocol. Reject it rather
     // than silently dropping a baked semantic input from the snapshot.
     if (options.get_streaming_profiler_enabled() || options.get_profiler_noc_events_enabled() ||
-        options.get_profiler_sync_events_enabled() || options.get_profiler_perf_counter_mode() ||
+        options.get_streaming_profiler_sync_events_enabled() || options.get_profiler_sync_enabled() ||
+        options.get_profiler_perf_counter_mode() ||
         options.get_profiler_do_dispatch_cores() || options.get_profiler_trace_only() ||
         options.get_profiler_sum() || options.get_profiler_accumulate() ||
         options.get_watcher_enabled() || options.get_watcher_noinline() ||

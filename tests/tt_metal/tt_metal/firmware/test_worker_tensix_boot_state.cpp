@@ -5,17 +5,90 @@
 // it does not establish that the live BRISC/TRISC adapters emitted a drain.
 #include "gtest/gtest.h"
 #include "internal/tensix_boot_state.h"
+#include "internal/tt-1xx/wormhole/pack_boot.h"
+#include "internal/tt-1xx/wormhole/go_receipt.h"
 #include "hostdev/tensix_boot_state_contract.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <stdexcept>
 #include <vector>
 
 namespace tt::tensix_boot_state {
 namespace {
+
+TEST(WormholeGoReceipt, InvalidatesStaleRequestUntilTheActualReceiverCommitsBoot) {
+    tt_niu_handoff_region region;
+    std::memset(&region, 0xff, sizeof(region));
+    const auto observe = [](const volatile uint32_t& word) -> uint32_t { return word; };
+    wormhole::go_receipt::initialize(region, observe);
+    tt_niu_handoff_request empty{};
+    EXPECT_EQ(std::memcmp(&region.request, &empty, sizeof(empty)), 0);
+    EXPECT_EQ(region.receipt.header.publish_sequence, 1u);
+}
+
+TEST(WormholeGoReceipt, OrdersOddPublicationAndEntireBodyBeforeEvenCommit) {
+    tt_niu_handoff_receipt wire{};
+    tt_niu_handoff_receipt receipt{};
+    receipt.header.publish_sequence = 10;
+    receipt.header.status = TT_NIU_HANDOFF_TRAFFIC_CLOSED;
+    receipt.header.invocation_id_hi = 0x12345678;
+    receipt.selector_observed[1][15].outgoing = 17;
+    std::vector<uint32_t> sequences;
+    const auto observe = [&](const volatile uint32_t& word) {
+        uint32_t data = word;
+        sequences.push_back(wire.header.publish_sequence);
+        if (sequences.size() == 2) {
+            EXPECT_EQ(data, 17u);
+            EXPECT_EQ(&word, &wire.selector_observed[1][15].outgoing);
+        } else {
+            EXPECT_EQ(&word, &wire.header.publish_sequence);
+        }
+    };
+    wormhole::go_receipt::publish(wire, receipt, observe);
+    EXPECT_EQ(sequences, (std::vector<uint32_t>{9, 9, 10}));
+    EXPECT_EQ(std::memcmp(&wire, &receipt, sizeof(wire)), 0);
+}
+
+TEST(WormholePackBootTest, RequiresIdleFromAllThreeActualTensixThreads) {
+    using namespace wormhole::pack_boot;
+    EXPECT_EQ(threadSelector(0), 0x20070013u);
+    EXPECT_EQ(threadSelector(1), 0x20070015u);
+    EXPECT_EQ(threadSelector(2), 0x20070017u);
+    EXPECT_TRUE(threadIdle(0));
+    EXPECT_TRUE(threadIdle(1u << 27));  // Reserved observation bit.
+    EXPECT_FALSE(threadIdle(1u << 25));  // MOP is pending.
+    EXPECT_FALSE(threadIdle(1u << 26));  // Coprocessor has in-flight work.
+}
+
+TEST(WormholePackBootTest, RequiresEmptyFifoAndActualPcBufParkInTheSameHardwareSample) {
+    using namespace wormhole::pack_boot;
+    constexpr uint32_t parked = (1u << 23) | (1u << 31);
+    EXPECT_TRUE(threadParked(parked));
+    for (uint32_t invalid : {1u << 31, 1u << 23, parked | (1u << 26), parked | (1u << 25),
+                             parked | (1u << 24)}) {
+        EXPECT_FALSE(threadParked(invalid));
+    }
+    EXPECT_GT(peerInitToken, 255u);
+    EXPECT_GT(packToken, 255u);
+    EXPECT_GT(releaseToken, 255u);
+    EXPECT_NE(peerInitToken, packToken);
+    EXPECT_NE(peerInitToken, releaseToken);
+    EXPECT_NE(packToken, releaseToken);
+}
+
+TEST(WormholePackBootTest, RequiresBothCommandAndParameterQueuesAndIdleMover) {
+    using namespace wormhole::pack_boot;
+    EXPECT_TRUE(tdmaIdle(0x28));
+    EXPECT_TRUE(tdmaIdle(0x2a));  // Bit 1 is reserved on Wormhole.
+    EXPECT_FALSE(tdmaIdle(0x29));
+    EXPECT_FALSE(tdmaIdle(0x08));
+    EXPECT_FALSE(tdmaIdle(0x20));
+    EXPECT_EQ(packerResetMask, 0x3cu);  // Four packers, no other units.
+}
 
 // Frozen adapter contract:
 //   Result initialize(IO&);
@@ -923,6 +996,91 @@ struct WireBackedCoordinatorIO final {
     }
     void publishReady(uint64_t) { region.control.ready_flag = 1u; }
 };
+
+TEST(TensixBootWire, HostReceivesOnlyAReleasedSameGenerationWorker) {
+    constexpr uint64_t generation = 0x0000000300000017ULL;
+    WireBackedCoordinatorIO io;
+    io.publishHostBootRegion(generation);
+    EXPECT_FALSE(wire::completed_reset(io.region, generation));
+    io.region.control.ready_flag = 1;
+    EXPECT_FALSE(wire::completed_reset(io.region, generation));
+    io.publishHostBootRegion(generation);
+    ASSERT_EQ(initialize(io), Result::Ready);
+    EXPECT_TRUE(wire::completed_reset(io.region, generation));
+    EXPECT_FALSE(wire::completed_reset(io.region, uint32_t(generation)));
+    EXPECT_FALSE(wire::completed_reset(io.region, 0));
+    auto incomplete = io.region;
+    incomplete.control.cmd_code = TT_TENSIX_BOOT_CMD_PACK_GENESIS;
+    EXPECT_FALSE(wire::completed_reset(incomplete, generation));
+    incomplete = io.region;
+    incomplete.trisc_drain_ack[0].seq |= 1;
+    EXPECT_FALSE(wire::completed_reset(incomplete, generation));
+    incomplete = io.region;
+    incomplete.trisc_drain_ack[1].phase = TT_TENSIX_BOOT_DRAIN_PHASE_BEFORE_INIT;
+    EXPECT_FALSE(wire::completed_reset(incomplete, generation));
+    incomplete = io.region;
+    incomplete.trisc_drain_ack[2].generation_hi++;
+    EXPECT_FALSE(wire::completed_reset(incomplete, generation));
+    incomplete = io.region;
+    incomplete.trisc2_pack_ack.parked = 0;
+    EXPECT_FALSE(wire::completed_reset(incomplete, generation));
+}
+
+TEST(WormholePackBootTest, CompletedFlushDoesNotCertifyReleaseOrPeerPark) {
+    constexpr uint64_t generation = 0x0000000300000017ULL;
+    WireBackedCoordinatorIO io;
+    io.publishHostBootRegion(generation);
+    wire::publish_command(io.region.control, TT_TENSIX_BOOT_CMD_PACK_GENESIS, generation, [] {});
+    wire::publish_pack_ack(io.region.trisc2_pack_ack, generation, true, false, [] {});
+    const auto ack = wire::read_pack_ack(io.region.trisc2_pack_ack, [] {});
+    EXPECT_EQ(ack.generation, generation);
+    EXPECT_TRUE(ack.completed);
+    EXPECT_FALSE(ack.parked);
+    EXPECT_FALSE(wire::completed_reset(io.region, generation));
+    ASSERT_EQ(initialize(io), Result::Ready);
+    wire::publish_pack_ack(io.region.trisc2_pack_ack, generation, true, false, [] {});
+    EXPECT_FALSE(wire::completed_reset(io.region, generation));
+}
+
+TEST(WormholePackBootTest, ReleaseRequiresBothCommittedPeerRoundsAndTheExactGeneration) {
+    constexpr uint64_t generation = 0x0000000300000017ULL;
+    WireBackedCoordinatorIO io;
+    io.publishHostBootRegion(generation);
+    auto command = [&](uint32_t value) {
+        wire::publish_command(io.region.control, value, generation, [] {});
+    };
+    command(TT_TENSIX_BOOT_CMD_DRAIN_BEFORE_INIT);
+    for (auto& peer : io.region.trisc_drain_ack)
+        wire::publish_peer_ack(peer, generation, TT_TENSIX_BOOT_DRAIN_PHASE_BEFORE_INIT, true, true, [] {});
+    command(TT_TENSIX_BOOT_CMD_DRAIN_AFTER_INIT);
+    for (auto& peer : io.region.trisc_drain_ack)
+        wire::publish_peer_ack(peer, generation, TT_TENSIX_BOOT_DRAIN_PHASE_AFTER_INIT, true, true, [] {});
+    command(TT_TENSIX_BOOT_CMD_PACK_GENESIS);
+    wire::publish_pack_ack(io.region.trisc2_pack_ack, generation, true, true, [] {});
+    auto released = [&](const auto& region) { return wormhole::pack_boot::released(region, generation, [] {}); };
+    EXPECT_FALSE(released(io.region));
+    command(TT_TENSIX_BOOT_CMD_RELEASE);
+    EXPECT_TRUE(released(io.region));
+    for (unsigned t = 0; t != 3; ++t) {
+        auto missing = io.region;
+        missing.trisc_drain_ack[t].seq = 2;  // AfterInit written without BeforeInit.
+        EXPECT_FALSE(released(missing));
+        missing.trisc_drain_ack[t] = {};
+        EXPECT_FALSE(released(missing));
+        missing = io.region;
+        missing.trisc_drain_ack[t].generation_hi = 0;
+        EXPECT_FALSE(released(missing));
+    }
+    auto invalid = io.region;
+    invalid.trisc2_pack_ack.parked = 0;
+    EXPECT_FALSE(released(invalid));
+    invalid = io.region;
+    invalid.control.cmd_generation_hi = 0;
+    EXPECT_FALSE(released(invalid));
+    invalid = io.region;
+    invalid.control.ready_flag = 1;
+    EXPECT_FALSE(released(invalid));
+}
 
 TEST(TensixBootWire, TwoRoundGreaterThan32BitBootGenerationRejectsStaleAcks) {
     WireBackedCoordinatorIO io;

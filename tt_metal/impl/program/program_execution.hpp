@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <span>
 #include <vector>
 #include <thread>
@@ -29,6 +30,7 @@ class IDevice;
 class Kernel;
 class Buffer;
 namespace experimental {
+class CommandList;
 enum class TensixKernelRole : uint8_t;
 void DispatchCompiledProgramToDevice(IDevice*, Program&);
 }
@@ -86,6 +88,23 @@ private:
 // actual SDK submission/wait receivers below can advance its state.
 class ProgramExecution final : public std::enable_shared_from_this<ProgramExecution> {
 public:
+    class MissingWorkerState final : public std::runtime_error {
+    public:
+        const ChipId chip;
+        const CoreCoord physical_worker;
+        const uint64_t boot_cookie;
+        const uint64_t firmware_generation;
+        const uint64_t invocation_id;
+        const uint8_t missing_states;
+
+    private:
+        friend class ProgramExecution;
+        MissingWorkerState(ChipId chip, CoreCoord worker, uint64_t cookie, uint64_t generation,
+                           uint64_t invocation, uint8_t missing) :
+            std::runtime_error("Managed invocation requires unavailable physical worker state"),
+            chip(chip), physical_worker(worker), boot_cookie(cookie), firmware_generation(generation),
+            invocation_id(invocation), missing_states(missing) {}
+    };
     // A source-owned native payload row.  The allocator view is deliberately
     // non-owning; acquisition creates a scoped Inspection batch before any
     // firmware or NIU admission side effect.
@@ -506,6 +525,11 @@ public:
         distributed::MeshDevice& mesh, std::span<const SubDeviceId> sub_devices);
     static std::shared_ptr<ProgramExecution> reserve_dispatch(
         distributed::MeshDevice& mesh, std::span<const SubDeviceId> sub_devices, distributed::MeshWorkload& workload);
+    static std::shared_ptr<ProgramExecution> reserve_replay(
+        distributed::MeshDevice& mesh,
+        std::span<const std::shared_ptr<const DispatchFootprint>> footprints,
+        std::span<const SubDeviceId> subdevices);
+    std::shared_ptr<const DispatchFootprint> snapshot(std::span<const SubDeviceId> subdevices) const;
     static std::shared_ptr<ProgramExecution> validate_workload(
         distributed::MeshDevice& mesh, distributed::MeshWorkload& workload);
     // Actual stop receivers call this only after the complete managed
@@ -525,11 +549,13 @@ private:
     friend void ::tt::tt_metal::slow_dispatch::LaunchProgramAsync(IDevice&, Program&, bool);
     friend void ::tt::tt_metal::slow_dispatch::WaitProgramDone(IDevice&, const Program&);
     friend void ::tt::tt_metal::experimental::DispatchCompiledProgramToDevice(IDevice*, Program&);
+    friend class ::tt::tt_metal::experimental::CommandList;
 
     enum class Origin { Direct, Queue };
     enum class State { Reserved, Issued, Stopped, SelectorsClean, Quarantined, Withdrawn };
     enum class GroupState { Reserved, Issued, Stopped, Clean };
     using Cores = std::map<ChipId, std::set<CoreCoord>>;
+    using WorkerStates = std::map<ChipId, std::map<CoreCoord, uint8_t>>;
     using Endpoints = std::map<ChipId, std::vector<tt_native_noc_endpoint>>;
     using LeafKey = std::pair<size_t, ChipId>;
     struct GroupKey {
@@ -540,6 +566,7 @@ private:
         GroupKey group{0};
         std::weak_ptr<ProgramImpl> program;
         Cores cores;
+        WorkerStates worker_states;
         std::map<ChipId, IDevice*> devices;
         std::vector<std::vector<CoreCoord>> logical;
         std::map<std::pair<size_t, uint64_t>, std::weak_ptr<Kernel>> kernels;
@@ -562,6 +589,7 @@ private:
         Cores footprint;
         std::map<ChipId, uint64_t> epochs;
         std::map<ChipId, std::map<CoreCoord, NiuHandoffExpectedExecution>> expected;
+        WorkerStates worker_states;
     };
     struct NativeBackingTerminal {
         NativeBackingTerminal(
@@ -623,6 +651,7 @@ private:
     // Storage is complete only in program_execution.cpp.
     void release_payload_bindings() noexcept;
     void prepare_handoff();
+    void validate_worker_state_admission(MetalContext& context) const;
     std::vector<ManagedInvocation::CompletionBinding> completion_bindings() const;
     class Submission final {
     public:
@@ -647,11 +676,6 @@ private:
     Submission issue(internal::ServiceCoreManagerImpl* services = nullptr);
     Submission issue(GroupKey group);
     Submission issue(Program& program, IDevice& device, internal::ServiceCoreManagerImpl* services = nullptr);
-    std::shared_ptr<const DispatchFootprint> snapshot(std::span<const SubDeviceId> subdevices) const;
-    static std::shared_ptr<ProgramExecution> reserve_replay(
-        distributed::MeshDevice& mesh,
-        std::span<const std::shared_ptr<const DispatchFootprint>> footprints,
-        std::span<const SubDeviceId> subdevices);
     void stop();
     void stop(GroupKey group);
     void stop(Program& program, IDevice& device);

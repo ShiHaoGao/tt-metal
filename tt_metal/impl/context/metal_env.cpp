@@ -179,7 +179,8 @@ void MetalEnvImpl::initialize_base_objects() {
         setenv("TT_UMD_NOC_ATT", "grendel_qsr1", 0);
     }
 
-    cluster_ = std::make_unique<Cluster>(*this->rtoptions_, descriptor_.physical_chip_discovery());
+    cluster_ = std::make_unique<Cluster>(
+        *this->rtoptions_, descriptor_.physical_chip_discovery(), descriptor_.tensix_cold_start());
     this->verify_fw_capabilities();
 
     if (platform_arch == tt::ARCH::QUASAR && this->rtoptions_->get_fast_dispatch()) {

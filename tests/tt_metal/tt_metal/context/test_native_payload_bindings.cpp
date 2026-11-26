@@ -167,7 +167,7 @@ protected:
         std::optional<std::string> previous;
         if (const auto* value = std::getenv("TT_METAL_ALLOCATOR_MODE_HYBRID")) previous = value;
         setenv("TT_METAL_ALLOCATOR_MODE_HYBRID", "1", 1);
-        MetalEnvDescriptor descriptor{.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::BLACKHOLE, 2).value()};
+        MetalEnvDescriptor descriptor{.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::BLACKHOLE, 2)};
         descriptor.set_device_profiler_mode(DeviceProfilerMode::Disabled);
         environment = std::make_unique<MetalEnv>(std::move(descriptor));
         context_id = MetalContext::create_instance(*environment);

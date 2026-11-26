@@ -156,6 +156,11 @@ void MetalContext::initialize_device_manager(
     bool init_profiler,
     bool initialize_fabric_and_dispatch_fw) {
     validate_worker_stream_state_access();
+    if (device_manager_) {
+        // Reject before a changed/forced context initialization can replace
+        // the manager and lose the original Host-owner retirement gate.
+        device_manager_->validate_physical_reopen();
+    }
     initialize(dispatch_core_config, num_hw_cqs, {l1_bank_remap.begin(), l1_bank_remap.end()}, worker_l1_size);
     init_context_descriptor(num_hw_cqs, l1_small_size, trace_region_size, worker_l1_size);
     device_manager_->initialize(device_ids, init_profiler, initialize_fabric_and_dispatch_fw, context_descriptor_);
@@ -360,6 +365,12 @@ void MetalContext::teardown() {
 
     if (!initialized_) {
         return;
+    }
+    // Firmware retirement still needs profiler/dispatch managers and original
+    // physical queues. Complete it before tearing down those context owners.
+    if (device_manager_) {
+        device_manager_->validate_mesh_host_retirement();
+        device_manager_->close_devices(device_manager_->get_all_active_devices());
     }
     initialized_ = false;
 

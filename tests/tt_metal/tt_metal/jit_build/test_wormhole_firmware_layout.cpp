@@ -37,10 +37,9 @@ constexpr std::array<WormholeFirmwarePartition, 5> wormhole_firmware_partitions 
     {HalProcessorClassType::COMPUTE, 2, MEM_TRISC2_FIRMWARE_BASE, MEM_TRISC2_FIRMWARE_SIZE},
 }};
 
-TEST(WormholeFirmwareLayout, RedistributingFirmwareDoesNotMoveFollowingRegions) {
-    // This is the existing reserved interval, not additional L1 capacity.
+TEST(WormholeFirmwareLayout, NativeFirmwarePartitionsEndAtTheOriginalWorkerCounterBank) {
     EXPECT_EQ(wormhole_firmware_partitions.front().base, 0x3a60u);
-    EXPECT_EQ(uint32_t(MEM_NOC_COUNTER_BASE), 0x7280u);
+    EXPECT_EQ(uint32_t(MEM_NOC_COUNTER_BASE), 0x8180u);
     uint32_t next = wormhole_firmware_partitions.front().base;
     uint32_t total = 0;
     for (const auto& partition : wormhole_firmware_partitions) {
@@ -50,7 +49,7 @@ TEST(WormholeFirmwareLayout, RedistributingFirmwareDoesNotMoveFollowingRegions) 
         total += partition.size;
         next += partition.size;
     }
-    EXPECT_EQ(total, 14368u);
+    EXPECT_EQ(total, 18208u);
     EXPECT_EQ(next, uint32_t(MEM_NOC_COUNTER_BASE));
 }
 
@@ -143,6 +142,9 @@ protected:
 TEST_F(WormholeFirmwareBuild, DisabledFirmwareFitsAllFivePartitions) { buildImages(DeviceProfilerMode::Disabled); }
 
 TEST_F(WormholeFirmwareBuild, ProgramProfilerFirmwareFitsAllFivePartitions) {
+#if !defined(TRACY_ENABLE)
+    GTEST_SKIP() << "Requires a Tracy-enabled build (ENABLE_TRACY=ON).";
+#endif
     buildImages(DeviceProfilerMode::Program);
 }
 

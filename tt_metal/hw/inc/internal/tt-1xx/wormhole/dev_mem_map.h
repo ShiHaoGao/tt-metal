@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include "hostdev/niu_handoff_layout.h"
+#include "hostdev/tensix_boot_state_layout.h"
+
 // This file contains the memory map for the tensix device
 //
 // It is included on the device, on the host and in linker scripts to
@@ -55,9 +58,9 @@
 
 /////////////
 // Firmware/kernel code holes
-// Share the existing 14368-byte firmware interval between all five roles,
-// including their Program-profiler builds, without moving the NoC counters.
-#define MEM_BRISC_FIRMWARE_SIZE 6528
+// BRISC owns the native managed dispatch receiver. All following firmware,
+// counter and relocation addresses are derived from this layout.
+#define MEM_BRISC_FIRMWARE_SIZE 10368
 // TODO: perhaps put NCRISC FW in the scratch area and free 1.5K after init (GS/WH)
 #define MEM_NCRISC_FIRMWARE_SIZE 2432
 #define MEM_TRISC0_FIRMWARE_SIZE 2144
@@ -161,17 +164,13 @@
 
 // Read-only reserved memory boundary for watcher checks
 #define MEM_MAP_READ_ONLY_END (MEM_TENSIX_FABRIC_CONNECTIONS_BASE + MEM_TENSIX_FABRIC_OFFSET_OF_ALIGNED_INFO)
-// Read-write reserved memory boundary for watcher checks
-#define MEM_MAP_END (MEM_PACKET_HEADER_POOL_BASE + MEM_PACKET_HEADER_POOL_SIZE)
-
-// Every address after MEM_MAP_END is a "scratch" address
-// These can be used by FW during init, but aren't usable once FW reaches "ready"
 
 /////////////
 // Initialization relocation L1 memory
 // Host downloads to these addresses, fw copies to destination
 // Note: using xmov to copy ncrisc to addresses above 1M hangs the chip
-#define MEM_BRISC_INIT_LOCAL_L1_BASE_SCRATCH MEM_MAP_END
+// The five firmware CRTs and the host loader consume the same staging map.
+#define MEM_BRISC_INIT_LOCAL_L1_BASE_SCRATCH (MEM_PACKET_HEADER_POOL_BASE + MEM_PACKET_HEADER_POOL_SIZE)
 #define MEM_NCRISC_INIT_LOCAL_L1_BASE_SCRATCH (MEM_BRISC_INIT_LOCAL_L1_BASE_SCRATCH + MEM_BRISC_LOCAL_SIZE)
 #define MEM_TRISC0_INIT_LOCAL_L1_BASE_SCRATCH (MEM_NCRISC_INIT_LOCAL_L1_BASE_SCRATCH + MEM_NCRISC_LOCAL_SIZE)
 #define MEM_TRISC1_INIT_LOCAL_L1_BASE_SCRATCH (MEM_TRISC0_INIT_LOCAL_L1_BASE_SCRATCH + MEM_TRISC_LOCAL_SIZE)
@@ -187,6 +186,21 @@
 // Chip sizes must round up to nearest multiple of 4 to deal with uint32_t alignment for L1 to local copies.
 #define MEM_LOGICAL_TO_VIRTUAL_SCRATCH (MEM_BANK_TO_NOC_SCRATCH + MEM_BANK_TO_NOC_SIZE)
 #define MEM_LOGICAL_TO_VIRTUAL_SIZE ((12 + 12) * sizeof(uint8_t))
+
+// Host initializes the boot mailbox before loading firmware. Protect it through
+// dispatch and retirement, beyond the full NCRISC IRAM relocation and both
+// startup tables.
+#define MEM_NCRISC_INIT_IRAM_END (MEM_NCRISC_INIT_IRAM_L1_BASE_SCRATCH + MEM_NCRISC_IRAM_SIZE)
+#define MEM_BOOT_TABLES_END (MEM_LOGICAL_TO_VIRTUAL_SCRATCH + MEM_LOGICAL_TO_VIRTUAL_SIZE)
+#define MEM_TENSIX_BOOT_STATE_BASE \
+    (((MEM_NCRISC_INIT_IRAM_END > MEM_BOOT_TABLES_END ? MEM_NCRISC_INIT_IRAM_END : MEM_BOOT_TABLES_END) + \
+      TT_TENSIX_BOOT_STATE_ALIGNMENT - 1) & ~(TT_TENSIX_BOOT_STATE_ALIGNMENT - 1))
+#define MEM_TENSIX_BOOT_STATE_SIZE TT_TENSIX_BOOT_STATE_L1_BYTES
+#define MEM_NIU_HANDOFF_BASE \
+    ((MEM_TENSIX_BOOT_STATE_BASE + MEM_TENSIX_BOOT_STATE_SIZE + TT_NIU_HANDOFF_ALIGNMENT - 1) & \
+     ~(TT_NIU_HANDOFF_ALIGNMENT - 1))
+#define MEM_NIU_HANDOFF_SIZE TT_NIU_HANDOFF_L1_BYTES
+#define MEM_MAP_END (MEM_NIU_HANDOFF_BASE + MEM_NIU_HANDOFF_SIZE)
 
 /////////////
 // Stack info

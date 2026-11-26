@@ -61,6 +61,7 @@ inline std::string get_core_descriptor_file(
             CoreType::WORKER;
 
     if (env.get_rtoptions().get_simulator_enabled()) {
+#if defined(TT_UMD_BUILD_SIMULATION)
         const std::string soc_desc_path = tt::umd::SimulationChip::get_soc_descriptor_path_from_simulator_path(
             env.get_rtoptions().get_simulator_path());
         tt_xy_pair grid_size = tt::umd::SocDescriptor::get_grid_size_from_soc_descriptor_path(soc_desc_path);
@@ -81,6 +82,9 @@ inline std::string get_core_descriptor_file(
                     return core_desc_dir + "quasar_simulation_1x3_arch.yaml";
             };
         }
+#else
+        TT_THROW("Simulator mode requires UMD built with TT_UMD_BUILD_SIMULATION=ON");
+#endif
     }
     // Check if fabric tensix is enabled based on fabric tensix config
     tt_fabric::FabricTensixConfig fabric_tensix_config = env.get_fabric_tensix_config();

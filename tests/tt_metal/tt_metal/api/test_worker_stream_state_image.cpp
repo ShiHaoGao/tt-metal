@@ -365,10 +365,13 @@ TEST_P(WorkerFirmwarePhase, CPU_BootStateHalContractAndMonotonicCookie) {
         EXPECT_GE(boot_addr, map_end);
         EXPECT_EQ(boot_addr % TT_TENSIX_BOOT_STATE_ALIGNMENT, 0u);
         EXPECT_EQ(hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::NOC_DYNAMIC_COUNTERS), 0x9520u);
-        EXPECT_EQ(hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::NIU_HANDOFF), 0xb040u);
-        EXPECT_EQ(map_end, 0xb2a0u);
+        EXPECT_EQ(hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::NIU_HANDOFF), 0xb0c0u);
+        EXPECT_EQ(map_end, 0xb320u);
     } else {
-        EXPECT_EQ(hal.get_dev_size(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::TENSIX_BOOT_STATE), 0u);
+        const auto boot_addr = hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::TENSIX_BOOT_STATE);
+        const auto boot_size = hal.get_dev_size(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::TENSIX_BOOT_STATE);
+        EXPECT_EQ(boot_size, sizeof(tt_tensix_boot_state_region));
+        EXPECT_EQ(boot_addr % TT_TENSIX_BOOT_STATE_ALIGNMENT, 0u);
     }
     const auto c1 = detail::WorkerStreamStateTestAccess::allocate_boot_cookie();
     const auto c2 = detail::WorkerStreamStateTestAccess::allocate_boot_cookie();

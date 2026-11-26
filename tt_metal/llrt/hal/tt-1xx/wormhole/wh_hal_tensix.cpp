@@ -5,7 +5,9 @@
 #define HAL_BUILD tt::tt_metal::wormhole::tensix
 #include "hostdev/dev_msgs.h"
 #include "hostdevcommon/fabric_telemetry_msgs.h"
+#include "hostdev/niu_handoff_contract.h"
 #include "hostdev/realtime_profiler_msgs.h"
+#include "hostdev/tensix_boot_state_contract.h"
 using namespace tt::tt_metal::wormhole::tensix;
 
 #include <cstdint>
@@ -50,6 +52,9 @@ HalCoreInfoType create_tensix_mem_map() {
     mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::DPRINT_BUFFERS)] = GET_MAILBOX_ADDRESS_HOST(dprint_buf);
     mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::PROFILER)] = GET_MAILBOX_ADDRESS_HOST(profiler);
     mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::KERNEL_CONFIG)] = MEM_MAP_END;
+    mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::TENSIX_BOOT_STATE)] = MEM_TENSIX_BOOT_STATE_BASE;
+    mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::NIU_HANDOFF)] = MEM_NIU_HANDOFF_BASE;
+    mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::NOC_DYNAMIC_COUNTERS)] = MEM_NOC_COUNTER_BASE;
     mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::CORE_INFO)] = GET_MAILBOX_ADDRESS_HOST(core_info);
     mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::GO_MSG)] = GET_MAILBOX_ADDRESS_HOST(go_messages);
     mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::GO_MSG_INDEX)] =
@@ -81,6 +86,20 @@ HalCoreInfoType create_tensix_mem_map() {
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::LAUNCH_MSG_BUFFER_RD_PTR)] = sizeof(std::uint32_t);
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::LOCAL)] =
         MEM_TRISC_LOCAL_SIZE;  // TRISC, BRISC, or NCRISC?
+    static_assert(MEM_TENSIX_BOOT_STATE_BASE >= MEM_NCRISC_INIT_IRAM_END);
+    static_assert(MEM_TENSIX_BOOT_STATE_BASE >= MEM_BOOT_TABLES_END);
+    static_assert(MEM_TENSIX_BOOT_STATE_BASE % alignof(tt_tensix_boot_state_region) == 0);
+    static_assert(MEM_TENSIX_BOOT_STATE_SIZE == sizeof(tt_tensix_boot_state_region));
+    static_assert(MEM_NIU_HANDOFF_BASE >= MEM_TENSIX_BOOT_STATE_BASE + MEM_TENSIX_BOOT_STATE_SIZE);
+    static_assert(MEM_NIU_HANDOFF_BASE % TT_NIU_HANDOFF_ALIGNMENT == 0);
+    static_assert(MEM_NIU_HANDOFF_SIZE == sizeof(tt_niu_handoff_region));
+    static_assert(MEM_NOC_COUNTER_L1_SIZE == TT_NIU_HANDOFF_COUNTER_BYTES);
+    static_assert(MEM_NOC_COUNTER_BASE + MEM_NOC_COUNTER_L1_SIZE <= MEM_BRISC_INIT_LOCAL_L1_BASE_SCRATCH);
+    static_assert(MEM_MAP_END >= MEM_NIU_HANDOFF_BASE + MEM_NIU_HANDOFF_SIZE);
+    static_assert(MEM_MAP_END + default_l1_kernel_config_size <= MEM_L1_SIZE);
+    mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::TENSIX_BOOT_STATE)] = MEM_TENSIX_BOOT_STATE_SIZE;
+    mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::NIU_HANDOFF)] = MEM_NIU_HANDOFF_SIZE;
+    mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::NOC_DYNAMIC_COUNTERS)] = MEM_NOC_COUNTER_L1_SIZE;
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::BANK_TO_NOC_SCRATCH)] = MEM_BANK_TO_NOC_SIZE;
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::LOGICAL_TO_VIRTUAL_SCRATCH)] = MEM_LOGICAL_TO_VIRTUAL_SIZE;
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::ROUTING_TABLE)] = MEM_ROUTING_TABLE_SIZE;

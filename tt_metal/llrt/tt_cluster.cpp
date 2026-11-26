@@ -55,7 +55,11 @@ namespace {
 inline std::string get_soc_description_file(
     const tt::ARCH& arch, tt::TargetDevice target_device, const tt::llrt::RunTimeOptions& rtoptions) {
     if (target_device == tt::TargetDevice::Simulator) {
+#if defined(TT_UMD_BUILD_SIMULATION)
         return tt::umd::SimulationChip::get_soc_descriptor_path_from_simulator_path(rtoptions.get_simulator_path());
+#else
+        TT_THROW("Simulator mode requires UMD built with TT_UMD_BUILD_SIMULATION=ON");
+#endif
     }
     std::string path = rtoptions.get_root_dir();
     if (path.back() != '/') {
@@ -105,6 +109,7 @@ tt::tt_metal::ClusterType Cluster::get_cluster_type_from_cluster_desc(
         // simulator types for that fallback, but prefer a supplied/discovered descriptor below so direct simulation
         // is classified the same way as silicon (for example, a discovered two-chip N300 remains an N300).
         if (rtoptions.get_simulator_enabled()) {
+#if defined(TT_UMD_BUILD_SIMULATION)
             auto soc_desc =
                 tt::umd::SimulationChip::get_soc_descriptor_path_from_simulator_path(rtoptions.get_simulator_path());
             auto arch = tt::umd::SocDescriptor::get_arch_from_soc_descriptor_path(soc_desc);
@@ -118,6 +123,9 @@ tt::tt_metal::ClusterType Cluster::get_cluster_type_from_cluster_desc(
                 return tt::tt_metal::ClusterType::SIMULATOR_QUASAR;
             }
             return tt::tt_metal::ClusterType::INVALID;
+#else
+            TT_THROW("Simulator mode requires UMD built with TT_UMD_BUILD_SIMULATION=ON");
+#endif
         }
         temp_cluster_desc = rtoptions.get_mock_enabled() ? get_mock_cluster_desc(rtoptions)
                                                          : tt::umd::Cluster::create_cluster_descriptor();
@@ -230,9 +238,15 @@ bool Cluster::is_iommu_enabled() const { return this->iommu_enabled_; }
 
 bool Cluster::is_read_only_page_pinning_supported() const { return this->read_only_page_pinning_supported_; }
 
-Cluster::Cluster(llrt::RunTimeOptions& rtoptions, tt_metal::PhysicalChipDiscovery physical_chip_discovery) :
-    rtoptions_(rtoptions), physical_chip_discovery_(physical_chip_discovery) {
+Cluster::Cluster(
+    llrt::RunTimeOptions& rtoptions,
+    tt_metal::PhysicalChipDiscovery physical_chip_discovery,
+    std::optional<tt_metal::TensixColdStart> cold_start) :
+    rtoptions_(rtoptions), physical_chip_discovery_(physical_chip_discovery), cold_start_(std::move(cold_start)) {
     ZoneScoped;
+    if (cold_start_ && physical_chip_discovery_ != tt_metal::PhysicalChipDiscovery::MmioOnly) {
+        throw std::invalid_argument("Exclusive execution requires MMIO-only discovery");
+    }
     if (physical_chip_discovery_ != tt_metal::PhysicalChipDiscovery::AllConnected &&
         physical_chip_discovery_ != tt_metal::PhysicalChipDiscovery::MmioOnly) {
         throw std::invalid_argument("unknown physical chip discovery mode");
@@ -335,11 +349,50 @@ void Cluster::validate_harvesting_masks() const {
     }
 }
 
+bool WorkerResetOrigin::current(const Cluster& cluster, ChipId chip) const {
+    if (cluster_ != &cluster || chip_ != chip) return false;
+    const auto& descriptor = *cluster.get_cluster_desc();
+    if (!descriptor.has_authentic_chip_unique_ids() || descriptor.get_chip_unique_ids().at(chip) != uid_)
+        return false;
+    auto* device = cluster.get_driver()->get_tt_device(chip);
+    const umd::CoreCoord worker{worker_.x, worker_.y, CoreType::TENSIX, CoordSystem::NOC0};
+    return device->has_tensix_reset(worker, epoch_) &&
+           device->get_pci_device() != nullptr &&
+           device->get_pci_device()->get_connection().has_exclusive_execution();
+}
+
+std::optional<WorkerResetOrigin> Cluster::take_worker_reset_origin(ChipId chip) {
+    std::lock_guard lock(worker_reset_mutex_);
+    if (!worker_reset_origin_ || worker_reset_origin_->chip_ != chip) return std::nullopt;
+    if (!worker_reset_origin_->current(*this, chip))
+        throw std::runtime_error("Worker reset origin expired before firmware publication");
+    auto origin = std::move(worker_reset_origin_);
+    worker_reset_origin_.reset();
+    return origin;
+}
+
 void Cluster::initialize_device_drivers() {
     this->open_driver();
     this->generate_cluster_descriptor();
     this->get_metal_desc_from_tt_desc();
     this->validate_harvesting_masks();
+    if (cold_start_) {
+        const auto& devices = driver_->get_target_mmio_device_ids();
+        if (devices.size() != 1)
+            throw std::runtime_error("Tensix cold start requires one visible local PCI function");
+        const auto chip = *devices.begin();
+        auto* device = driver_->get_tt_device(chip);
+        const auto& descriptor = *get_cluster_desc();
+        if (!descriptor.has_authentic_chip_unique_ids())
+            throw std::runtime_error("Tensix cold start requires the PCI device's hardware chip identity");
+        const auto uid = descriptor.get_chip_unique_ids().at(chip);
+        const auto worker = get_soc_desc(chip).get_physical_tensix_core_from_logical(cold_start_->logical_worker);
+        const auto epoch = device->reset_tensix_tiles({worker.x, worker.y, CoreType::TENSIX, CoordSystem::NOC0});
+        WorkerResetOrigin origin(*this, chip, uid, worker, epoch);
+        if (!origin.current(*this, chip))
+            throw std::runtime_error("Tensix reset did not establish the selected worker's origin");
+        worker_reset_origin_.emplace(std::move(origin));
+    }
 
     for (const auto& [mmio_device_id, controlled_devices] : this->get_cluster_desc()->get_chips_grouped_by_closest_mmio()) {
         this->assign_mem_channels_to_devices(mmio_device_id, controlled_devices);
@@ -478,8 +531,9 @@ void Cluster::open_driver(const bool& /*skip_driver_allocs*/) {
         device_driver = std::make_unique<tt::umd::Cluster>(tt::umd::ClusterOptions{
             .num_host_mem_ch_per_mmio_device = std::nullopt,  // Automatically determine number of host mem channels.
             .topology_discovery_options = {
-                .cluster_id = rtoptions_.get_cluster_id(),
                 .discover_remote_devices = physical_chip_discovery_ != tt_metal::PhysicalChipDiscovery::MmioOnly,
+                .cluster_id = rtoptions_.get_cluster_id(),
+                .exclusive_execution_bdf = cold_start_ ? std::optional(cold_start_->pci_bdf) : std::nullopt,
             },
         });
         if (physical_chip_discovery_ == tt_metal::PhysicalChipDiscovery::MmioOnly &&

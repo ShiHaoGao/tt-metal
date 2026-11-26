@@ -13,12 +13,14 @@
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_accessor.hpp"
 #include "impl/device/device_impl.hpp"
+#include "impl/program/program_execution.hpp"
 #include "impl/program/program_impl.hpp"
 #include "impl/allocator/allocator_types.hpp"
 #include "impl/experimental/native_kernel/native_image.hpp"
 #include "impl/experimental/native_kernel/native_kernel.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/hal.hpp"
+#include "hostdev/tensix_boot_state_contract.h"
 #include "tt-metalium/experimental/mock_device/mock_device.hpp"
 #include "tt-metalium/program.hpp"
 
@@ -140,7 +142,7 @@ struct FirmwareInput {
                 16,
                 TT_NIU_HANDOFF_LAYOUT_VERSION,
                 TT_NIU_HANDOFF_PROTOCOL,
-                0xb040,
+                0xb0c0,
                 TT_NIU_HANDOFF_L1_BYTES,
                 0x9520,
                 TT_NIU_HANDOFF_COUNTER_BYTES,
@@ -297,6 +299,56 @@ TEST(NativeElf, WormholeContractsRetainGenerationWithoutGrantingNiuSupport) {
     EXPECT_FALSE(MetalContext::instance_exists());
 }
 
+TEST(NativeElf, EmptyFlagStackIsAProgramRequirementOnBothGenerations) {
+    for (uint8_t architecture : {TT_NATIVE_ARCH_BLACKHOLE, TT_NATIVE_ARCH_WORMHOLE}) {
+        FirmwareInput input;
+        for (auto& image : input.images) {
+            image.put(NativeElf::note_offset + 8, architecture);
+        }
+        const auto firmware = FirmwareBundle::from_images(input.spans());
+        std::vector<KernelElfImage> roles;
+        for (uint8_t role = 0; role != TT_NATIVE_ROLE_COUNT; ++role) {
+            NativeElf kernel(TT_NATIVE_IMAGE_KERNEL, role);
+            kernel.put(NativeElf::note_offset + 8, architecture);
+            const tt_native_srca_record record{
+                TT_NATIVE_SRCA_MAGIC, TT_NATIVE_SRCA_VERSION, sizeof(tt_native_srca_record), role, architecture,
+                TT_NATIVE_FLAG_STACK_EMPTY, TT_NATIVE_FLAG_STACK_EMPTY, {1}};
+            kernel.niu_metadata(std::as_bytes(std::span(&record, 1)), 0, TT_NATIVE_SRCA_SECTION);
+            roles.push_back(KernelElfImage::from_bytes(kernel.bytes, firmware));
+        }
+        EXPECT_EQ(KernelElfImage::worker_state_requirements(roles), TT_NATIVE_FLAG_STACK_EMPTY);
+        EXPECT_THROW(KernelElfImage::worker_state_requirements(std::span(roles).subspan(1)), std::invalid_argument);
+    }
+}
+
+TEST(NativeElf, WormholePackFreshIsARequirementAcrossOneCompleteRoleGroup) {
+    FirmwareInput input;
+    for (auto& image : input.images) image.put(NativeElf::note_offset + 8, uint8_t{TT_NATIVE_ARCH_WORMHOLE});
+    const auto firmware = FirmwareBundle::from_images(input.spans());
+    const auto make = [&](uint8_t role, uint8_t entry, uint8_t exit) {
+        NativeElf kernel(TT_NATIVE_IMAGE_KERNEL, role);
+        kernel.put(NativeElf::note_offset + 8, uint8_t{TT_NATIVE_ARCH_WORMHOLE});
+        const tt_native_srca_record record{TT_NATIVE_SRCA_MAGIC, TT_NATIVE_SRCA_VERSION, sizeof(tt_native_srca_record),
+            role, TT_NATIVE_ARCH_WORMHOLE, entry, exit, {9}};
+        kernel.niu_metadata(std::as_bytes(std::span(&record, 1)), 0, TT_NATIVE_SRCA_SECTION);
+        return KernelElfImage::from_bytes(kernel.bytes, firmware);
+    };
+    for (uint8_t requirement : {uint8_t{TT_NATIVE_PACK_FRESH},
+                                uint8_t{TT_NATIVE_PACK_FRESH | TT_NATIVE_FLAG_STACK_EMPTY}}) {
+        std::vector<KernelElfImage> roles;
+        for (uint8_t role = 0; role != TT_NATIVE_ROLE_COUNT; ++role)
+            roles.push_back(make(role, requirement, requirement));
+        EXPECT_EQ(KernelElfImage::worker_state_requirements(roles), requirement);
+        EXPECT_THROW(KernelElfImage::worker_state_requirements(std::span(roles).subspan(1)), std::invalid_argument);
+        roles.back() = make(TT_NATIVE_ROLE_TRISC2, TT_NATIVE_FLAG_STACK_EMPTY, TT_NATIVE_FLAG_STACK_EMPTY);
+        EXPECT_THROW(KernelElfImage::worker_state_requirements(roles), std::invalid_argument);
+        EXPECT_THROW(make(TT_NATIVE_ROLE_TRISC2, requirement, 0), std::invalid_argument);
+    }
+    EXPECT_THROW(make(TT_NATIVE_ROLE_TRISC2, TT_NATIVE_SRCA_ALIGNED, TT_NATIVE_SRCA_ALIGNED), std::invalid_argument);
+    EXPECT_FALSE(firmware.niu_handoff());
+    EXPECT_FALSE(MetalContext::instance_exists());
+}
+
 TEST(NativeElf, FirmwareRequiresOneKnownArchitectureAcrossAllRoles) {
     for (uint8_t architecture : {uint8_t{0}, uint8_t{3}, uint8_t{255}}) {
         FirmwareInput input;
@@ -395,6 +447,80 @@ TEST(NativeElf, RejectsMalformedDeclaredNiuHandoffCapability) {
     EXPECT_THROW(FirmwareBundle::from_images(input.spans()), std::exception);
 }
 
+TEST(NativeElf, SourceBankDeclarationRequiresExactRoleGroupAndUnloadedBytes) {
+    FirmwareInput input;
+    const auto firmware = FirmwareBundle::from_images(input.spans());
+    for (uint8_t role = 0; role != TT_NATIVE_ROLE_COUNT; ++role) {
+        SCOPED_TRACE(role);
+        NativeElf kernel(TT_NATIVE_IMAGE_KERNEL, role);
+        EXPECT_FALSE(KernelElfImage::from_bytes(kernel.bytes, firmware).srca_contract());
+        tt_native_srca_record record{TT_NATIVE_SRCA_MAGIC, TT_NATIVE_SRCA_VERSION, sizeof(tt_native_srca_record),
+            role, TT_NATIVE_ARCH_BLACKHOLE, TT_NATIVE_SRCA_ALIGNED, TT_NATIVE_SRCA_ALIGNED, {1}};
+        kernel.niu_metadata(std::as_bytes(std::span(&record, 1)), 0, TT_NATIVE_SRCA_SECTION);
+        auto image = KernelElfImage::from_bytes(kernel.bytes, firmware);
+        const auto parsed = image.srca_contract();
+        ASSERT_TRUE(parsed);
+        EXPECT_EQ(std::memcmp(&*parsed, &record, sizeof(record)), 0);
+        for (const auto offset : {size_t(8), size_t(9), size_t(10), size_t(11), size_t(12)}) {
+            auto invalid = kernel;
+            invalid.bytes[0x400 + offset] ^= offset == 12 ? std::byte{1} : std::byte{0x80};
+            EXPECT_THROW(KernelElfImage::from_bytes(invalid.bytes, firmware), std::exception);
+        }
+        NativeElf allocated(TT_NATIVE_IMAGE_KERNEL, role);
+        allocated.niu_metadata(std::as_bytes(std::span(&record, 1)), SHF_ALLOC, TT_NATIVE_SRCA_SECTION);
+        EXPECT_THROW(KernelElfImage::from_bytes(allocated.bytes, firmware), std::exception);
+    }
+}
+
+TEST(NativeElf, SourceBankGroupRejectsMissingDuplicateAndForeignRoles) {
+    FirmwareInput input;
+    const auto firmware = FirmwareBundle::from_images(input.spans());
+    auto role_image = [&](uint8_t role, uint8_t group) {
+        NativeElf kernel(TT_NATIVE_IMAGE_KERNEL, role);
+        if (group) {
+            const tt_native_srca_record record{TT_NATIVE_SRCA_MAGIC, TT_NATIVE_SRCA_VERSION, sizeof(tt_native_srca_record),
+                role, TT_NATIVE_ARCH_BLACKHOLE, TT_NATIVE_SRCA_ALIGNED, TT_NATIVE_SRCA_ALIGNED, {group}};
+            kernel.niu_metadata(std::as_bytes(std::span(&record, 1)), 0, TT_NATIVE_SRCA_SECTION);
+        }
+        return KernelElfImage::from_bytes(kernel.bytes, firmware);
+    };
+    std::vector<KernelElfImage> roles;
+    for (uint8_t role = 0; role != TT_NATIVE_ROLE_COUNT; ++role) roles.push_back(role_image(role, 1));
+    EXPECT_TRUE(KernelElfImage::worker_state_requirements(roles));
+    EXPECT_THROW(KernelElfImage::worker_state_requirements(std::span(roles).subspan(1)), std::exception);
+    roles.back() = roles.front();
+    EXPECT_THROW(KernelElfImage::worker_state_requirements(roles), std::exception);
+    roles.back() = role_image(TT_NATIVE_ROLE_TRISC2, 2);
+    EXPECT_THROW(KernelElfImage::worker_state_requirements(roles), std::exception);
+    roles.back() = role_image(TT_NATIVE_ROLE_TRISC2, 0);
+    EXPECT_THROW(KernelElfImage::worker_state_requirements(roles), std::exception);
+    EXPECT_FALSE(KernelElfImage::worker_state_requirements(std::span(roles).last(1)));
+}
+
+TEST(NativeElf, RoleGroupRetainsIndependentPackAndSrcABits) {
+    FirmwareInput input;
+    const auto firmware = FirmwareBundle::from_images(input.spans());
+    auto make = [&](uint8_t role, uint8_t entry, uint8_t exit) {
+        NativeElf kernel(TT_NATIVE_IMAGE_KERNEL, role);
+        const tt_native_srca_record record{TT_NATIVE_SRCA_MAGIC, TT_NATIVE_SRCA_VERSION, sizeof(tt_native_srca_record),
+            role, TT_NATIVE_ARCH_BLACKHOLE, entry, exit, {7}};
+        kernel.niu_metadata(std::as_bytes(std::span(&record, 1)), 0, TT_NATIVE_SRCA_SECTION);
+        return KernelElfImage::from_bytes(kernel.bytes, firmware);
+    };
+    for (uint8_t mask : {uint8_t(TT_NATIVE_PACK_FRESH), uint8_t(TT_NATIVE_SRCA_ALIGNED),
+                         uint8_t(TT_NATIVE_PACK_FRESH | TT_NATIVE_SRCA_ALIGNED)}) {
+        std::vector<KernelElfImage> roles;
+        for (uint8_t role = 0; role != TT_NATIVE_ROLE_COUNT; ++role) roles.push_back(make(role, mask, mask));
+        EXPECT_EQ(KernelElfImage::worker_state_requirements(roles), mask);
+        const auto foreign = mask == TT_NATIVE_PACK_FRESH ? TT_NATIVE_SRCA_ALIGNED : TT_NATIVE_PACK_FRESH;
+        roles.back() = make(TT_NATIVE_ROLE_TRISC2, foreign, foreign);
+        EXPECT_THROW(KernelElfImage::worker_state_requirements(roles), std::exception);
+        EXPECT_THROW(make(TT_NATIVE_ROLE_BRISC, mask, foreign), std::exception);
+    }
+    EXPECT_THROW(make(TT_NATIVE_ROLE_BRISC, 0, 0), std::exception);
+    EXPECT_THROW(make(TT_NATIVE_ROLE_BRISC, 8, 8), std::exception);
+}
+
 TEST(NativeElf, RejectsMalformedDeclaredAlgorithmNocContract) {
     FirmwareInput input;
     const auto firmware = FirmwareBundle::from_images(input.spans());
@@ -439,6 +565,61 @@ TEST(NativeElf, AlgorithmNocContractRetainsOriginalRoleBytesWithoutGrantingBoot)
         EXPECT_FALSE(image.firmware().niu_handoff());
     }
     EXPECT_FALSE(MetalContext::instance_exists());
+}
+
+TEST(NativeElf, WormholeIssuerLocalTrafficRetainsOnlyRelativeL1Windows) {
+    FirmwareInput input;
+    for (auto& image : input.images) {
+        image.put(NativeElf::note_offset + 8, uint8_t{TT_NATIVE_ARCH_WORMHOLE});
+    }
+    const auto firmware = FirmwareBundle::from_images(input.spans());
+    const std::array windows{NocWindowWire{1, 1, 0, 256, 16, 2, 1, 0}};
+    const auto local_metadata = [&](std::span<const NocWindowWire> relative_windows,
+                                    std::span<const NocEndpointBytes> endpoints = {}) {
+        auto metadata = noc_window_metadata(relative_windows, endpoints);
+        metadata[8] = std::byte{TT_NATIVE_ROLE_TRISC2};
+        metadata[9] = std::byte{2}; // Wormhole
+        metadata[12] = std::byte{2}; // Issuer-local traffic
+        metadata[26] = std::byte{0}; // No tracked NoC payload qualification
+        return metadata;
+    };
+    const auto receive = [&](std::span<const std::byte> metadata) {
+        NativeElf kernel(TT_NATIVE_IMAGE_KERNEL, TT_NATIVE_ROLE_TRISC2);
+        kernel.put(NativeElf::note_offset + 8, uint8_t{TT_NATIVE_ARCH_WORMHOLE});
+        kernel.niu_metadata(metadata, 0, TT_NATIVE_NOC_SECTION);
+        return KernelElfImage::from_bytes(kernel.bytes, firmware);
+    };
+    const auto metadata = local_metadata(windows);
+    std::optional<KernelElfImage> image;
+    ASSERT_NO_THROW(image.emplace(receive(metadata)));
+    ASSERT_TRUE(image->noc_contract());
+    EXPECT_EQ(image->noc_contract()->traffic_contract, 2u);
+    EXPECT_EQ(image->noc_contract()->payload_contract, TT_NATIVE_NOC_PAYLOAD_UNCLASSIFIED);
+    EXPECT_TRUE(image->noc_endpoints().empty());
+    expect_noc_windows(*image, windows);
+    EXPECT_FALSE(image->firmware().niu_handoff());
+
+    for (const auto& [offset, value] : std::array<std::pair<size_t, std::byte>, 5>{{
+            {9, std::byte{1}},  // Foreign architecture
+            {12, std::byte{1}}, // Blackhole tracked traffic
+            {26, std::byte{1}}, // Tracked payload qualification
+            {28, std::byte{2}}, // Incorrect window count
+            {54, std::byte{1}}, // NoC selector mask
+        }}) {
+        SCOPED_TRACE(offset);
+        auto invalid = metadata;
+        invalid[offset] = value;
+        EXPECT_THROW(receive(invalid), std::invalid_argument);
+    }
+    auto absolute = metadata;
+    absolute[18] = std::byte{1}; // Absolute window [0x10000, 0x10100)
+    absolute[21] = std::byte{1};
+    absolute[22] = std::byte{1};
+    EXPECT_THROW(receive(absolute), std::invalid_argument);
+    const std::array remote{NocWindowWire{1, 1, 0, 256, 16, 2, 2, 1}};
+    EXPECT_THROW(receive(local_metadata(remote)), std::invalid_argument);
+    const std::array<NocEndpointBytes, 1> endpoints{{{0, 1, 1, 0}}};
+    EXPECT_THROW(receive(local_metadata(windows, endpoints)), std::invalid_argument);
 }
 
 TEST(NativeElf, AlgorithmNocContractRejectsWrongRoleVersionAndLoadedDeclarations) {
@@ -963,7 +1144,7 @@ TEST(NativeElf, RetainsNiuHandoffDeclarationFromAllFiveOriginalImages) {
     }
     ASSERT_TRUE(firmware.niu_handoff());
     EXPECT_EQ(firmware.niu_handoff()->role, TT_NATIVE_ROLE_BRISC);
-    EXPECT_EQ(firmware.niu_handoff()->l1_base, 0xb040u);
+    EXPECT_EQ(firmware.niu_handoff()->l1_base, 0xb0c0u);
     EXPECT_EQ(firmware.niu_handoff()->dynamic_counter_base, 0x9520u);
     EXPECT_FALSE(MetalContext::instance_exists());
 }
@@ -971,6 +1152,47 @@ TEST(NativeElf, RetainsNiuHandoffDeclarationFromAllFiveOriginalImages) {
 TEST(NativeElf, AbsentNiuHandoffDeclarationDoesNotCreateACapability) {
     FirmwareInput input;
     EXPECT_FALSE(FirmwareBundle::from_images(input.spans()).niu_handoff());
+}
+
+TEST(NativeElf, WormholeBootStateSurvivesInitRelocationsAndKernelConfig) {
+    const Hal hal(tt::ARCH::WORMHOLE_B0, false, false, 0, false);
+    constexpr auto worker = HalProgrammableCoreType::TENSIX;
+    constexpr auto boot = HalL1MemAddrType::TENSIX_BOOT_STATE;
+    const auto address = hal.get_dev_addr(worker, boot);
+    ASSERT_EQ(hal.get_dev_size(worker, boot), sizeof(tt_tensix_boot_state_region));
+    EXPECT_EQ(address % alignof(tt_tensix_boot_state_region), 0u);
+    // The five firmware images retain the local staging addresses used by their CRT.
+    constexpr std::array<uint32_t, 5> local_init{0x98a0, 0xa8a0, 0xb8a0, 0xc0a0, 0xc8a0};
+    const auto index = hal.get_programmable_core_type_index(worker);
+    for (unsigned role = 0; role < local_init.size(); ++role) {
+        const auto& config = hal.get_jit_build_config(index, role < 2 ? 0 : 1, role < 2 ? role : role - 2);
+        EXPECT_EQ(config.local_init_addr, local_init[role]);
+        const auto bytes = role < 2 ? 4096u : 2048u;
+        EXPECT_LT(hal.relocate_dev_addr(0xffb00000u + bytes - 1, config.local_init_addr), address);
+    }
+    // Relocate the *last* address of the 16 KiB Wormhole instruction RAM.
+    EXPECT_LT(hal.relocate_dev_addr(0xffc03fffu), address);
+    for (auto table : {HalL1MemAddrType::BANK_TO_NOC_SCRATCH, HalL1MemAddrType::LOGICAL_TO_VIRTUAL_SCRATCH}) {
+        EXPECT_LE(hal.get_dev_addr(worker, table) + hal.get_dev_size(worker, table), address);
+    }
+    EXPECT_LE(address + sizeof(tt_tensix_boot_state_region), hal.get_dev_addr(worker, HalL1MemAddrType::KERNEL_CONFIG));
+    EXPECT_LE(hal.get_dev_addr(worker, HalL1MemAddrType::KERNEL_CONFIG) + 69 * 1024,
+              hal.get_dev_addr(worker, HalL1MemAddrType::DEFAULT_UNRESERVED));
+    EXPECT_EQ(hal.get_dev_size(HalProgrammableCoreType::ACTIVE_ETH, boot), 0u);
+    EXPECT_EQ(hal.get_dev_size(HalProgrammableCoreType::IDLE_ETH, boot), 0u);
+    const auto handoff = hal.get_dev_addr(worker, HalL1MemAddrType::NIU_HANDOFF);
+    EXPECT_LE(address + sizeof(tt_tensix_boot_state_region), handoff);
+    EXPECT_EQ(handoff % TT_NIU_HANDOFF_ALIGNMENT, 0u);
+    EXPECT_EQ(hal.get_dev_size(worker, HalL1MemAddrType::NIU_HANDOFF), sizeof(tt_niu_handoff_region));
+    EXPECT_LE(handoff + sizeof(tt_niu_handoff_region), hal.get_dev_addr(worker, HalL1MemAddrType::KERNEL_CONFIG));
+    const auto counters = hal.get_dev_addr(worker, HalL1MemAddrType::NOC_DYNAMIC_COUNTERS);
+    EXPECT_NE(counters, 0u);
+    EXPECT_EQ(hal.get_dev_size(worker, HalL1MemAddrType::NOC_DYNAMIC_COUNTERS), TT_NIU_HANDOFF_COUNTER_BYTES);
+    EXPECT_LE(counters + TT_NIU_HANDOFF_COUNTER_BYTES, local_init.front());
+    for (const auto eth : {HalProgrammableCoreType::ACTIVE_ETH, HalProgrammableCoreType::IDLE_ETH}) {
+        EXPECT_EQ(hal.get_dev_size(eth, HalL1MemAddrType::NIU_HANDOFF), 0u);
+        EXPECT_EQ(hal.get_dev_size(eth, HalL1MemAddrType::NOC_DYNAMIC_COUNTERS), 0u);
+    }
 }
 
 TEST(NativeElf, NiuHandoffUsesActualHalReservedLayout) {
@@ -1011,6 +1233,44 @@ TEST(NativeElf, NiuHandoffAdmissionRejectsForeignHalAndDeclaredAddresses) {
     EXPECT_NO_THROW(
         native_detail::NativeImageAccess::validate_niu_handoff(
             FirmwareBundle::from_images(ordinary.spans()), blackhole));
+}
+
+TEST(NativeElf, WormholeFirmwareDeclaresIssuerLocalTrafficOnItsActualHal) {
+    using native_detail::NativeImageAccess;
+    const Hal wormhole(tt::ARCH::WORMHOLE_B0, false, false, 0, false);
+    const Hal blackhole(tt::ARCH::BLACKHOLE, false, false, 0, false);
+    constexpr auto worker = HalProgrammableCoreType::TENSIX;
+    FirmwareInput input;
+    input.niu_metadata();
+    for (auto& image : input.images) {
+        image.put(NativeElf::note_offset + offsetof(tt_native_image_record, architecture),
+                  uint8_t{TT_NATIVE_ARCH_WORMHOLE});
+        image.put(0x400 + offsetof(tt_niu_handoff_record, architecture), uint8_t{TT_NATIVE_ARCH_WORMHOLE});
+        image.put(0x400 + offsetof(tt_niu_handoff_record, traffic_contract), TT_NATIVE_TRAFFIC_ISSUER_LOCAL_V1);
+        image.put(0x400 + offsetof(tt_niu_handoff_record, l1_base),
+                  uint32_t(wormhole.get_dev_addr(worker, HalL1MemAddrType::NIU_HANDOFF)));
+        image.put(0x400 + offsetof(tt_niu_handoff_record, dynamic_counter_base),
+                  uint32_t(wormhole.get_dev_addr(worker, HalL1MemAddrType::NOC_DYNAMIC_COUNTERS)));
+    }
+    const auto firmware = FirmwareBundle::from_images(input.spans());
+    ASSERT_TRUE(firmware.niu_handoff());
+    EXPECT_EQ(firmware.niu_handoff()->traffic_contract, TT_NATIVE_TRAFFIC_ISSUER_LOCAL_V1);
+    EXPECT_NO_THROW(NativeImageAccess::validate_niu_handoff(firmware, wormhole));
+    EXPECT_THROW(NativeImageAccess::validate_niu_handoff(firmware, blackhole), std::invalid_argument);
+    auto wrong_contract = input;
+    for (auto& image : wrong_contract.images) {
+        image.put(0x400 + offsetof(tt_niu_handoff_record, traffic_contract),
+                  uint32_t{TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1});
+    }
+    EXPECT_THROW(FirmwareBundle::from_images(wrong_contract.spans()), std::invalid_argument);
+    for (const auto offset :
+         {offsetof(tt_niu_handoff_record, l1_base), offsetof(tt_niu_handoff_record, dynamic_counter_base)}) {
+        SCOPED_TRACE(offset);
+        auto wrong_address = input;
+        for (auto& image : wrong_address.images) image.put(0x400 + offset, uint32_t{0xc0000});
+        EXPECT_THROW(NativeImageAccess::validate_niu_handoff(FirmwareBundle::from_images(wrong_address.spans()),
+                                                             wormhole), std::invalid_argument);
+    }
 }
 
 TEST(NativeElf, RejectsPartialOrDisagreeingNiuHandoffDeclaration) {
@@ -1062,6 +1322,7 @@ TEST(NativeElf, RejectsUnsupportedNiuHandoffFieldsAndUnsafeAddressRanges) {
     reject(offsetof(tt_niu_handoff_record, receipt_offset), uint16_t{0});
     reject(offsetof(tt_niu_handoff_record, receipt_bytes), uint16_t{512});
     reject(offsetof(tt_niu_handoff_record, traffic_contract), uint32_t{0});
+    reject(offsetof(tt_niu_handoff_record, traffic_contract), TT_NATIVE_TRAFFIC_ISSUER_LOCAL_V1);
 }
 
 TEST(NativeElf, RejectsNiuHandoffDuplicateTypeAndLoadedPayloadOverlap) {
@@ -1259,7 +1520,8 @@ protected:
     }
 
     KernelElfImage image(
-        uint8_t architecture, uint8_t role, uint8_t loading, uint8_t stream_owner = TT_NATIVE_WORKER_STREAM_SDK) {
+        uint8_t architecture, uint8_t role, uint8_t loading, uint8_t stream_owner = TT_NATIVE_WORKER_STREAM_SDK,
+        uint8_t requirements = 0) {
         FirmwareInput input;
         for (auto& entry : input.images) {
             entry.put(NativeElf::note_offset + 8, architecture);
@@ -1269,6 +1531,12 @@ protected:
         kernel.put(NativeElf::note_offset + 8, architecture);
         kernel.put(NativeElf::note_offset + 9, loading);
         kernel.put(NativeElf::note_offset + 14, stream_owner);
+        if (requirements) {
+            const tt_native_srca_record record{
+                TT_NATIVE_SRCA_MAGIC, TT_NATIVE_SRCA_VERSION, sizeof(tt_native_srca_record), role, architecture,
+                requirements, requirements, {9}};
+            kernel.niu_metadata(std::as_bytes(std::span(&record, 1)), 0, TT_NATIVE_SRCA_SECTION);
+        }
         return KernelElfImage::from_bytes(kernel.bytes, firmware);
     }
 
@@ -1281,6 +1549,40 @@ protected:
 
     CoreRangeSet cores{CoreRange({0, 0}, {0, 0})};
 };
+
+TEST_F(NativeElfFactory, OrdinaryReservationRejectsCompleteStartupGroupBeforeDispatch) {
+    for (const auto architecture : {tt::ARCH::BLACKHOLE, tt::ARCH::WORMHOLE_B0}) {
+        SCOPED_TRACE(static_cast<int>(architecture));
+        with_environment(architecture, [&](Program& program, ContextId id) {
+            auto& context = MetalContext::instance(id);
+            context.initialize({}, 1, {}, 0, true);
+            const uint8_t wire = architecture == tt::ARCH::BLACKHOLE ? TT_NATIVE_ARCH_BLACKHOLE : TT_NATIVE_ARCH_WORMHOLE;
+            const auto role = [&](uint8_t processor, uint8_t loading) {
+                return image(wire, processor, loading, TT_NATIVE_WORKER_STREAM_PROGRAM,
+                             TT_NATIVE_PACK_FRESH | TT_NATIVE_FLAG_STACK_EMPTY);
+            };
+            ASSERT_NO_THROW(CreateKernelFromElf(program, cores, NativeDataMovementConfig{
+                role(TT_NATIVE_ROLE_BRISC, TT_NATIVE_LOADING_CONTIGUOUS_XIP)}));
+            ASSERT_NO_THROW(CreateKernelFromElf(program, cores, NativeDataMovementConfig{
+                role(TT_NATIVE_ROLE_NCRISC, architecture == tt::ARCH::BLACKHOLE
+                    ? TT_NATIVE_LOADING_CONTIGUOUS_XIP : TT_NATIVE_LOADING_CONTIGUOUS), NOC::NOC_1}));
+            ASSERT_NO_THROW(CreateKernelFromElf(program, cores, NativeComputeConfig{
+                role(TT_NATIVE_ROLE_TRISC0, TT_NATIVE_LOADING_CONTIGUOUS_XIP),
+                role(TT_NATIVE_ROLE_TRISC1, TT_NATIVE_LOADING_CONTIGUOUS_XIP),
+                role(TT_NATIVE_ROLE_TRISC2, TT_NATIVE_LOADING_CONTIGUOUS_XIP)}));
+            tt::tt_metal::Device unbooted(&context.get_env(), &context, 0, 1, 0, 0, {}, true);
+            const std::array<IDevice*, 1> devices{&unbooted};
+            try {
+                (void)detail::ProgramExecution::reserve(program, devices);
+                FAIL() << "An ordinary submission admitted a startup group without physical worker state";
+            } catch (const std::runtime_error& error) {
+                EXPECT_NE(std::string_view(error.what()).find("managed physical Worker handoff"), std::string_view::npos)
+                    << error.what();
+            }
+            EXPECT_FALSE(unbooted.is_initialized());
+        });
+    }
+}
 
 TEST_F(NativeElfFactory, CreatesWormholeRoleGroupsWithoutPublishingBoot) {
     with_environment(tt::ARCH::WORMHOLE_B0, [&](Program& program, ContextId) {

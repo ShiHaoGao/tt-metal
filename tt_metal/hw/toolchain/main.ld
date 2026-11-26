@@ -153,6 +153,10 @@ SECTIONS
   {
     KEEP(*(.tt_native_image))
   } :NONE
+  .tt_niu_handoff 0x6c00000 (INFO) :
+  {
+    KEEP(*(.tt_niu_handoff))
+  } :NONE
 #endif
   /* Algorithm qualification comes from the verified algorithm object. Keep
      it host-only even when LLVM represents the input constant as ALLOC. */
@@ -160,6 +164,10 @@ SECTIONS
   .tt_native_noc 0x6a00000 (INFO) :
   {
     KEEP(*(.tt_native_noc))
+  } :NONE
+  .tt_native_srca 0x6b00000 (INFO) :
+  {
+    KEEP(*(.tt_native_srca))
   } :NONE
 #endif
   /* DEVICE_PRINT string table – file-only section, VMA = 0x6400000 */

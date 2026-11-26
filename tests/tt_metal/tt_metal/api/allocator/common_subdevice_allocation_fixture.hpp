@@ -101,8 +101,8 @@ protected:
         // inherited slow-dispatch setting or turn discovery failure into RED.
         ASSERT_EQ(std::getenv("TT_METAL_SLOW_DISPATCH_MODE"), nullptr);
         const auto descriptor = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, chips);
-        ASSERT_TRUE(descriptor.has_value());
-        env = std::make_unique<MetalEnv>(MetalEnvDescriptor(*descriptor));
+        ASSERT_FALSE(descriptor.empty());
+        env = std::make_unique<MetalEnv>(MetalEnvDescriptor{.mock_cluster_desc_path = descriptor});
         mesh = env->create_mesh_device(distributed::MeshDeviceConfig(env->get_system_mesh().shape()));
         ASSERT_EQ(mesh->num_devices(), chips);
         for (const auto& coordinate : distributed::MeshCoordinateRange(mesh->shape())) {

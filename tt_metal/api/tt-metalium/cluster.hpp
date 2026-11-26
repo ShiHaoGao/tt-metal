@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <tt-metalium/core_coord.hpp>
 #include <cstdint>
 #include <string>
 
@@ -14,6 +15,12 @@ namespace tt::tt_metal {
 enum class PhysicalChipDiscovery : std::uint8_t {
     AllConnected = 0,
     MmioOnly = 1,
+};
+
+// An explicit reset of the local Tensix tiles, with an observed marker on the selected worker.
+struct TensixColdStart {
+    std::string pci_bdf;
+    CoreCoord logical_worker;
 };
 
 /**

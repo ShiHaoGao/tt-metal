@@ -44,6 +44,7 @@ struct FabricConfigDescriptor {
 // upstream aggregate/public-mock ABI. Only its descriptor performs mutations.
 class MetalEnvExecutionOptions {
     friend struct MetalEnvDescriptor;
+    std::optional<TensixColdStart> tensix_cold_start_;
     PhysicalChipDiscovery physical_chip_discovery_ = PhysicalChipDiscovery::AllConnected;
     std::optional<DeviceProfilerMode> device_profiler_mode_;
     std::shared_ptr<const experimental::PublishedDeployment> published_deployment_;
@@ -74,6 +75,16 @@ struct MetalEnvDescriptor {
             throw std::invalid_argument("MMIO-only chip discovery requires physical silicon");
         execution_options.physical_chip_discovery_ = mode;
     }
+    void set_tensix_cold_start(TensixColdStart request) {
+        if (request.pci_bdf.empty())
+            throw std::invalid_argument("Exclusive execution requires a PCI function");
+        if (!execution_options.published_deployment_)
+            throw std::invalid_argument("Tensix cold start requires a published firmware deployment");
+        validate_cold_start_deployment(*execution_options.published_deployment_);
+        set_physical_chip_discovery(PhysicalChipDiscovery::MmioOnly);
+        execution_options.tensix_cold_start_ = std::move(request);
+    }
+    const std::optional<TensixColdStart>& tensix_cold_start() const { return execution_options.tensix_cold_start_; }
     void validate_fabric_configuration(const FabricConfigDescriptor& fabric) const {
         validate();
         if (physical_chip_discovery() == PhysicalChipDiscovery::MmioOnly &&
@@ -93,12 +104,27 @@ struct MetalEnvDescriptor {
         return execution_options.published_deployment_;
     }
     void set_published_deployment(experimental::PublishedDeployment deployment) {
+        if (execution_options.tensix_cold_start_)
+            validate_cold_start_deployment(deployment);
         const auto mode = deployment.configuration().profiler_mode();
         if (device_profiler_mode() && *device_profiler_mode() != mode)
             throw std::invalid_argument("published deployment differs from selected profiler mode");
         auto owned = std::make_shared<const experimental::PublishedDeployment>(std::move(deployment));
         execution_options.device_profiler_mode_ = mode;
         execution_options.published_deployment_ = std::move(owned);
+    }
+
+private:
+    static void validate_cold_start_deployment(const experimental::PublishedDeployment& deployment) {
+        const auto arch = deployment.configuration().device().arch;
+        const auto handoff = deployment.tensix_firmware().niu_handoff();
+        const bool valid =
+            handoff &&
+            ((arch == tt::ARCH::BLACKHOLE && handoff->traffic_contract == TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1) ||
+             (arch == tt::ARCH::WORMHOLE_B0 && handoff->traffic_contract == TT_NATIVE_TRAFFIC_ISSUER_LOCAL_V1));
+        if (!valid)
+            throw std::invalid_argument(
+                "Tensix cold start requires published Blackhole or Wormhole firmware with a matching NIU handoff");
     }
 
 };

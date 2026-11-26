@@ -49,7 +49,9 @@
 #include <tt_stl/span.hpp>
 
 namespace tt::tt_fabric {
-std::unique_ptr<tt::tt_metal::Program> create_and_compile_tt_fabric_program(tt::tt_metal::IDevice* device);
+class FabricContext;
+std::unique_ptr<tt::tt_metal::Program> create_and_compile_tt_fabric_program(
+    FabricContext& fabric_context, CoreType dispatch_core_type, tt::tt_metal::IDevice* device);
 }
 
 namespace tt::tt_metal {
@@ -708,7 +710,7 @@ private:
     friend class distributed::RealtimeProfilerManager;
     friend class ::tt::tt_metal::DispatchTopology;
     friend std::unique_ptr<Program> tt::tt_fabric::create_and_compile_tt_fabric_program(
-        ::tt::tt_metal::IDevice* device);
+        tt::tt_fabric::FabricContext& fabric_context, CoreType dispatch_core_type, ::tt::tt_metal::IDevice* device);
     enum class InternalWorkerStreamStateOwner { Dispatch, Fabric, RealtimeProfiler };
     void bind_internal_worker_stream_state_client(
         MetalContext& context, ChipId device_id, InternalWorkerStreamStateOwner owner);

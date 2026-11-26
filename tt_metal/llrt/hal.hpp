@@ -109,6 +109,24 @@ enum class NoCTopologyType : uint8_t { MESH = 0, TORUS = 1 };
 // Compile-time maximum for processor types count for any arch.  Useful for creating bitsets.
 static constexpr int MAX_PROCESSOR_TYPES_COUNT = 24;
 
+// Exact processor image limits from the architecture's linker/memory-map ABI.
+struct HalImageRegion { DeviceAddr base; uint32_t size; };
+enum class HalKernelTextLimit : uint8_t { FromFirmwareBase, AfterFirmware };
+struct HalProcessorImageRegions {
+    HalImageRegion firmware_text;
+    HalImageRegion local_data; // Static data/BSS capacity, excludes reserved stack.
+    HalImageRegion local_initialization; // Host staging of initialized firmware data only.
+    uint32_t kernel_text_size;
+    HalKernelTextLimit kernel_text_limit;
+    uint32_t firmware_kernel_pad;
+};
+// Derived from the selected processor ABI, validated firmware boundaries and
+// explicit build options. This value is not a second archived configuration.
+struct HalProcessorKernelRegions {
+    HalImageRegion text;
+    HalImageRegion data;
+};
+
 // Note: nsidwell will be removing need for fw_base_addr and local_init_addr
 // fw_launch_addr is programmed with fw_launch_addr_value on the master risc
 // of a given programmable core to start FW.
@@ -675,6 +693,11 @@ public:
 
     uint32_t get_processor_class_num_fw_binaries(
         uint32_t programmable_core_type_index, uint32_t processor_class_idx) const;
+
+    std::optional<HalProcessorImageRegions> get_processor_image_regions(HalProcessorIdentifier) const;
+    std::optional<HalProcessorKernelRegions> get_processor_kernel_regions(
+        HalProcessorIdentifier, uint64_t firmware_text_end,
+        uint64_t firmware_data_end, bool erisc_iram) const;
 
     uint64_t relocate_dev_addr(uint64_t addr, uint64_t local_init_addr = 0, bool has_shared_local_mem = false) const {
         return relocate_func_(addr, local_init_addr, has_shared_local_mem);

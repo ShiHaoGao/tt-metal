@@ -104,9 +104,13 @@ inline tt::ARCH get_platform_architecture(const tt::llrt::RunTimeOptions& rtopti
         return arch;
     }
     if (rtoptions.get_target_device() == tt::TargetDevice::Simulator) {
+#if defined(TT_UMD_BUILD_SIMULATION)
         auto soc_desc =
             umd::SimulationChip::get_soc_descriptor_path_from_simulator_path(rtoptions.get_simulator_path());
         arch = umd::SocDescriptor::get_arch_from_soc_descriptor_path(soc_desc);
+#else
+        TT_THROW("Simulator mode requires UMD built with TT_UMD_BUILD_SIMULATION=ON");
+#endif
     } else {
         arch = get_physical_architecture();
     }

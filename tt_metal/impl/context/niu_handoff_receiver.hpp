@@ -14,11 +14,12 @@
 #include <tt-metalium/core_coord.hpp>
 #include <tt-metalium/device_types.hpp>
 
+#include "hostdev/native_kernel_contract.h"
 #include "hostdev/niu_handoff_contract.h"
 #include "hostdev/niu_item_witness_contract.h"
 
-namespace tt { class Cluster; }
-namespace tt::tt_metal { class Hal; }
+namespace tt { class Cluster; class WorkerResetOrigin; }
+namespace tt::tt_metal { class Hal; class NiuAdmission; }
 
 namespace tt::tt_metal::detail {
 
@@ -158,8 +159,13 @@ public:
     // Projects the initial single-GO journal only. BootReady bytes do not grant
     // bootstrap or clean state; ProgramExecution owns the live owner checks.
     static std::optional<NiuHandoffExpectedExecution> initial_execution(
-        const NiuHandoffObservation&, uint64_t boot_cookie, uint64_t invocation_id, bool has_source);
+        const NiuHandoffObservation&, uint64_t boot_cookie, uint64_t invocation_id, bool has_payload,
+        uint32_t traffic_contract = TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1);
     static NiuHandoffReadResult read(const Read& read);
+    // Same physical-worker addressing as the NIU mailbox; the bytes come
+    // from the independent Tensix boot region written by BRISC and TRISCs.
+    static bool completed_tensix_reset(const Cluster&, const Hal&, ChipId, CoreCoord, uint64_t boot_generation);
+    static bool completed_tensix_reset(const Read&, uint64_t boot_generation);
     // physical_worker is in the original chip's NOC0 coordinates. The caller
     // keeps Cluster/Hal alive and performs IO outside the admission lock;
     // its owner layer must revalidate boot and execution state afterward.
@@ -200,16 +206,34 @@ public:
 // Direct instances cannot mint a boot, lease, Source-bank or visibility proof.
 class NiuHandoffJournal final {
 public:
+    NiuHandoffJournal() = default;
     using SelectorMasks = std::array<uint16_t, TT_NIU_HANDOFF_NOC_COUNT>;
+    bool initial() const { return state_ == State::Initial; }
+    void invalidate_worker_state() noexcept { retained_worker_states_ = 0; }
+    // A value, including zero, requires a valid predecessor for this invocation.
+    std::optional<uint8_t> missing_worker_states(
+        const NiuHandoffObservation&, uint64_t boot_cookie, uint64_t invocation_id, uint8_t required,
+        uint32_t traffic_contract = TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1) const;
     std::optional<NiuHandoffExpectedExecution> prepare_request(
-        const NiuHandoffObservation&, uint64_t boot_cookie, uint64_t invocation_id, bool has_source);
+        const NiuHandoffObservation&, uint64_t boot_cookie, uint64_t invocation_id, bool has_payload,
+        uint8_t required_worker_states = 0, uint32_t traffic_contract = TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1);
     bool matches_request(const NiuHandoffExpectedExecution&) const;
     bool record_clean(const NiuHandoffObservation&, const NiuHandoffExpectedExecution&, const SelectorMasks&);
     void quarantine() noexcept;
 
 private:
+    friend class ::tt::tt_metal::NiuAdmission;
+    explicit NiuHandoffJournal(const ::tt::WorkerResetOrigin&) :
+        retained_worker_states_(TT_NATIVE_WORKER_STATES | TT_NATIVE_FLAG_STACK_EMPTY) {}
+    std::optional<NiuHandoffExpectedExecution> next_request(
+        const NiuHandoffObservation&, uint64_t boot_cookie, uint64_t invocation_id, bool has_payload,
+        uint32_t traffic_contract) const;
     enum class State { Initial, Prepared, Clean, Quarantined };
     State state_ = State::Initial;
+    // Boot qualification is read independently before a selected program is admitted.
+    // Normal retirement carries forward only the states the actual payload preserves.
+    uint8_t pending_worker_states_ = 0;
+    uint8_t retained_worker_states_ = TT_NATIVE_WORKER_STATES;
     std::optional<NiuHandoffExpectedExecution> expected_;
     std::optional<NiuHandoffObservation> predecessor_;
 };
