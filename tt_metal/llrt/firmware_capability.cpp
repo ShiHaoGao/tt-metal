@@ -68,6 +68,11 @@ void compare_requested_and_actual_capabilities(
             break;
         }
         case tt::ARCH::WORMHOLE_B0:
+            // Two-ERISC mode is a Blackhole-only capability; Wormhole ethernet
+            // cores have a single ERISC and offline/published Wormhole
+            // configurations always resolve enable_2_erisc_mode=false.
+            resolved.enable_2_erisc_mode = false;
+            break;
         case tt::ARCH::QUASAR: break;
         case tt::ARCH::Invalid:
         default: TT_THROW("Unsupported arch {} for firmware capability check", arch);

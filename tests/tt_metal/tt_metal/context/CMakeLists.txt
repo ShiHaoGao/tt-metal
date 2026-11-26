@@ -34,7 +34,7 @@ set_target_properties(unit_tests_worker_stream_state PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/test/tt_metal)
 gtest_discover_tests(unit_tests_worker_stream_state
     TEST_PREFIX "unit_tests_worker_stream_state."
-    PROPERTIES ENVIRONMENT "TT_METAL_RUNTIME_ROOT=${PROJECT_SOURCE_DIR}"
+    PROPERTIES ENVIRONMENT "TT_METAL_RUNTIME_ROOT=${PROJECT_BINARY_DIR}/.."
     DISCOVERY_TIMEOUT 60)
 
 # Smoke tests
