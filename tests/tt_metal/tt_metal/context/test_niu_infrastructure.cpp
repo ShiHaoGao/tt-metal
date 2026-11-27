@@ -3003,7 +3003,17 @@ public:
     ~MeshReleaseShmObservation() { munmap(region, sizeof(DeviceMemoryRegion)); }
     MeshReleaseShmObservation(const MeshReleaseShmObservation&) = delete;
     MeshReleaseShmObservation& operator=(const MeshReleaseShmObservation&) = delete;
-    uint64_t l1_allocated() const { return region->total_l1_allocated.load(std::memory_order_relaxed); }
+    uint64_t l1_allocated() const {
+        // Other mock clusters use the same ASIC's SHM region. This allocation
+        // and its asynchronous release both belong to the observing process.
+        const auto pid = getpid();
+        for (const auto& process : region->processes) {
+            if (process.pid.load(std::memory_order_relaxed) == pid) {
+                return process.l1_allocated.load(std::memory_order_relaxed);
+            }
+        }
+        throw std::runtime_error("Mesh release observation requires SHM tracking for the allocating process");
+    }
 
 private:
     DeviceMemoryRegion* region = nullptr;
