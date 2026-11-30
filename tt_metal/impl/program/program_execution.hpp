@@ -244,6 +244,7 @@ public:
     };
     class PayloadBindings final {
     public:
+        struct Storage;
         PayloadBindings(PayloadBindings&&) noexcept;
         PayloadBindings& operator=(PayloadBindings&&) noexcept;
         ~PayloadBindings();
@@ -251,7 +252,6 @@ public:
         PayloadBindings& operator=(const PayloadBindings&) = delete;
 
     private:
-        struct Storage;
         friend class ProgramExecution;
         explicit PayloadBindings(std::unique_ptr<Storage> storage);
         std::unique_ptr<Storage> storage_;
@@ -510,7 +510,12 @@ public:
         std::span<distributed::MeshWorkload* const> workloads,
         NativePayloadProjection&& projection,
         NativePayloadInspectionBatch&& inspections);
+private:
+    struct ManagedFootprint;
+public:
     class DispatchFootprint final {
+    public:
+        ~DispatchFootprint();
     private:
         friend class ProgramExecution;
         DispatchFootprint() = default;
@@ -519,6 +524,7 @@ public:
         std::map<ChipId, uint64_t> epochs;
         NiuAdmission::Boots boots;
         std::vector<SubDeviceId> subdevices;
+        std::shared_ptr<const ManagedFootprint> managed_footprint;
     };
     static std::shared_ptr<ProgramExecution> reserve(Program& program, std::span<IDevice* const> devices);
     static std::shared_ptr<ProgramExecution> reserve_dispatch(
@@ -583,6 +589,17 @@ private:
         std::vector<SubDeviceId> subdevices;
         GroupState state = GroupState::Reserved;
     };
+    struct ManagedFootprint {
+        std::vector<Member> members;
+        std::vector<Group> groups;
+        Endpoints managed_endpoints;
+        std::vector<std::shared_ptr<ProgramImpl>> retained_programs;
+        std::vector<std::shared_ptr<distributed::MeshWorkloadImpl>> retained_workloads;
+        std::weak_ptr<distributed::MeshDevice> mesh_owner;
+        std::optional<SubDeviceManagerId> subdevice_manager;
+        std::shared_ptr<const PayloadBindings::Storage> payload_bindings;
+        std::shared_ptr<const NativePayloadProjection::Storage> native_payload;
+    };
     struct HandoffSnapshot {
         NiuAdmission::Token token;
         NiuAdmission::Boots boots;
@@ -635,6 +652,14 @@ private:
         const Cores& cores) const;
     void validate_group_locked(GroupKey group) const;
     GroupKey group_key(distributed::MeshWorkload& workload) const;
+    bool is_replay_managed() const noexcept { return replay_managed; }
+    GroupKey replay_group_key() const noexcept { return GroupKey{0}; }
+    bool has_dynamic_managed_leases() const noexcept {
+        return (managed && managed->has_leased_selectors()) || !item_witnesses.empty();
+    }
+    bool retire_selectors_impl();
+    ManagedInvocation::NativeResourceRetirementStatus retire_native_resources_impl();
+    void retire_replay_managed();
     LeafKey leaf_key(Program& program, ChipId chip) const;
     void validate_leaf_overlap_locked(LeafKey leaf) const;
     void abandon_managed(bool preparation_owner_only = false) noexcept;
@@ -722,15 +747,22 @@ private:
     std::vector<Group> groups;
     std::vector<std::shared_ptr<ProgramImpl>> retained_programs;
     std::vector<std::shared_ptr<distributed::MeshWorkloadImpl>> retained_workloads;
-    std::unique_ptr<PayloadBindings::Storage> payload_bindings;
-    std::unique_ptr<NativePayloadProjection::Storage> native_payload;
+    std::shared_ptr<const PayloadBindings::Storage> payload_bindings;
+    std::shared_ptr<const NativePayloadProjection::Storage> native_payload;
+    std::vector<std::shared_ptr<const PayloadBindings::Storage>> replay_payload_bindings;
+    std::vector<std::pair<
+        std::shared_ptr<const NativePayloadProjection::Storage>,
+        std::unique_ptr<NativePayloadInspectionBatch::Storage>>>
+        replay_native_payloads;
     std::vector<std::shared_ptr<Buffer>> retained_witness_backing;
     std::vector<std::shared_ptr<const ManagedInvocation::ItemWitnessStorage>> item_witnesses;
     std::set<ChipId> attached_chips;
     std::set<ChipId> retirement_chips;
-    ProgramPreparation preparation;
+    mutable ProgramPreparation preparation;
     bool resources_retired = false;
     bool native_retirement_pending = false;
+    mutable bool captured_for_trace = false;
+    bool replay_managed = false;
     std::map<LeafKey, Leaf> leaves;
     std::weak_ptr<distributed::MeshDevice> mesh_owner;
     std::optional<SubDeviceManagerId> subdevice_manager;

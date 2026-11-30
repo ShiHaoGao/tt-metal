@@ -182,6 +182,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/mxfp8.hpp
     api/tt-metalium/mxint.hpp
     api/tt-metalium/workload_descriptor.hpp
+    api/tt-metalium/pre_go_zero_spec.hpp
     api/tt-metalium/profiler_optional_metadata.hpp
     api/tt-metalium/profiler_raw_capture.hpp
     api/tt-metalium/profiler_raw_data.hpp

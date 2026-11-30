@@ -338,6 +338,9 @@ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
                 it->second = static_cast<uint32_t>(i);
             }
         }
+        if (!node.program->pre_go_zero_spec().empty() && !subdevice_launch_window.empty()) {
+            nonbinary_sync_idx = merge_syncs(nonbinary_sync_idx, static_cast<uint32_t>(subdevice_launch_window.back()));
+        }
 
         node.dispatch_metadata.send_binary = !all_binaries_cached;
         extra_data_[i].finished_sync_count = expected_workers_completed + node.num_workers;

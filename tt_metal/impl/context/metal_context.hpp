@@ -45,6 +45,7 @@ class Data;
 class ContextDescriptor;
 class DataCollector;
 class DeviceManager;
+class IDevice;
 class NiuAdmission;
 class RiscFirmwareInitializer;
 namespace experimental::native_detail { class LoadedFirmware; }
@@ -58,6 +59,18 @@ class DispatchMemMap;
 class NOCDebugState;
 namespace detail { class ProgramImpl; }
 namespace distributed { class MeshDeviceImpl; }
+
+struct RetainedWorkerStreamStateTraceBinding {
+    struct DeviceBinding {
+        ChipId chip_id = 0;
+        const IDevice* device = nullptr;
+        bool had_provider = false;
+        std::weak_ptr<const WorkerStreamStateProvider> provider;
+    };
+    ContextId context_id{DEFAULT_CONTEXT_ID};
+    std::weak_ptr<const WorkerStreamStateClient> client;
+    std::vector<DeviceBinding> devices;
+};
 
 // A class to manage one-time initialization and teardown (FW, dispatch, fabric, cluster) and access to related state.
 // Dispatch-independent state (Cluster) is initialized with the creation of MetalContext and accessible right after.
@@ -94,6 +107,11 @@ public:
     void validate_worker_stream_state_client(const std::shared_ptr<const WorkerStreamStateClient>& client) const;
     void validate_worker_stream_state_access() const;
     void validate_worker_stream_state_trace() const;
+    std::optional<RetainedWorkerStreamStateTraceBinding> retain_worker_stream_state_for_trace(
+        const std::vector<IDevice*>& devices) const;
+    void validate_retained_worker_stream_state_trace(
+        const std::optional<RetainedWorkerStreamStateTraceBinding>& binding,
+        const std::vector<IDevice*>& devices) const;
     // Caller holds WorkerStreamStateAdmission; inspect live slots without
     // constructing a default context or using its legacy fallback.
     static void validate_all_worker_stream_state_traces();

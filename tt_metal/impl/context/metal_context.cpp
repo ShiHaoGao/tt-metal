@@ -493,6 +493,96 @@ void MetalContext::validate_worker_stream_state_trace() const {
              "SDK trace capture and replay have no retained worker stream-state client/provider binding");
 }
 
+std::optional<RetainedWorkerStreamStateTraceBinding> MetalContext::retain_worker_stream_state_for_trace(
+    const std::vector<IDevice*>& devices) const {
+    auto state = worker_stream_state_client_state_.load(std::memory_order_acquire);
+    if (!state) {
+        return std::nullopt;
+    }
+    auto live = state->client.lock();
+    TT_FATAL(
+        live && WorkerStreamStateAccess::current_ == live.get(),
+        "SDK trace capture and replay under an exclusive worker stream-state context require active "
+        "WorkerStreamStateAccess for its client");
+    RetainedWorkerStreamStateTraceBinding binding;
+    binding.context_id = context_id_;
+    binding.client = live;
+    binding.devices.reserve(devices.size());
+    const bool require_provider = !get_cluster().is_mock_or_emulated();
+    for (IDevice* device : devices) {
+        TT_FATAL(
+            device != nullptr && device->is_initialized(),
+            "SDK trace capture under an exclusive worker stream-state context requires initialized local devices");
+        const ChipId chip_id = device->id();
+        TT_FATAL(
+            device_manager_ && device_manager_->is_device_active(chip_id) &&
+                device_manager_->get_active_device(chip_id) == device,
+            "SDK trace capture under an exclusive worker stream-state context requires live active local devices");
+        auto provider = worker_stream_state_provider(chip_id);
+        TT_FATAL(
+            !require_provider || provider != nullptr,
+            "SDK trace capture under an exclusive worker stream-state context requires a live firmware provider on "
+            "device {}",
+            chip_id);
+        binding.devices.push_back(RetainedWorkerStreamStateTraceBinding::DeviceBinding{
+            .chip_id = chip_id,
+            .device = device,
+            .had_provider = provider != nullptr,
+            .provider = provider,
+        });
+    }
+    return binding;
+}
+
+void MetalContext::validate_retained_worker_stream_state_trace(
+    const std::optional<RetainedWorkerStreamStateTraceBinding>& binding,
+    const std::vector<IDevice*>& devices) const {
+    auto state = worker_stream_state_client_state_.load(std::memory_order_acquire);
+    if (!state) {
+        TT_FATAL(!binding.has_value(), "Ordinary SDK context cannot use a worker stream-state trace binding");
+        return;
+    }
+    auto live = state->client.lock();
+    TT_FATAL(
+        live && WorkerStreamStateAccess::current_ == live.get(),
+        "SDK trace capture and replay under an exclusive worker stream-state context require active "
+        "WorkerStreamStateAccess for its client");
+    TT_FATAL(
+        binding.has_value() && binding->context_id == context_id_,
+        "SDK trace has no retained worker stream-state client/provider binding for this context");
+    TT_FATAL(
+        binding->client.lock() == live,
+        "SDK trace worker stream-state client expired or changed since capture");
+    TT_FATAL(
+        binding->devices.size() == devices.size(),
+        "SDK trace local device set changed since worker stream-state capture");
+    const bool require_provider = !get_cluster().is_mock_or_emulated();
+    for (size_t i = 0; i < devices.size(); ++i) {
+        IDevice* device = devices[i];
+        const auto& expected = binding->devices[i];
+        TT_FATAL(
+            device != nullptr && device == expected.device && device->is_initialized() &&
+                device->id() == expected.chip_id && device_manager_ &&
+                device_manager_->is_device_active(expected.chip_id) &&
+                device_manager_->get_active_device(expected.chip_id) == device,
+            "SDK trace local device {} closed or changed since worker stream-state capture",
+            expected.chip_id);
+        auto current_provider = worker_stream_state_provider(expected.chip_id);
+        if (expected.had_provider || require_provider) {
+            auto locked_provider = expected.provider.lock();
+            TT_FATAL(
+                locked_provider != nullptr && current_provider == locked_provider,
+                "SDK trace worker stream-state firmware provider on device {} expired or changed since capture",
+                expected.chip_id);
+        } else {
+            TT_FATAL(
+                current_provider == nullptr,
+                "SDK trace worker stream-state firmware provider state on device {} changed since capture",
+                expected.chip_id);
+        }
+    }
+}
+
 void MetalContext::validate_all_worker_stream_state_traces() {
     std::lock_guard lock(g_instance_mutex);
     for (const auto& slot : g_instances)

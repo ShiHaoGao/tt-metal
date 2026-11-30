@@ -3715,6 +3715,77 @@ tt::worker_stream_state::Owner Program::get_worker_stream_state_owner() const {
     return internal_->get_worker_stream_state_owner();
 }
 
+void Program::set_pre_go_zero_spec(PreGoZeroSpec spec) { internal_->set_pre_go_zero_spec(std::move(spec)); }
+
+const PreGoZeroSpec& Program::pre_go_zero_spec() const { return internal_->pre_go_zero_spec(); }
+
+void detail::ProgramImpl::set_pre_go_zero_spec(PreGoZeroSpec spec) {
+    for (const auto& region : spec.l1_regions) {
+        TT_FATAL(!region.cores.empty(), "PreGoL1ZeroRegion cores must not be empty");
+        TT_FATAL(region.size_bytes > 0, "PreGoL1ZeroRegion size_bytes must be > 0");
+        TT_FATAL(
+            region.l1_address % sizeof(uint32_t) == 0,
+            "PreGoL1ZeroRegion l1_address (0x{:x}) must be 4-byte aligned",
+            region.l1_address);
+        TT_FATAL(
+            region.size_bytes % sizeof(uint32_t) == 0,
+            "PreGoL1ZeroRegion size_bytes ({}) must be a multiple of 4 bytes",
+            region.size_bytes);
+        TT_FATAL(
+            static_cast<uint64_t>(region.l1_address) + region.size_bytes <= std::numeric_limits<uint32_t>::max(),
+            "PreGoL1ZeroRegion [0x{:x}, +{}) overflows 32-bit worker address space",
+            region.l1_address,
+            region.size_bytes);
+    }
+    for (const auto& counter : spec.stream_counters) {
+        TT_FATAL(!counter.cores.empty(), "PreGoStreamCounterZero cores must not be empty");
+        TT_FATAL(
+            counter.reg_address % sizeof(uint32_t) == 0,
+            "PreGoStreamCounterZero reg_address (0x{:x}) must be 4-byte aligned",
+            counter.reg_address);
+    }
+
+    if (!cached_program_command_sequences_.empty() || !trace_cached_program_command_sequences_.empty()) {
+        for (auto& kernels_by_id : kernels_) {
+            for (auto& [_, kernel] : kernels_by_id) {
+                if (!kernel) {
+                    continue;
+                }
+                auto& crta_data = kernel->common_runtime_args_data();
+                if (crta_data.size() > 0) {
+                    auto& crta_vec = kernel->common_runtime_args();
+                    TT_ASSERT(crta_vec.size() >= crta_data.size());
+                    uint32_t* backing = crta_vec.data() + (crta_vec.size() - crta_data.size());
+                    if (crta_data.data() != backing) {
+                        std::copy_n(crta_data.data(), crta_data.size(), backing);
+                        crta_data = RuntimeArgsData{backing, crta_data.size()};
+                    }
+                }
+                auto& rta_data_grid = kernel->runtime_args_data();
+                auto& rta_vec_grid = kernel->runtime_args();
+                for (size_t x = 0; x < rta_data_grid.size(); ++x) {
+                    for (size_t y = 0; y < rta_data_grid[x].size(); ++y) {
+                        auto& rta_data = rta_data_grid[x][y];
+                        if (rta_data.size() > 0) {
+                            auto& rta_vec = rta_vec_grid[x][y];
+                            TT_ASSERT(rta_vec.size() >= rta_data.size());
+                            uint32_t* backing = rta_vec.data() + (rta_vec.size() - rta_data.size());
+                            if (rta_data.data() != backing) {
+                                std::copy_n(rta_data.data(), rta_data.size(), backing);
+                                rta_data = RuntimeArgsData{backing, rta_data.size()};
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cached_program_command_sequences_.clear();
+        trace_cached_program_command_sequences_.clear();
+    }
+
+    pre_go_zero_spec_ = std::move(spec);
+}
+
 void detail::ProgramImpl::validate_worker_stream_state() const {
     using Owner = tt::worker_stream_state::Owner;
     TT_FATAL(worker_stream_state_owner_ == Owner::SdkCircularBuffers || worker_stream_state_owner_ == Owner::Program,

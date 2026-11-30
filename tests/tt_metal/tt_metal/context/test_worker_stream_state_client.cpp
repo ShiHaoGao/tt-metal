@@ -390,21 +390,164 @@ TEST_F(WorkerClientTest, OrdinarySdkProgramDoesNotRequireExclusiveClient) {
 TEST_F(WorkerClientTest, TraceCaptureRejectsBeforeSdkOrQueueMutation) {
     experimental::test_helpers::ScopedSlowDispatchOverride slow_dispatch;
     client = MetalContext::acquire_worker_stream_state_client(DeviceProfilerMode::Disabled);
-    WorkerStreamStateAccess access(client);
-    auto mesh = distributed::MeshDevice::create_unit_mesh(0);
+    std::shared_ptr<distributed::MeshDevice> mesh;
+    {
+        WorkerStreamStateAccess access(client);
+        mesh = distributed::MeshDevice::create_unit_mesh(0);
+    }
     auto& queue = mesh->mesh_command_queue();
     const distributed::MeshTraceId trace{123};
     const char* diagnostic = "SDK trace";
     expectWorkerClientRejection([&] { distributed::BeginTraceCapture(mesh.get(), 0); }, diagnostic);
     expectWorkerClientRejection([&] { mesh->begin_mesh_trace(queue, trace); }, diagnostic);
     expectWorkerClientRejection([&] { mesh->end_mesh_trace(queue, trace); }, diagnostic);
+    expectWorkerClientRejection([&] { mesh->replay_mesh_trace(queue, trace, false); }, diagnostic);
     expectWorkerClientRejection([&] { queue.record_begin(trace, {}); }, diagnostic);
     expectWorkerClientRejection([&] { queue.record_end(); }, diagnostic);
+    expectWorkerClientRejection([&] { queue.enqueue_trace(trace, false); }, diagnostic);
     EXPECT_FALSE(queue.trace_id().has_value());
+    EXPECT_EQ(mesh->get_mesh_trace(trace), nullptr);
     {
         WorkerStreamStateAccess foreign({});
         expectWorkerClientRejection([&] { distributed::BeginTraceCapture(mesh.get(), 0); }, diagnostic);
+        expectWorkerClientRejection([&] { mesh->end_mesh_trace(queue, trace); }, diagnostic);
+        expectWorkerClientRejection([&] { mesh->replay_mesh_trace(queue, trace, false); }, diagnostic);
     }
+    {
+        WorkerStreamStateAccess access(client);
+        // Direct record_begin without a retained binding on the descriptor still fails closed.
+        expectWorkerClientRejection([&] { queue.record_begin(trace, {}); }, diagnostic);
+        EXPECT_FALSE(queue.trace_id().has_value());
+        EXPECT_EQ(mesh->get_mesh_trace(trace), nullptr);
+    }
+    WorkerStreamStateAccess access(client);
+    EXPECT_NO_THROW(mesh->close());
+}
+
+TEST_F(WorkerClientTest, GuardedFastDispatchTraceRetainsClientAndSupportsPreGoZeroAndRollback) {
+    client = MetalContext::acquire_worker_stream_state_client(DeviceProfilerMode::Disabled);
+    const char* diagnostic = "SDK trace";
+    std::shared_ptr<distributed::MeshDevice> mesh;
+    {
+        WorkerStreamStateAccess access(client);
+        mesh = distributed::MeshDevice::create_unit_mesh(0, DEFAULT_L1_SMALL_SIZE, 65536);
+    }
+    auto& queue = mesh->mesh_command_queue();
+
+    // Unguarded begin_mesh_trace must still fail under Fast Dispatch.
+    expectWorkerClientRejection([&] { distributed::BeginTraceCapture(mesh.get(), 0); }, diagnostic);
+    EXPECT_FALSE(queue.trace_id().has_value());
+
+    distributed::MeshTraceId captured_tid{0};
+    {
+        WorkerStreamStateAccess access(client);
+        Program program;
+        program.set_worker_stream_state_owner(tt::worker_stream_state::Owner::Program);
+        program.impl().bind_worker_stream_state_client(client);
+
+        // Validate PreGoZeroSpec invariants.
+        EXPECT_THROW(
+            program.set_pre_go_zero_spec(PreGoZeroSpec{
+                .l1_regions = {PreGoL1ZeroRegion{.cores = CoreRangeSet(CoreRange({0, 0}, {0, 0})), .l1_address = 0x100000, .size_bytes = 0}},
+            }),
+            std::runtime_error);
+        EXPECT_THROW(
+            program.set_pre_go_zero_spec(PreGoZeroSpec{
+                .l1_regions = {PreGoL1ZeroRegion{.cores = CoreRangeSet(CoreRange({0, 0}, {0, 0})), .l1_address = 0x100002, .size_bytes = 16}},
+            }),
+            std::runtime_error);
+        EXPECT_THROW(
+            program.set_pre_go_zero_spec(PreGoZeroSpec{
+                .stream_counters = {PreGoStreamCounterZero{.cores = CoreRangeSet(CoreRange({0, 0}, {0, 0})), .reg_address = 0xFFB40002}},
+            }),
+            std::runtime_error);
+
+        PreGoZeroSpec zero_spec{
+            .l1_regions =
+                {PreGoL1ZeroRegion{
+                    .cores = CoreRangeSet(CoreRange({0, 0}, {1, 0})),
+                    .l1_address = 0x100000,
+                    .size_bytes = 64,
+                }},
+            .stream_counters =
+                {PreGoStreamCounterZero{
+                    .cores = CoreRangeSet(CoreRange({0, 0}, {1, 0})),
+                    .reg_address = 0xFFB40000,
+                }},
+        };
+        EXPECT_NO_THROW(program.set_pre_go_zero_spec(zero_spec));
+        EXPECT_FALSE(program.pre_go_zero_spec().empty());
+        EXPECT_EQ(program.pre_go_zero_spec().l1_regions.size(), 1u);
+        EXPECT_EQ(program.pre_go_zero_spec().stream_counters.size(), 1u);
+
+        distributed::MeshWorkload workload;
+        workload.add_program(distributed::MeshCoordinateRange(mesh->shape()), std::move(program));
+
+        // Zero-GO binary commit + command generation under active WorkerStreamStateAccess.
+        EXPECT_NO_THROW(workload.ensure_program_binaries_committed(queue));
+
+        // Changing PreGoZeroSpec after command generation clears cached sequences cleanly.
+        auto& bound_program = workload.get_programs().begin()->second;
+        zero_spec.l1_regions[0].size_bytes = 32;
+        EXPECT_NO_THROW(bound_program.set_pre_go_zero_spec(zero_spec));
+        EXPECT_TRUE(bound_program.impl().get_cached_program_command_sequences().empty());
+        EXPECT_NO_THROW(workload.ensure_program_binaries_committed(queue));
+        EXPECT_FALSE(bound_program.impl().get_cached_program_command_sequences().empty());
+
+        // Unguarded EndTraceCapture fails and transactionally aborts/releases the trace.
+        const auto aborted_tid = distributed::BeginTraceCapture(mesh.get(), 0);
+        EXPECT_TRUE(queue.trace_id().has_value());
+        EXPECT_NO_THROW(distributed::EnqueueMeshWorkload(queue, workload, false));
+        {
+            WorkerStreamStateAccess unguarded({});
+            expectWorkerClientRejection(
+                [&] { distributed::EndTraceCapture(mesh.get(), 0, aborted_tid); }, diagnostic);
+        }
+        EXPECT_FALSE(queue.trace_id().has_value());
+        EXPECT_EQ(mesh->get_mesh_trace(aborted_tid), nullptr);
+        EXPECT_EQ(mesh->get_trace_buffers_size(), 0u);
+
+        // Full guarded trace capture succeeds.
+        captured_tid = distributed::BeginTraceCapture(mesh.get(), 0);
+        EXPECT_NO_THROW(distributed::EnqueueMeshWorkload(queue, workload, false));
+        EXPECT_NO_THROW(distributed::EndTraceCapture(mesh.get(), 0, captured_tid));
+        EXPECT_NE(mesh->get_mesh_trace(captured_tid), nullptr);
+    }
+
+    // Unguarded or foreign-client replay fails closed.
+    expectWorkerClientRejection([&] { distributed::ReplayTrace(mesh.get(), 0, captured_tid, false); }, diagnostic);
+    expectWorkerClientRejection([&] { queue.enqueue_trace(captured_tid, false); }, diagnostic);
+    {
+        WorkerStreamStateAccess foreign({});
+        expectWorkerClientRejection([&] { distributed::ReplayTrace(mesh.get(), 0, captured_tid, false); }, diagnostic);
+    }
+
+    // Guarded replay succeeds with the retained client.
+    {
+        WorkerStreamStateAccess access(client);
+        EXPECT_NO_THROW(distributed::ReplayTrace(mesh.get(), 0, captured_tid, false));
+        EXPECT_NO_THROW(distributed::ReleaseTrace(mesh.get(), captured_tid));
+        EXPECT_EQ(mesh->get_trace_buffers_size(), 0u);
+        EXPECT_NO_THROW(mesh->close());
+    }
+}
+
+TEST_F(WorkerClientTest, EndMeshTraceBudgetOverflowRollsBackTraceAndAccounting) {
+    auto& context = MetalContext::instance(DEFAULT_CONTEXT_ID, DeviceProfilerMode::Disabled);
+    (void)context;
+    // Allocate a tiny 16-byte trace_region_size so populate_mesh_buffer fails its budget check.
+    auto mesh = distributed::MeshDevice::create_unit_mesh(0, DEFAULT_L1_SMALL_SIZE, 16);
+    auto& queue = mesh->mesh_command_queue();
+    distributed::MeshWorkload workload;
+    workload.add_program(distributed::MeshCoordinateRange(mesh->shape()), Program{});
+    EXPECT_NO_THROW(workload.ensure_program_binaries_committed(queue));
+
+    const auto tid = distributed::BeginTraceCapture(mesh.get(), 0);
+    EXPECT_NO_THROW(distributed::EnqueueMeshWorkload(queue, workload, false));
+    EXPECT_THROW(distributed::EndTraceCapture(mesh.get(), 0, tid), std::runtime_error);
+    EXPECT_FALSE(queue.trace_id().has_value());
+    EXPECT_EQ(mesh->get_mesh_trace(tid), nullptr);
+    EXPECT_EQ(mesh->get_trace_buffers_size(), 0u);
     EXPECT_NO_THROW(mesh->close());
 }
 

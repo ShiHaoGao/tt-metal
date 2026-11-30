@@ -153,10 +153,13 @@ ProgramExecution::PayloadBindings::PayloadBindings(PayloadBindings&&) noexcept =
 ProgramExecution::PayloadBindings& ProgramExecution::PayloadBindings::operator=(PayloadBindings&&) noexcept = default;
 ProgramExecution::PayloadBindings::~PayloadBindings() = default;
 ProgramExecution::PayloadBindings::PayloadBindings(std::unique_ptr<Storage> storage) : storage_(std::move(storage)) {}
+ProgramExecution::DispatchFootprint::~DispatchFootprint() = default;
 
 void ProgramExecution::release_payload_bindings() noexcept {
     payload_bindings.reset();
     native_payload.reset();
+    replay_payload_bindings.clear();
+    replay_native_payloads.clear();
 }
 
 namespace {
@@ -551,6 +554,94 @@ void ProgramExecution::NativePayloadProjection::Storage::validate_active_issue_l
     }
     validate_issue_inspections(active_inspections->inspections);
 }
+
+namespace {
+void validate_payload_bindings_for_replay(
+    distributed::MeshDevice& mesh, const ProgramExecution::PayloadBindings::Storage& storage) {
+    TT_FATAL(storage.mesh == &mesh && !storage.rows.empty(), "Managed trace replay payload bindings lost their MeshDevice owner");
+    for (const auto& row : storage.rows) {
+        TT_FATAL(row.kernel != nullptr && row.allocation.live(), "Managed trace replay payload L1 pin is stale or closed");
+        TT_FATAL(
+            row.kernel->is_native() && row.kernel->is_on_logical_core(row.issuer),
+            "Managed trace replay payload kernel or issuer changed");
+        const auto* native = dynamic_cast<const NativeElfKernel*>(row.kernel.get());
+        const auto* image = native ? find_payload_image(*native, row.role) : nullptr;
+        TT_FATAL(image && row.window < image->noc_windows().size(), "Managed trace replay payload image window is absent");
+        auto* device = mesh.impl().get_device(row.coordinate);
+        TT_FATAL(
+            device != nullptr && device->is_initialized() && row.allocation.device() == device &&
+                row.allocation.core() == row.issuer,
+            "Managed trace replay payload pin belongs to another Device or core");
+        const auto& window = image->noc_windows()[row.window];
+        const uint64_t base = row.arguments[2];
+        TT_FATAL(
+            window.base_alignment != 0 && base % window.base_alignment == 0 &&
+                base + window.relative_begin >= base && base + window.relative_end >= base &&
+                base + window.relative_begin >= row.allocation.begin() &&
+                base + window.relative_end <= row.allocation.end(),
+            "Managed trace replay payload window exceeds exact allocation child or alignment");
+        if (window.addressing == TT_NATIVE_NOC_WINDOW_RUNTIME_ENDPOINT) {
+            const auto expected = device->virtual_noc0_coordinate(
+                0, device->worker_core_from_logical_core(row.allocation.core()));
+            TT_FATAL(
+                row.arguments[0] == expected.x && row.arguments[1] == expected.y,
+                "Managed trace replay payload tuple endpoint differs from original allocation home");
+        }
+    }
+}
+
+void validate_native_payload_for_replay(
+    distributed::MeshDevice& mesh,
+    const ProgramExecution::NativePayloadProjection::Storage& storage,
+    std::span<const AllocatorImpl::L1AllocationPin::Inspection> inspections) {
+    TT_FATAL(storage.mesh == &mesh, "Managed trace replay native payload projection belongs to another MeshDevice");
+    TT_FATAL(
+        inspections.size() == storage.rows.size(),
+        "Managed trace replay native payload inspection batch has incomplete coverage");
+    for (const auto& snapshot : storage.programs) {
+        TT_FATAL(snapshot.program != nullptr, "Managed trace replay lost its original Program owner");
+        validate_native_program_snapshot(snapshot, *snapshot.program);
+    }
+    for (size_t index = 0; index != storage.rows.size(); ++index) {
+        const auto& row = storage.rows[index];
+        const auto& inspection = inspections[index];
+        TT_FATAL(
+            row.program && row.kernel && inspection.live(),
+            "Managed trace replay lost its original native payload allocation");
+        TT_FATAL(
+            row.kernel->is_on_logical_core(row.issuer),
+            "Managed trace replay lost its original native payload issuer");
+        const auto* native = dynamic_cast<const NativeElfKernel*>(row.kernel.get());
+        const auto* image = native ? find_payload_image(*native, row.role) : nullptr;
+        TT_FATAL(
+            image && row.window < image->noc_windows().size(),
+            "Managed trace replay lost its original native payload image window");
+        auto* device = mesh.impl().get_device(row.coordinate);
+        TT_FATAL(
+            device != nullptr && device->is_initialized() && inspection.device() == device,
+            "Managed trace replay native payload pin belongs to another Device");
+        const auto& window = image->noc_windows()[row.window];
+        const uint64_t base = row.arguments[2];
+        TT_FATAL(
+            window.base_alignment != 0 && base % window.base_alignment == 0 &&
+                base + window.relative_begin >= base && base + window.relative_end >= base &&
+                base + window.relative_begin >= inspection.begin() &&
+                base + window.relative_end <= inspection.end(),
+            "Managed trace replay native payload window exceeds exact allocation child");
+        if (window.addressing == TT_NATIVE_NOC_WINDOW_RUNTIME_ENDPOINT) {
+            const auto expected_endpoint = device->virtual_noc0_coordinate(
+                0, device->worker_core_from_logical_core(inspection.core()));
+            TT_FATAL(
+                row.arguments[0] == expected_endpoint.x && row.arguments[1] == expected_endpoint.y,
+                "Managed trace replay native payload tuple endpoint differs from original allocation home");
+        } else if (window.addressing == TT_NATIVE_NOC_WINDOW_ISSUER_LOCAL) {
+            TT_FATAL(
+                inspection.core() == row.issuer,
+                "Managed trace replay IssuerLocal window requires issuer-local allocation home");
+        }
+    }
+}
+}  // namespace
 
 ProgramExecution::PayloadBindings ProgramExecution::prepare_payload_bindings(
     distributed::MeshDevice& mesh,
@@ -1135,6 +1226,21 @@ void ProgramExecution::validate_managed_traffic(
 }
 
 void ProgramExecution::validate_payload_issue_locked() const {
+    if (replay_managed) {
+        auto mesh = mesh_owner.lock();
+        TT_FATAL(mesh != nullptr, "Managed trace replay issue lost its MeshDevice owner");
+        for (const auto& bindings : replay_payload_bindings) {
+            TT_FATAL(bindings != nullptr, "Managed trace replay lost its payload binding batch");
+            validate_payload_bindings_for_replay(*mesh, *bindings);
+        }
+        for (const auto& [projection, batch] : replay_native_payloads) {
+            TT_FATAL(
+                projection != nullptr && batch != nullptr && batch->owner == projection.get(),
+                "Managed trace replay lost its native payload inspection batch");
+            validate_native_payload_for_replay(*mesh, *projection, batch->inspections);
+        }
+        return;
+    }
     if (payload_bindings) {
         for (const auto& row : payload_bindings->rows) {
             auto* native = dynamic_cast<NativeElfKernel*>(row.kernel.get());
@@ -1274,11 +1380,6 @@ std::unique_ptr<ProgramExecution::ManagedInvocation> ProgramExecution::acquire_m
         }
         retained_workloads.push_back(workload->pimpl_);
         groups.push_back(std::move(group));
-    }
-    if (origin == Origin::Queue) {
-        for (uint32_t cq = 0; cq != mesh.num_hw_cqs(); ++cq) {
-            TT_FATAL(!mesh.mesh_command_queue(cq).trace_id(), "Managed NIU invocation does not support trace capture");
-        }
     }
     return acquire_managed(
         context, origin, std::move(cores), std::move(members), std::move(groups), &mesh,
@@ -1616,9 +1717,15 @@ std::shared_ptr<ProgramExecution> ProgramExecution::validate_workload(
         execution->validate_member_locked(*admission, guard, program, devices, cores);
     }
     TT_FATAL(local_members == group.members.size(), "Managed workload changed its complete local member set");
+    TT_FATAL(!execution->captured_for_trace, "Managed NIU invocation captured for trace cannot be reused directly");
     if (execution->origin == Origin::Queue) {
         for (uint32_t cq = 0; cq != mesh.num_hw_cqs(); ++cq) {
-            TT_FATAL(!mesh.mesh_command_queue(cq).trace_id(), "Managed NIU invocation does not support trace capture");
+            if (mesh.mesh_command_queue(cq).trace_id().has_value()) {
+                TT_FATAL(
+                    !execution->has_dynamic_managed_leases(),
+                    "Managed NIU invocation with dynamic SelectorLease or ItemWitnessLease does not support trace "
+                    "capture");
+            }
         }
     }
     std::string error;
@@ -1690,7 +1797,8 @@ ProgramExecution::ManagedInvocation::acquire_selector(const NiuKey& niu) const {
     TT_FATAL(
         execution->managed && execution->token && !execution->simulated && execution->invocation_identity &&
             !execution->resources_retired && execution->state == State::Reserved &&
-            !execution->preparation.cancelled() && execution->owner.lock().get() == admission.get(),
+            !execution->preparation.cancelled() && !execution->captured_for_trace &&
+            execution->owner.lock().get() == admission.get(),
         "Managed selector lease requires a live invocation owner");
     std::string error;
     TT_FATAL(
@@ -1741,7 +1849,7 @@ ProgramExecution::ManagedInvocation::acquire_item_witness(
     {
         auto guard = admission->lock();
         if (execution->state != State::Reserved || !execution->managed || !execution->token ||
-            execution->preparation.cancelled() || execution->resources_retired ||
+            execution->preparation.cancelled() || execution->captured_for_trace || execution->resources_retired ||
             execution->item_witnesses.size() >= UINT32_MAX - 1) return std::nullopt;
         std::string error;
         if (!admission->validate_managed_locked(guard, *execution->token, execution->boots, error))
@@ -2168,32 +2276,37 @@ ProgramExecution::ManagedInvocation::ResourceRetirementReception::receive(
 }
 
 bool ProgramExecution::ManagedInvocation::retire_selectors() const {
-    auto admission = execution->owner.lock();
+    return execution->retire_selectors_impl();
+}
+
+bool ProgramExecution::retire_selectors_impl() {
+    auto admission = owner.lock();
     if (!admission) {
         return false;
     }
     auto guard = admission->lock();
-    if (execution->state != State::Stopped || !execution->handoff_snapshot) {
+    if (state != State::Stopped || !handoff_snapshot) {
         return false;
     }
-    execution->validate_handoff_locked(*admission, guard, *execution->handoff_snapshot);
+    validate_handoff_locked(*admission, guard, *handoff_snapshot);
     // Aggregate counter closure, the last Closed and its ACK cannot substitute
     // the explicit source-series End. Only poll_item's fresh stopped read of
     // that epilogue publication establishes this prerequisite. Payload backing
     // visibility and retention still require their independent receivers.
     std::vector<const NiuHandoffReceiver::ItemReception*> series;
-    series.reserve(execution->item_witnesses.size());
-    for (const auto& item : execution->item_witnesses) {
-        if (!item || !execution->validate_item_witness_locked(*admission, guard, *item, true)) {
+    series.reserve(item_witnesses.size());
+    for (const auto& item : item_witnesses) {
+        if (!item || !validate_item_witness_locked(*admission, guard, *item, true)) {
             return false;
         }
         series.push_back(&*item->reception);
     }
-    if (ResourceRetirementReception::receive(
-            ResourceRetirementReception::Identity::Current,
-            execution->preparation,
+    if (ManagedInvocation::ResourceRetirementReception::receive(
+            ManagedInvocation::ResourceRetirementReception::Identity::Current,
+            preparation,
             series,
-            ResourceRetirementReception::Inventory::AllowEmpty) != ResourceRetirementReception::Status::Ready) {
+            ManagedInvocation::ResourceRetirementReception::Inventory::AllowEmpty) !=
+        ManagedInvocation::ResourceRetirementReception::Status::Ready) {
         return false;
     }
     struct WorkerClean {
@@ -2201,15 +2314,15 @@ bool ProgramExecution::ManagedInvocation::retire_selectors() const {
         NiuHandoffJournal journal;
     };
     std::vector<WorkerClean> clean_workers;
-    clean_workers.reserve(execution->observed_handoffs.size());
-    for (const auto& observed : execution->observed_handoffs) {
+    clean_workers.reserve(observed_handoffs.size());
+    for (const auto& observed : observed_handoffs) {
         auto& workers = *admission->boots_.at(observed.chip).handoffs;
         const auto worker = workers.find(observed.physical_worker);
         if (worker == workers.end()) {
             return false;
         }
         NiuHandoffJournal::SelectorMasks selectors{};
-        for (const auto& selection : execution->managed->selections()) {
+        for (const auto& selection : managed->selections()) {
             if (selection.niu.chip == observed.chip && selection.niu.physical_worker == observed.physical_worker) {
                 selectors[static_cast<unsigned>(selection.niu.noc)] |=
                     static_cast<uint16_t>(selection.selectors.to_ulong());
@@ -2218,7 +2331,7 @@ bool ProgramExecution::ManagedInvocation::retire_selectors() const {
         auto journal = worker->second.journal;
         if (!journal.record_clean(
                 observed.mailbox,
-                execution->handoff_snapshot->expected.at(observed.chip).at(observed.physical_worker),
+                handoff_snapshot->expected.at(observed.chip).at(observed.physical_worker),
                 selectors)) {
             return false;
         }
@@ -2227,10 +2340,10 @@ bool ProgramExecution::ManagedInvocation::retire_selectors() const {
     // Freeze the original native-owner identities before selector retirement
     // changes either ledger. No allocation follows a successful clean commit.
     auto terminal = std::make_shared<NativeBackingTerminal>(
-        execution->handoff_snapshot, execution->invocation_identity, execution->item_witnesses);
+        handoff_snapshot, invocation_identity, item_witnesses);
     std::string error;
     terminal->clean = admission->record_clean_locked(
-        guard, *execution->token, execution->boots, execution->handoff_snapshot->epochs, error);
+        guard, *token, boots, handoff_snapshot->epochs, error);
     TT_FATAL(terminal->clean,
              "Managed selector clean reception lost its original stopped admission: {}", error);
     // All journal validation and allocation preceded the actual clean commit.
@@ -2240,58 +2353,63 @@ bool ProgramExecution::ManagedInvocation::retire_selectors() const {
         worker.owner->journal = std::move(worker.journal);
         worker.owner->clean = terminal->clean;
     }
-    for (auto& group : execution->groups) group.state = GroupState::Clean;
-    execution->native_backing_terminal = std::move(terminal);
+    for (auto& group : groups) group.state = GroupState::Clean;
+    native_backing_terminal = std::move(terminal);
     // Selector clean only mints the private native-retirement predecessor.
     // The separate receiver below still owns detachment and destruction;
     // source payload visibility/last-use remain independent obligations.
-    execution->state = State::SelectorsClean;
+    state = State::SelectorsClean;
     return true;
 }
 
 ProgramExecution::ManagedInvocation::NativeResourceRetirementStatus
 ProgramExecution::ManagedInvocation::retire_native_resources() const {
-    using Status = NativeResourceRetirementStatus;
-    const auto admission = execution->owner.lock();
+    return execution->retire_native_resources_impl();
+}
+
+ProgramExecution::ManagedInvocation::NativeResourceRetirementStatus
+ProgramExecution::retire_native_resources_impl() {
+    using Status = ManagedInvocation::NativeResourceRetirementStatus;
+    const auto admission = owner.lock();
     if (!admission) return Status::Invalidated;
     NiuAdmission::Retirement retired;
     {
         auto guard = admission->lock();
-        if (!execution->managed || !execution->token || execution->simulated ||
-            execution->owner.lock() != admission || execution->preparation.cancelled())
+        if (!managed || !token || simulated ||
+            owner.lock() != admission || preparation.cancelled())
             return Status::Invalidated;
-        if (execution->state == State::Quarantined ||
-            (execution->state == State::Withdrawn && !execution->native_retirement_pending))
+        if (state == State::Quarantined ||
+            (state == State::Withdrawn && !native_retirement_pending))
             return Status::Invalidated;
-        if (execution->state != State::SelectorsClean && !execution->native_retirement_pending)
+        if (state != State::SelectorsClean && !native_retirement_pending)
             return Status::Pending;
-        const auto& terminal = execution->native_backing_terminal;
+        const auto& terminal = native_backing_terminal;
         if (!terminal || !terminal->clean || !terminal->handoff ||
-            terminal->handoff != execution->handoff_snapshot || terminal->handoff != execution->issued_handoff ||
-            !terminal->invocation || terminal->invocation != execution->invocation_identity ||
-            terminal->witnesses != execution->item_witnesses ||
-            terminal->handoff->footprint != execution->footprint || execution->footprint.empty() ||
-            execution->attached_chips.size() != execution->footprint.size())
+            terminal->handoff != handoff_snapshot || terminal->handoff != issued_handoff ||
+            !terminal->invocation || terminal->invocation != invocation_identity ||
+            terminal->witnesses != item_witnesses ||
+            terminal->handoff->footprint != footprint || footprint.empty() ||
+            attached_chips.size() != footprint.size())
             return Status::Rejected;
         std::string error;
         // A private receipt from record_clean_locked proves the original
         // successful transition even though its ledger record was erased.
         // Do not resample selectors: a later invocation may already own them.
         if (!admission->validate_clean_terminal_locked(
-                guard, *terminal->clean, *execution->token, execution->boots, terminal->handoff->epochs, error) ||
+                guard, *terminal->clean, *token, boots, terminal->handoff->epochs, error) ||
             !admission->validate_clean_terminal_locked(
                 guard, *terminal->clean, terminal->handoff->token, terminal->handoff->boots,
                 terminal->handoff->epochs, error))
             return Status::Invalidated;
-        for (const auto& [chip, workers] : execution->footprint) {
-            if (!execution->attached_chips.contains(chip)) return Status::Invalidated;
+        for (const auto& [chip, workers] : footprint) {
+            if (!attached_chips.contains(chip)) return Status::Invalidated;
         }
-        if (execution->native_retirement_pending)
-            return execution->resources_retired ? Status::Retired : Status::Pending;
-        if (execution->resources_retired || execution->groups.empty() || execution->leaves.empty() ||
-            !std::all_of(execution->groups.begin(), execution->groups.end(), [](const auto& group) {
+        if (native_retirement_pending)
+            return resources_retired ? Status::Retired : Status::Pending;
+        if (resources_retired || groups.empty() || leaves.empty() ||
+            !std::all_of(groups.begin(), groups.end(), [](const auto& group) {
                 return group.state == GroupState::Clean;
-            }) || !std::all_of(execution->leaves.begin(), execution->leaves.end(), [](const auto& leaf) {
+            }) || !std::all_of(leaves.begin(), leaves.end(), [](const auto& leaf) {
                 return leaf.second.state == State::Stopped && leaf.second.pending.empty();
             }))
             return Status::Rejected;
@@ -2302,41 +2420,66 @@ ProgramExecution::ManagedInvocation::retire_native_resources() const {
                 return Status::Rejected;
             series.push_back(&*item->reception);
         }
-        switch (ResourceRetirementReception::receive(
-            ResourceRetirementReception::Identity::Current, execution->preparation, series,
-            ResourceRetirementReception::Inventory::AllowEmpty)) {
-            case ResourceRetirementReception::Status::Pending: return Status::Pending;
-            case ResourceRetirementReception::Status::Rejected: return Status::Rejected;
-            case ResourceRetirementReception::Status::Invalidated: return Status::Invalidated;
-            case ResourceRetirementReception::Status::Ready: break;
+        switch (ManagedInvocation::ResourceRetirementReception::receive(
+            ManagedInvocation::ResourceRetirementReception::Identity::Current, preparation, series,
+            ManagedInvocation::ResourceRetirementReception::Inventory::AllowEmpty)) {
+            case ManagedInvocation::ResourceRetirementReception::Status::Pending: return Status::Pending;
+            case ManagedInvocation::ResourceRetirementReception::Status::Rejected: return Status::Rejected;
+            case ManagedInvocation::ResourceRetirementReception::Status::Invalidated: return Status::Invalidated;
+            case ManagedInvocation::ResourceRetirementReception::Status::Ready: break;
         }
-        if (execution->retained_programs.size() != execution->members.size() ||
-            execution->retained_witness_backing.size() != terminal->witnesses.size())
+        if (retained_programs.size() != members.size() ||
+            retained_witness_backing.size() != terminal->witnesses.size())
             return Status::Rejected;
-        for (size_t index = 0; index != execution->members.size(); ++index) {
-            const auto program = execution->members[index].program.lock();
-            if (!program || execution->retained_programs[index] != program ||
-                program->managed_niu_invocation_.lock() != execution)
+        for (size_t index = 0; index != members.size(); ++index) {
+            const auto program = members[index].program.lock();
+            if (!program || retained_programs[index] != program ||
+                program->managed_niu_invocation_.lock().get() != this)
                 return Status::Invalidated;
         }
         for (size_t index = 0; index != terminal->witnesses.size(); ++index) {
             const auto backing = terminal->witnesses[index]->backing.lock();
-            if (!backing || execution->retained_witness_backing[index] != backing)
+            if (!backing || retained_witness_backing[index] != backing)
                 return Status::Invalidated;
         }
-        for (const auto& workload : execution->retained_workloads) {
-            if (!workload || workload->managed_niu_invocation_.lock() != execution)
+        for (const auto& workload : retained_workloads) {
+            if (!workload || workload->managed_niu_invocation_.lock().get() != this)
                 return Status::Invalidated;
         }
         // The existing lock-outside-destruction owner holds Device reopening
         // closed and publishes resources_retired only after every destructor.
         // Concurrent callers observe Pending until that final publication.
-        execution->native_retirement_pending = true;
-        execution->state = State::Withdrawn;
-        admission->retire_managed_locked(*execution, retired);
+        native_retirement_pending = true;
+        state = State::Withdrawn;
+        admission->retire_managed_locked(*this, retired);
     }
     retired.release();
     return Status::Retired;
+}
+
+void ProgramExecution::retire_replay_managed() {
+    const auto quarantine_if_stopped = [this]() noexcept {
+        auto admission = owner.lock();
+        if (!admission || !token) {
+            return;
+        }
+        auto guard = admission->lock();
+        if (state == State::Stopped) {
+            std::string ignored;
+            admission->quarantine_locked(guard, *token, ignored);
+            state = State::Quarantined;
+        }
+    };
+    const bool selectors_clean = retire_selectors_impl();
+    if (!selectors_clean) {
+        quarantine_if_stopped();
+        TT_FATAL(false, "Managed NIU trace replay left unclosed selector transactions; NIUs quarantined");
+    }
+    const auto status = retire_native_resources_impl();
+    if (status != ManagedInvocation::NativeResourceRetirementStatus::Retired) {
+        quarantine_if_stopped();
+        TT_FATAL(false, "Managed NIU trace replay failed to retire native resources");
+    }
 }
 
 void ProgramExecution::validate_request_locked(
@@ -2449,7 +2592,7 @@ void ProgramExecution::validate_worker_state_admission(MetalContext& context) co
 }
 
 void ProgramExecution::prepare_handoff() {
-    if (!managed) return;
+    if (!managed || simulated) return;
     auto admission = owner.lock();
     TT_FATAL(admission, "Managed handoff request context has closed");
     std::optional<Preparation> lifetime;
@@ -2758,13 +2901,15 @@ ProgramExecution::Submission::Submission(
     auto guard = owner.lock();
     const bool first_issue = execution.state == State::Reserved;
     if (execution.managed) {
+        TT_FATAL(!execution.captured_for_trace, "Managed NIU invocation captured for trace cannot be submitted directly");
         TT_FATAL(group, "Managed invocation requires its actual workload group");
         execution.validate_group_locked(*group);
         execution.validate_payload_issue_locked();
+        const bool has_payload = execution.payload_bindings != nullptr || execution.native_payload != nullptr ||
+                                 !execution.replay_payload_bindings.empty() || !execution.replay_native_payloads.empty();
         for (auto member : execution.groups.at(group->index).members)
             validate_managed_traffic(execution.members.at(member), execution.boots, execution.managed_endpoints,
-                                     execution.mesh_owner.lock().get(),
-                                     execution.payload_bindings != nullptr || execution.native_payload != nullptr);
+                                     execution.mesh_owner.lock().get(), has_payload);
         TT_FATAL(execution.preparation.owned(), "Managed issue requires its actual host preparation owner");
         if (execution.origin == Origin::Direct) {
             TT_FATAL(
@@ -2840,8 +2985,20 @@ ProgramExecution::Submission ProgramExecution::issue(internal::ServiceCoreManage
 }
 
 ProgramExecution::Submission ProgramExecution::issue(GroupKey group) {
+    std::optional<Preparation> replay_prep;
+    if (replay_managed) {
+        auto admission = owner.lock();
+        TT_FATAL(admission, "Managed trace replay context has closed");
+        auto guard = admission->lock();
+        TT_FATAL(preparation.acquire(), "Managed trace replay preparation already has another host owner");
+        replay_prep.emplace(Preparation(shared_from_this(), true));
+    }
     auto submission = Submission(*this, nullptr, std::nullopt, group);
     prepare_handoff();
+    if (simulated && replay_managed) {
+        replay_prep.reset();
+        abandon_managed();
+    }
     return submission;
 }
 
@@ -2855,9 +3012,81 @@ ProgramExecution::Submission ProgramExecution::issue(
 
 std::shared_ptr<const ProgramExecution::DispatchFootprint> ProgramExecution::snapshot(
     std::span<const SubDeviceId> subdevices) const {
-    TT_FATAL(!managed, "Managed NIU invocation does not support trace capture or replay");
     auto admission = owner.lock();
     TT_FATAL(admission, "Program NIU trace context has closed");
+    if (managed) {
+        std::shared_ptr<DispatchFootprint> result;
+        bool retire_now = false;
+        {
+            auto guard = admission->lock();
+            TT_FATAL(
+                token && state == State::Reserved && !preparation.cancelled() && !resources_retired &&
+                    !captured_for_trace,
+                "Managed NIU trace capture requires an unsubmitted live invocation");
+            TT_FATAL(
+                !has_dynamic_managed_leases(),
+                "Managed NIU invocation with dynamic SelectorLease or ItemWitnessLease does not support trace capture");
+            TT_FATAL(
+                origin == Origin::Queue && groups.size() == 1 && !retained_programs.empty() && !footprint.empty(),
+                "Managed NIU trace capture requires a single-group queue workload invocation");
+            std::string error;
+            TT_FATAL(
+                admission->validate_managed_locked(guard, *token, boots, error),
+                "Managed NIU trace capture failed: {}",
+                error);
+            validate_group_locked(GroupKey{0});
+            validate_payload_issue_locked();
+            auto mesh = mesh_owner.lock();
+            TT_FATAL(mesh != nullptr, "Managed NIU trace capture lost its MeshDevice owner");
+            TT_FATAL(
+                groups[0].cores == footprint &&
+                    std::set<SubDeviceId>(groups[0].subdevices.begin(), groups[0].subdevices.end()) ==
+                        std::set<SubDeviceId>(subdevices.begin(), subdevices.end()),
+                "Managed NIU trace capture changed its GO footprint");
+            const bool has_payload = payload_bindings != nullptr || native_payload != nullptr;
+            Cores assigned;
+            for (auto member_idx : groups[0].members) {
+                const auto& member = members.at(member_idx);
+                validate_managed_traffic(member, boots, managed_endpoints, mesh.get(), has_payload);
+                for (const auto& [chip, workers] : member.cores) {
+                    for (const auto& worker : workers) {
+                        TT_FATAL(
+                            assigned[chip].insert(worker).second,
+                            "Managed overlapping members require an owned multi-GO handoff journal");
+                    }
+                }
+            }
+            auto mf = std::make_shared<ManagedFootprint>();
+            mf->members = members;
+            mf->groups = groups;
+            mf->managed_endpoints = managed_endpoints;
+            mf->retained_programs = retained_programs;
+            mf->retained_workloads = retained_workloads;
+            mf->mesh_owner = mesh_owner;
+            mf->subdevice_manager = subdevice_manager;
+            mf->payload_bindings = payload_bindings;
+            mf->native_payload = native_payload;
+
+            result = std::shared_ptr<DispatchFootprint>(new DispatchFootprint);
+            result->owner = owner;
+            result->cores = footprint;
+            result->subdevices.assign(subdevices.begin(), subdevices.end());
+            for (const auto& [chip, _] : footprint) {
+                result->epochs.emplace(chip, admission->device_epochs_[chip]);
+            }
+            result->boots = boots;
+            result->managed_footprint = std::move(mf);
+
+            captured_for_trace = true;
+            preparation.cancel();
+            retire_now = !preparation.occupied();
+        }
+        if (retire_now) {
+            const_cast<ProgramExecution*>(this)->abandon_managed();
+        }
+        return result;
+    }
+
     auto guard = admission->lock();
     auto result = std::shared_ptr<DispatchFootprint>(new DispatchFootprint);
     result->owner = owner;
@@ -2882,39 +3111,299 @@ std::shared_ptr<ProgramExecution> ProgramExecution::reserve_replay(
     std::span<const std::shared_ptr<const DispatchFootprint>> footprints,
     std::span<const SubDeviceId> subdevices) {
     TT_FATAL(!footprints.empty(), "Program NIU replay requires its captured physical dispatch footprint");
-    auto result = reserve_dispatch(mesh, subdevices);
-    auto admission = result->owner.lock();
-    TT_FATAL(admission, "Program NIU replay context has closed");
-    auto guard = admission->lock();
-    Cores captured;
-    NiuAdmission::Boots boots;
-    std::set<SubDeviceId> captured_subdevices;
-    for (const auto& footprint : footprints) {
-        TT_FATAL(footprint && footprint->owner.lock() == admission, "Program NIU trace belongs to another context");
-        captured_subdevices.insert(footprint->subdevices.begin(), footprint->subdevices.end());
-        for (const auto& [chip, cores] : footprint->cores) {
-            TT_FATAL(
-                footprint->epochs.at(chip) == admission->device_epochs_[chip],
-                "Program NIU trace belongs to a closed Device generation");
-            captured[chip].insert(cores.begin(), cores.end());
+    const bool has_managed = std::any_of(footprints.begin(), footprints.end(), [](const auto& footprint) {
+        return footprint != nullptr && footprint->managed_footprint != nullptr;
+    });
+    if (!has_managed) {
+        auto result = reserve_dispatch(mesh, subdevices);
+        auto admission = result->owner.lock();
+        TT_FATAL(admission, "Program NIU replay context has closed");
+        auto guard = admission->lock();
+        Cores captured;
+        NiuAdmission::Boots boots;
+        std::set<SubDeviceId> captured_subdevices;
+        for (const auto& footprint : footprints) {
+            TT_FATAL(footprint && footprint->owner.lock() == admission, "Program NIU trace belongs to another context");
+            captured_subdevices.insert(footprint->subdevices.begin(), footprint->subdevices.end());
+            for (const auto& [chip, cores] : footprint->cores) {
+                TT_FATAL(
+                    footprint->epochs.at(chip) == admission->device_epochs_[chip],
+                    "Program NIU trace belongs to a closed Device generation");
+                captured[chip].insert(cores.begin(), cores.end());
+            }
+            for (const auto& [chip, boot] : footprint->boots) {
+                auto [it, inserted] = boots.emplace(chip, boot);
+                TT_FATAL(inserted || it->second == boot, "Program NIU trace mixes firmware boots");
+            }
         }
-        for (const auto& [chip, boot] : footprint->boots) {
-            auto [it, inserted] = boots.emplace(chip, boot);
-            TT_FATAL(inserted || it->second == boot, "Program NIU trace mixes firmware boots");
+        TT_FATAL(
+            captured_subdevices == std::set<SubDeviceId>(subdevices.begin(), subdevices.end()) &&
+                captured == result->pending,
+            "Program NIU trace dispatch recipients changed after capture");
+        if (result->token) {
+            std::string error;
+            auto* record = admission->find_locked(*result->token, error);
+            TT_FATAL(
+                record && admission->validate_boots_locked(*record, boots, error),
+                "Program NIU replay failed: {}",
+                error);
+        }
+        result->replay_boots = std::move(boots);
+        return result;
+    }
+
+    auto& context = MetalContext::instance(mesh.impl().get_context_id());
+    auto admission = context.niu_admission_owner().lock();
+    TT_FATAL(admission && mesh.is_initialized(), "Managed NIU trace replay context or MeshDevice has closed");
+    const auto expected_cores = dispatch_cores(mesh, subdevices);
+
+    Cores captured_cores;
+    std::map<ChipId, uint64_t> captured_epochs;
+    NiuAdmission::Boots captured_boots;
+    std::set<SubDeviceId> captured_subdevices;
+    std::vector<std::shared_ptr<const ManagedFootprint>> managed_footprints;
+    {
+        auto guard = admission->lock();
+        for (const auto& footprint : footprints) {
+            TT_FATAL(
+                footprint && footprint->owner.lock() == admission,
+                "Managed NIU trace belongs to another context");
+            if (!footprint->managed_footprint) {
+                TT_FATAL(
+                    footprint->cores.empty() && footprint->subdevices.empty(),
+                    "Trace cannot mix ordinary and managed NIU workloads");
+                continue;
+            }
+            managed_footprints.push_back(footprint->managed_footprint);
+            captured_subdevices.insert(footprint->subdevices.begin(), footprint->subdevices.end());
+            for (const auto& [chip, workers] : footprint->cores) {
+                const auto epoch = admission->device_epochs_.find(chip);
+                const uint64_t current_epoch = (epoch == admission->device_epochs_.end()) ? 0 : epoch->second;
+                TT_FATAL(
+                    footprint->epochs.at(chip) == current_epoch,
+                    "Managed NIU trace belongs to a closed Device generation");
+                captured_epochs[chip] = current_epoch;
+                captured_cores[chip].insert(workers.begin(), workers.end());
+            }
+            for (const auto& [chip, boot] : footprint->boots) {
+                auto [it, inserted] = captured_boots.emplace(chip, boot);
+                TT_FATAL(inserted || it->second == boot, "Managed NIU trace mixes firmware boots");
+            }
         }
     }
+
     TT_FATAL(
         captured_subdevices == std::set<SubDeviceId>(subdevices.begin(), subdevices.end()) &&
-            captured == result->pending,
-        "Program NIU trace dispatch recipients changed after capture");
-    if (result->token) {
-        std::string error;
-        auto* record = admission->find_locked(*result->token, error);
+            captured_cores == expected_cores && !captured_cores.empty(),
+        "Managed NIU trace dispatch recipients changed after capture");
+
+    std::vector<NiuRequest> requests;
+    for (const auto& [chip, workers] : captured_cores) {
+        auto live_boot = context.native_firmware(chip);
+        const auto expected_boot = captured_boots.find(chip);
         TT_FATAL(
-            record && admission->validate_boots_locked(*record, boots, error), "Program NIU replay failed: {}", error);
+            expected_boot != captured_boots.end() && live_boot != nullptr && live_boot->live() &&
+                live_boot == expected_boot->second,
+            "Managed NIU trace firmware boot expired or changed since capture");
+        TT_FATAL(
+            context.device_manager() && context.device_manager()->is_device_active(chip),
+            "Managed NIU trace replay requires active SDK DeviceManager devices");
+        for (const auto& core : workers) {
+            for (auto noc : {NiuNoc::Noc0, NiuNoc::Noc1}) {
+                requests.push_back({{chip, core, noc}, niu_selector_count});
+            }
+        }
     }
-    result->replay_boots = std::move(boots);
-    return result;
+
+    auto endpoints = freeze_managed_endpoints(context, captured_cores);
+
+    std::vector<Member> replay_members;
+    std::vector<std::shared_ptr<ProgramImpl>> replay_programs;
+    std::vector<std::shared_ptr<distributed::MeshWorkloadImpl>> replay_workloads;
+    std::vector<std::shared_ptr<const PayloadBindings::Storage>> validated_payload_bindings;
+    std::vector<std::pair<
+        std::shared_ptr<const NativePayloadProjection::Storage>,
+        std::unique_ptr<NativePayloadInspectionBatch::Storage>>>
+        validated_native_payloads;
+    Group replay_group;
+    replay_group.cores = captured_cores;
+    replay_group.subdevices.assign(subdevices.begin(), subdevices.end());
+    replay_group.state = GroupState::Reserved;
+
+    std::set<const ProgramImpl*> seen_programs;
+    std::set<const distributed::MeshWorkloadImpl*> seen_workloads;
+    Cores assigned_workers;
+
+    for (const auto& mf : managed_footprints) {
+        TT_FATAL(
+            mf->mesh_owner.lock().get() == &mesh && mf->subdevice_manager == mesh.get_active_sub_device_manager_id(),
+            "Managed NIU trace MeshDevice or active SubDeviceManager changed after capture");
+        for (const auto& [chip, expected_ep] : mf->managed_endpoints) {
+            const auto found_ep = endpoints.find(chip);
+            const bool same_ep =
+                found_ep != endpoints.end() &&
+                std::equal(
+                    found_ep->second.begin(),
+                    found_ep->second.end(),
+                    expected_ep.begin(),
+                    expected_ep.end(),
+                    [](const tt_native_noc_endpoint& lhs, const tt_native_noc_endpoint& rhs) {
+                        return lhs.noc == rhs.noc && lhs.x == rhs.x && lhs.y == rhs.y &&
+                               lhs.reserved == rhs.reserved;
+                    });
+            TT_FATAL(same_ep, "Managed NIU trace worker endpoints changed after capture");
+        }
+        const bool mf_has_payload = mf->payload_bindings != nullptr || mf->native_payload != nullptr;
+        if (mf->payload_bindings) {
+            validate_payload_bindings_for_replay(mesh, *mf->payload_bindings);
+            validated_payload_bindings.push_back(mf->payload_bindings);
+        }
+        if (mf->native_payload) {
+            auto batch = mf->native_payload->inspect_outer();
+            validate_native_payload_for_replay(mesh, *mf->native_payload, batch->inspections);
+            validated_native_payloads.emplace_back(mf->native_payload, std::move(batch));
+        }
+        for (const auto& workload : mf->retained_workloads) {
+            TT_FATAL(workload != nullptr, "Managed NIU trace lost its retained MeshWorkload owner");
+            if (seen_workloads.insert(workload.get()).second) {
+                replay_workloads.push_back(workload);
+            }
+        }
+        if (replay_group.workload.expired() && !mf->retained_workloads.empty()) {
+            replay_group.workload = mf->retained_workloads.front();
+        }
+        for (const auto& group : mf->groups) {
+            replay_group.placements.insert(
+                replay_group.placements.end(), group.placements.begin(), group.placements.end());
+        }
+        for (size_t idx = 0; idx != mf->members.size(); ++idx) {
+            Member member = mf->members[idx];
+            member.group = GroupKey{0};
+            auto program = member.program.lock();
+            TT_FATAL(
+                program != nullptr && idx < mf->retained_programs.size() && mf->retained_programs[idx] == program &&
+                    seen_programs.insert(program.get()).second,
+                "Managed NIU trace requires distinct live Program members");
+            TT_FATAL(
+                program->get_context_id() == context.get_context_id(),
+                "Managed NIU trace Program belongs to another context");
+            validate_managed_reload(*program);
+            for (const auto& [chip, device] : member.devices) {
+                TT_FATAL(
+                    device != nullptr && device->is_initialized() &&
+                        context.device_manager()->get_active_device(chip) == device,
+                    "Managed NIU trace requires its original open SDK Device objects");
+            }
+            for (const auto& [chip, workers] : member.cores) {
+                const auto found = captured_cores.find(chip);
+                TT_FATAL(
+                    found != captured_cores.end() &&
+                        std::includes(found->second.begin(), found->second.end(), workers.begin(), workers.end()),
+                    "Managed NIU trace dispatch footprint does not cover its Program members");
+                for (const auto& worker : workers) {
+                    TT_FATAL(
+                        assigned_workers[chip].insert(worker).second,
+                        "Managed overlapping members require an owned multi-GO handoff journal");
+                }
+            }
+            validate_managed_traffic(member, captured_boots, endpoints, &mesh, mf_has_payload);
+            replay_group.members.push_back(replay_members.size());
+            replay_programs.push_back(std::move(program));
+            replay_members.push_back(std::move(member));
+        }
+    }
+
+    {
+        auto guard = admission->lock();
+        for (const auto& program : replay_programs) {
+            if (auto previous = program->managed_niu_invocation_.lock()) {
+                TT_FATAL(
+                    previous->state == State::Withdrawn && previous->resources_retired,
+                    "Managed NIU trace Program still belongs to an active invocation or unretired generation");
+            }
+        }
+        for (const auto& workload : replay_workloads) {
+            if (auto previous = workload->managed_niu_invocation_.lock()) {
+                TT_FATAL(
+                    previous->state == State::Withdrawn && previous->resources_retired,
+                    "Managed NIU trace workload still belongs to an active invocation or unretired generation");
+            }
+        }
+    }
+
+    std::string error;
+    auto allocation = context.niu_admission().acquire_managed(captured_boots, requests, error);
+    TT_FATAL(allocation, "Managed NIU trace replay admission failed: {}", error);
+    const auto rollback_token = allocation->token_;
+    try {
+        auto execution = std::shared_ptr<ProgramExecution>(
+            new ProgramExecution(context, Origin::Queue, std::move(captured_cores), std::move(allocation)));
+        execution->invocation_identity =
+            ::tt::tt_metal::experimental::native_detail::next_handoff_identity(next_invocation_identity);
+        execution->boots = std::move(captured_boots);
+        execution->managed_endpoints = std::move(endpoints);
+        execution->members = std::move(replay_members);
+        execution->groups.push_back(std::move(replay_group));
+        execution->retained_programs = std::move(replay_programs);
+        execution->retained_workloads = std::move(replay_workloads);
+        execution->replay_payload_bindings = std::move(validated_payload_bindings);
+        execution->replay_native_payloads = std::move(validated_native_payloads);
+        execution->replay_managed = true;
+        execution->mesh_owner = mesh.shared_from_this();
+        execution->subdevice_manager = mesh.get_active_sub_device_manager_id();
+        for (const auto& [chip, _] : execution->footprint) {
+            execution->attached_chips.insert(chip);
+            execution->retirement_chips.insert(chip);
+        }
+        for (size_t index = 0; index != execution->members.size(); ++index) {
+            for (const auto& [chip, workers] : execution->members[index].cores) {
+                execution->leaves.emplace(LeafKey{index, chip}, Leaf{State::Reserved, workers});
+            }
+        }
+        execution->validate_worker_state_admission(context);
+        auto guard = admission->lock();
+        TT_FATAL(
+            admission->validate_managed_locked(guard, *execution->token, execution->boots, error),
+            "Managed NIU trace replay changed before publication: {}",
+            error);
+        for (const auto& [chip, expected_epoch] : captured_epochs) {
+            const auto epoch = admission->device_epochs_.find(chip);
+            const uint64_t current_epoch = (epoch == admission->device_epochs_.end()) ? 0 : epoch->second;
+            TT_FATAL(current_epoch == expected_epoch, "Managed NIU trace replay Device epoch changed before publication");
+        }
+        for (const auto& program : execution->retained_programs) {
+            if (auto previous = program->managed_niu_invocation_.lock()) {
+                TT_FATAL(
+                    previous->state == State::Withdrawn && previous->resources_retired,
+                    "Managed NIU trace Program was rebound before replay publication");
+            }
+        }
+        for (const auto& workload : execution->retained_workloads) {
+            if (auto previous = workload->managed_niu_invocation_.lock()) {
+                TT_FATAL(
+                    previous->state == State::Withdrawn && previous->resources_retired,
+                    "Managed NIU trace workload was rebound before replay publication");
+            }
+        }
+        for (auto chip : execution->attached_chips) {
+            admission->retirements_.try_emplace(chip, 0);
+        }
+        admission->executions_.reserve(admission->executions_.size() + 1);
+        admission->executions_.push_back(execution);
+        for (const auto& program : execution->retained_programs) {
+            program->managed_niu_invocation_ = execution;
+            program->managed_niu_bound_ = true;
+        }
+        for (const auto& workload : execution->retained_workloads) {
+            workload->managed_niu_invocation_ = execution;
+            workload->managed_niu_bound_ = true;
+        }
+        return execution;
+    } catch (...) {
+        std::string ignored;
+        context.niu_admission().cancel_unissued(rollback_token, ignored);
+        throw;
+    }
 }
 
 void ProgramExecution::quarantine() noexcept {
@@ -2971,7 +3460,12 @@ void ProgramExecution::stop(GroupKey key) {
         receive_managed_stop_locked(*admission);
         stopped = state == State::Stopped;
     }
-    if (stopped) observe_handoff();
+    if (stopped) {
+        observe_handoff();
+        if (replay_managed) {
+            retire_replay_managed();
+        }
+    }
 }
 
 void ProgramExecution::receive_managed_stop_locked(NiuAdmission& admission) {
@@ -3019,7 +3513,12 @@ void ProgramExecution::stop(Program& program, IDevice& device) {
         receive_managed_stop_locked(*admission);
         stopped = state == State::Stopped;
     }
-    if (stopped) observe_handoff();
+    if (stopped) {
+        observe_handoff();
+        if (replay_managed) {
+            retire_replay_managed();
+        }
+    }
 }
 
 ProgramExecution::Completion ProgramExecution::observe_cores(

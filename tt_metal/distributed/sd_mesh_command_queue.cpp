@@ -6,6 +6,7 @@
 #include <tt_stl/fmt.hpp>
 #include <mutex>
 #include "sd_mesh_command_queue.hpp"
+#include "mesh_trace.hpp"
 #include "mesh_event_impl.hpp"
 #include <tt-metalium/tt_metal_profiler.hpp>
 #include "impl/context/metal_context.hpp"
@@ -512,18 +513,27 @@ void SDMeshCommandQueue::reset_worker_state(
     MetalContext::instance(mesh_device_->impl().get_context_id()).validate_worker_stream_state_access();
 }
 
-void SDMeshCommandQueue::record_begin(const MeshTraceId&, const std::shared_ptr<MeshTraceDescriptor>&) {
-    MetalContext::instance(mesh_device_->impl().get_context_id()).validate_worker_stream_state_trace();
+void SDMeshCommandQueue::record_begin(const MeshTraceId&, const std::shared_ptr<MeshTraceDescriptor>& ctx) {
+    auto& metal_ctx = MetalContext::instance(mesh_device_->impl().get_context_id());
+    metal_ctx.validate_retained_worker_stream_state_trace(
+        ctx ? ctx->worker_stream_state_binding_ : std::nullopt, mesh_device_->get_devices());
     TT_THROW("Not supported for slow dispatch");
 }
 
 void SDMeshCommandQueue::record_end() {
-    MetalContext::instance(mesh_device_->impl().get_context_id()).validate_worker_stream_state_trace();
+    auto& metal_ctx = MetalContext::instance(mesh_device_->impl().get_context_id());
+    (void)metal_ctx.retain_worker_stream_state_for_trace(mesh_device_->get_devices());
+    metal_ctx.validate_retained_worker_stream_state_trace(std::nullopt, mesh_device_->get_devices());
     TT_THROW("Not supported for slow dispatch");
 }
 
-void SDMeshCommandQueue::enqueue_trace(const MeshTraceId&, bool) {
-    MetalContext::instance(mesh_device_->impl().get_context_id()).validate_worker_stream_state_trace();
+void SDMeshCommandQueue::enqueue_trace(const MeshTraceId& trace_id, bool) {
+    auto& metal_ctx = MetalContext::instance(mesh_device_->impl().get_context_id());
+    (void)metal_ctx.retain_worker_stream_state_for_trace(mesh_device_->get_devices());
+    auto trace_inst = mesh_device_->get_mesh_trace(trace_id);
+    metal_ctx.validate_retained_worker_stream_state_trace(
+        (trace_inst && trace_inst->desc) ? trace_inst->desc->worker_stream_state_binding_ : std::nullopt,
+        mesh_device_->get_devices());
     TT_THROW("Not supported for slow dispatch");
 }
 

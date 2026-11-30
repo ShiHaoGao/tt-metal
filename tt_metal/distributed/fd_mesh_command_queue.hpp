@@ -332,6 +332,7 @@ public:
         ttsl::Span<const uint32_t> workers_per_sub_device) override;
     void record_begin(const MeshTraceId& trace_id, const std::shared_ptr<MeshTraceDescriptor>& ctx) override;
     void record_end() override;
+    void record_abort() override;
     void enqueue_trace(const MeshTraceId& trace_id, bool blocking) override;
     // Enqueue a command list without entering the mesh-trace lifecycle.
     void enqueue_command_list(

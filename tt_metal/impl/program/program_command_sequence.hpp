@@ -112,18 +112,21 @@ struct ProgramCommandSequence {
     CQDispatchGoSignalMcastCmd* mcast_go_signal_cmd_ptr{};
 
     bool prefetcher_cache_used = false;
+    bool has_pre_go_zero_writes = false;
     uint32_t kernel_bins_sizeB = 0;
     uint32_t kernel_bins_base_addr = 0;
     uint32_t runtime_args_sizeB = 0;
 
     uint32_t get_one_shot_fetch_size(bool stall_first, bool stall_before_program, bool send_binary) const {
+        const bool need_wait_barrier = !send_binary || has_pre_go_zero_writes;
         uint32_t one_shot_fetch_size =
             ((stall_before_program || stall_first) ? stall_command_sequences[current_stall_seq_idx].size_bytes() : 0) +
             preamble_command_sequence.size_bytes() + program_config_buffer_command_sequence.size_bytes() +
             runtime_args_sizeB +
             (send_binary ? program_binary_command_sequence.size_bytes() +
                                program_binary_setup_prefetcher_cache_command.size_bytes()
-                         : wait_barrier_command_sequence.size_bytes()) +
+                         : 0) +
+            (need_wait_barrier ? wait_barrier_command_sequence.size_bytes() : 0) +
             launch_msg_command_sequence.size_bytes() + go_msg_command_sequence.size_bytes();
         return one_shot_fetch_size;
     }

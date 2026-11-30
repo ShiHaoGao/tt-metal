@@ -14,6 +14,7 @@
 #include "tt-metalium/core_coord.hpp"
 #include "tt-metalium/hal_types.hpp"     // HalProgrammableCoreType
 #include "tt-metalium/kernel_types.hpp"  // KernelHandle
+#include "tt-metalium/pre_go_zero_spec.hpp"
 #include "tt-metalium/program.hpp"       // KernelGroup
 #include "tt-metalium/mesh_workload.hpp"
 #include "hostdev/remote_dfb_constants.h"  // REMOTE_DFB_OFFSET_NONE
@@ -250,6 +251,8 @@ public:
     tt::worker_stream_state::Owner get_worker_stream_state_owner() const {
         return worker_stream_state_owner_;
     }
+    void set_pre_go_zero_spec(PreGoZeroSpec spec);
+    const PreGoZeroSpec& pre_go_zero_spec() const { return pre_go_zero_spec_; }
     void validate_worker_stream_state() const;
     void bind_worker_stream_state_client(std::shared_ptr<const WorkerStreamStateClient> client);
     void validate_worker_stream_state_client(
@@ -706,6 +709,7 @@ private:
     tt::worker_stream_state::Owner worker_stream_state_owner_ =
         tt::worker_stream_state::Owner::SdkCircularBuffers;
     bool worker_stream_state_owner_frozen_{false};
+    PreGoZeroSpec pre_go_zero_spec_;
     std::shared_ptr<const WorkerStreamStateClient> worker_stream_state_client_;
     friend class distributed::RealtimeProfilerManager;
     friend class ::tt::tt_metal::DispatchTopology;

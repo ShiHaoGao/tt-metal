@@ -42,6 +42,7 @@
 #include "impl/buffers/semaphore.hpp"
 #include "sub_device_types.hpp"
 #include "tt_metal/impl/dispatch/device_command.hpp"
+#include "tt_metal/impl/program/program_execution.hpp"
 #include "tracy/Tracy.hpp"
 #include "tt_metal/distributed/fd_mesh_command_queue.hpp"
 
@@ -96,6 +97,7 @@ void MeshWorkloadImpl::set_finalized(uint32_t max_program_kernels_sizeB, int mes
         auto& program_impl = program.impl();
         metadata.num_program_devices += device_range.shape().mesh_size();
         metadata.runs_on_noc_multicast_only_cores |= program_impl.runs_on_noc_multicast_only_cores();
+        metadata.has_pre_go_zero_writes |= !program_impl.pre_go_zero_spec().empty();
 
         const auto& program_config_sizes = program_impl.get_program_config_sizes();
         if (metadata.program_config_sizes.empty()) {
@@ -252,6 +254,44 @@ void MeshWorkloadImpl::load_binaries(MeshCommandQueue& mesh_cq) {
     }
 }
 
+void MeshWorkloadImpl::ensure_program_binaries_committed(MeshCommandQueue& mesh_cq) {
+    auto* mesh_device = mesh_cq.device();
+    TT_FATAL(mesh_device != nullptr, "Cannot commit a MeshWorkload using a command queue without a MeshDevice");
+    TT_FATAL(!programs_.empty(), "Cannot commit program binaries for an empty MeshWorkload");
+    TT_FATAL(
+        !mesh_cq.trace_id().has_value(),
+        "Cannot commit program binaries for MeshWorkload {} while trace capture is active on CQ {}",
+        id,
+        mesh_cq.id());
+
+    if (mesh_device->get_view().get_devices().empty()) {
+        return;
+    }
+
+    auto& metal_ctx = mesh_device->impl().metal_context();
+    for (const auto& [device_range, program] : programs_) {
+        program.impl().validate_worker_stream_state_client(metal_ctx);
+    }
+
+    auto& env = mesh_device->impl().metal_env();
+    const bool emulated = env.get_cluster().get_target_device_type() == tt::TargetDevice::Emule;
+    if (env.get_rtoptions().get_fast_dispatch() && !emulated) {
+        compile(mesh_device);
+        const ProgramBinaryStatus binary_status = get_program_binary_status(mesh_device->id());
+        if (binary_status == ProgramBinaryStatus::NotSent) {
+            load_binaries(mesh_cq);
+            mesh_cq.finish();
+            set_program_binary_status(mesh_device->id(), ProgramBinaryStatus::Committed);
+        } else if (binary_status == ProgramBinaryStatus::InFlight) {
+            mesh_cq.finish();
+            set_program_binary_status(mesh_device->id(), ProgramBinaryStatus::Committed);
+        }
+        generate_dispatch_commands(mesh_cq);
+    } else if (env.get_cluster().get_target_device_type() == tt::TargetDevice::Mock) {
+        compile(mesh_device);
+    }
+}
+
 std::shared_ptr<MeshBuffer> MeshWorkloadImpl::prepare_for_command_list(MeshCommandQueue& mesh_cq) {
     auto* mesh_device = mesh_cq.device();
     TT_FATAL(mesh_device != nullptr, "Cannot prepare a MeshWorkload using a command queue without a MeshDevice");
@@ -312,6 +352,10 @@ void MeshWorkloadImpl::generate_dispatch_commands(MeshCommandQueue& mesh_cq) {
 
 bool MeshWorkloadImpl::runs_on_noc_multicast_only_cores() {
     return get_finalized_metadata().runs_on_noc_multicast_only_cores;
+}
+
+bool MeshWorkloadImpl::has_pre_go_zero_writes() {
+    return get_finalized_metadata().has_pre_go_zero_writes;
 }
 
 // kernels_ is sized to the programmable-core-type count by finalize_offsets, which reaches this
@@ -521,6 +565,15 @@ std::unordered_map<MeshCoordinateRange, Program>& MeshWorkload::get_programs() {
 
 const std::unordered_map<MeshCoordinateRange, Program>& MeshWorkload::get_programs() const {
     return pimpl_->get_programs();
+}
+
+void MeshWorkload::ensure_program_binaries_committed(MeshCommandQueue& mesh_cq) {
+    auto* mesh_device = mesh_cq.device();
+    std::optional<::tt::tt_metal::detail::ProgramExecution::Preparation> niu_preparation;
+    if (mesh_device != nullptr && !mesh_device->get_view().get_devices().empty()) {
+        niu_preparation.emplace(::tt::tt_metal::detail::ProgramExecution::reserve_workload(*mesh_device, *this));
+    }
+    pimpl_->ensure_program_binaries_committed(mesh_cq);
 }
 
 // For testing purposes only

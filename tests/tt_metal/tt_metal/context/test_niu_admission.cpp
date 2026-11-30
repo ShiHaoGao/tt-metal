@@ -51,11 +51,14 @@ TEST_F(NiuLedgerTest, SelectorSubleasesUseOnlyTheirActualAllocationMask) {
     ASSERT_TRUE(occupied) << error;
     ASSERT_TRUE(allocation) << error;
     NiuSelectorLeaseBook selectors(allocation->selections);
+    EXPECT_FALSE(selectors.has_any_leased());
     EXPECT_FALSE(selectors.acquire(b));
+    EXPECT_FALSE(selectors.has_any_leased());
     NiuSelectorMask observed;
     for (unsigned item = 0; item != 4; ++item) {
         auto selector = selectors.acquire(a);
         ASSERT_TRUE(selector);
+        EXPECT_TRUE(selectors.has_any_leased());
         ASSERT_LT(*selector, niu_selector_count);
         EXPECT_TRUE(allocation->selections[0].selectors.test(*selector));
         EXPECT_FALSE(occupied->selections[0].selectors.test(*selector));

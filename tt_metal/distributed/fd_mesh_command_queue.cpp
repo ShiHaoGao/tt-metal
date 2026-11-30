@@ -612,10 +612,16 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
 
     if (sysmem_manager.get_bypass_mode()) {
         TT_FATAL(!blocking, "Blocking is not supported when recording a trace.");
+        MetalContext::instance(mesh_device_->impl().get_context_id())
+            .validate_retained_worker_stream_state_trace(
+                trace_ctx_ ? trace_ctx_->worker_stream_state_binding_ : std::nullopt, mesh_device_->get_devices());
+        auto niu_snapshot = niu_execution->snapshot(std::array{sub_device_id});
         trace_nodes_.push_back(MeshTraceNode{});
         auto& trace_node = trace_nodes_.back();
+        const uint32_t max_program_kernels_sizeB =
+            mesh_workload.impl().get_finalized_metadata().max_program_kernels_sizeB;
         bool use_prefetcher_cache =
-            mesh_workload.impl().get_finalized_metadata().max_program_kernels_sizeB <= this->prefetcher_cache_sizeB_;
+            max_program_kernels_sizeB && max_program_kernels_sizeB <= this->prefetcher_cache_sizeB_;
         for (auto& [device_range, program] : mesh_workload.get_programs()) {
             trace_node.trace_nodes.push_back(std::pair<MeshCoordinateRange, TraceNode>(
                 device_range,
@@ -623,7 +629,7 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         }
         trace_node.multicast_go_signals = mcast_go_signals;
         trace_node.sub_device_id = sub_device_id;
-        trace_ctx_->niu_footprints_.push_back(niu_execution->snapshot(std::array{sub_device_id}));
+        trace_ctx_->niu_footprints_.push_back(std::move(niu_snapshot));
         return;
     }
 
@@ -667,6 +673,9 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         if (it != cross_node_program_completion_counts_[*sub_device_id].end()) {
             program_ordering_sync_count = std::max(program_ordering_sync_count, it->second);
         }
+    }
+    if (mesh_workload.impl().has_pre_go_zero_writes()) {
+        program_ordering_sync_count = std::max(program_ordering_sync_count, expected_num_workers_completed);
     }
 
     const auto& program_config_sizes = mesh_workload.impl().get_program_config_sizes();
@@ -1580,14 +1589,18 @@ void FDMeshCommandQueue::write_go_signal_sequences_to_unused_sub_grids(
 }
 
 void FDMeshCommandQueue::enqueue_trace(const MeshTraceId& trace_id, bool blocking) {
-    MetalContext::instance(mesh_device_->impl().get_context_id()).validate_worker_stream_state_trace();
+    auto& metal_ctx = MetalContext::instance(mesh_device_->impl().get_context_id());
+    (void)metal_ctx.retain_worker_stream_state_for_trace(mesh_device_->get_devices());
     auto lock = lock_api_function_();
     TT_FATAL(!thread_exception_state_.load(std::memory_order_acquire), "Cannot replay through a poisoned FD queue");
     in_use_ = true;
     auto trace_inst = mesh_device_->get_mesh_trace(trace_id);
     TT_FATAL(trace_inst != nullptr, "Cannot replay an unknown mesh trace");
+    metal_ctx.validate_retained_worker_stream_state_trace(
+        trace_inst->desc->worker_stream_state_binding_, mesh_device_->get_devices());
     auto niu_execution = ::tt::tt_metal::detail::ProgramExecution::reserve_replay(
         *mesh_device_, trace_inst->desc->niu_footprints_, trace_inst->desc->sub_device_ids);
+    auto niu_failure = niu_execution->watch_failure();
     submit_replay_buffer(trace_inst->desc->descriptors, trace_inst->desc->sub_device_ids,
                          *trace_inst->mesh_buffer, niu_execution);
     if (blocking) {
@@ -1647,7 +1660,11 @@ void FDMeshCommandQueue::submit_replay_buffer(
 
     niu_executions_.reserve(niu_executions_.size() + 1);
     NiuExecution niu_pending{sub_device_ids, niu_execution};
-    auto niu_submission = niu_execution->issue();
+    if (niu_execution->is_replay_managed()) {
+        niu_pending.managed_group = niu_execution->replay_group_key();
+    }
+    auto niu_submission =
+        niu_pending.managed_group ? niu_execution->issue(*niu_pending.managed_group) : niu_execution->issue();
     if (niu_execution->state == ::tt::tt_metal::detail::ProgramExecution::State::Issued)
         niu_executions_.push_back(std::make_shared<NiuExecution>(std::move(niu_pending)));
     for (auto* device : mesh_device_->get_devices()) {
@@ -1668,7 +1685,9 @@ void FDMeshCommandQueue::submit_replay_buffer(
 }
 
 void FDMeshCommandQueue::record_begin(const MeshTraceId& trace_id, const std::shared_ptr<MeshTraceDescriptor>& ctx) {
-    MetalContext::instance(mesh_device_->impl().get_context_id()).validate_worker_stream_state_trace();
+    auto& metal_ctx = MetalContext::instance(mesh_device_->impl().get_context_id());
+    metal_ctx.validate_retained_worker_stream_state_trace(
+        ctx ? ctx->worker_stream_state_binding_ : std::nullopt, mesh_device_->get_devices());
     auto lock = lock_api_function_();
     ctx->niu_footprints_.clear();
     auto capture = ::tt::tt_metal::detail::ProgramExecution::reserve_dispatch(*mesh_device_, {});
@@ -1692,8 +1711,10 @@ void FDMeshCommandQueue::record_begin(const MeshTraceId& trace_id, const std::sh
 }
 
 void FDMeshCommandQueue::record_end() {
-    MetalContext::instance(mesh_device_->impl().get_context_id()).validate_worker_stream_state_trace();
     MetalContext& metal_ctx = MetalContext::instance(mesh_device_->impl().get_context_id());
+    (void)metal_ctx.retain_worker_stream_state_for_trace(mesh_device_->get_devices());
+    metal_ctx.validate_retained_worker_stream_state_trace(
+        trace_ctx_ ? trace_ctx_->worker_stream_state_binding_ : std::nullopt, mesh_device_->get_devices());
     const auto& hal = metal_ctx.hal();
 
     // At the beginning of the trace, expected_num_workers_completed is 0 on all devices on for each sub-device in the
@@ -1955,6 +1976,32 @@ void FDMeshCommandQueue::record_end() {
 
     // Trace has modified the prefetcher cache manager so reset it first and then swap to restore the state as before
     // the recording
+    this->reset_prefetcher_cache_manager();
+    swap(this->dummy_prefetcher_cache_manager_, this->prefetcher_cache_manager_);
+}
+
+void FDMeshCommandQueue::record_abort() {
+    auto lock = lock_api_function_();
+    if (!trace_id_.has_value()) {
+        return;
+    }
+    trace_nodes_.clear();
+    trace_id_ = std::nullopt;
+    trace_ctx_ = nullptr;
+
+    trace_dispatch::load_host_dispatch_state(
+        mesh_device_->num_sub_devices(),
+        cq_shared_state_->worker_launch_message_buffer_state,
+        expected_num_workers_completed_,
+        config_buffer_mgr_,
+        worker_launch_message_buffer_state_reset_,
+        expected_num_workers_completed_reset_,
+        config_buffer_mgr_reset_);
+
+    for (auto* device : mesh_device_->get_devices()) {
+        device->sysmem_manager().set_bypass_mode(/*enable*/ false, /*clear*/ true);
+    }
+
     this->reset_prefetcher_cache_manager();
     swap(this->dummy_prefetcher_cache_manager_, this->prefetcher_cache_manager_);
 }

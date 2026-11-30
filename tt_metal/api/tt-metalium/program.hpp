@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <vector>
+#include <tt-metalium/pre_go_zero_spec.hpp>
 #include "hostdev/worker_stream_state_contract.h"
 
 namespace tt::tt_metal {
@@ -56,6 +57,9 @@ public:
     // ownership requires an admitted firmware provider and exclusive lifetime.
     void set_worker_stream_state_owner(tt::worker_stream_state::Owner owner);
     tt::worker_stream_state::Owner get_worker_stream_state_owner() const;
+
+    void set_pre_go_zero_spec(PreGoZeroSpec spec);
+    const PreGoZeroSpec& pre_go_zero_spec() const;
 
     //////////////////////////////
     // Buffer related functions:

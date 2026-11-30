@@ -3813,6 +3813,10 @@ struct NativeFirmwarePublicationTestAccess {
         admission.publish_boots_locked({{chip, loaded}}, {{chip, ledger}});
     }
     static void withdraw(NiuAdmission& admission, ChipId chip) { admission.withdraw_device(chip); }
+    static std::optional<NiuAdmission::SelectorLease> lease_selector(
+        const NiuAdmission::Allocation& allocation, const NiuKey& niu) {
+        return allocation.acquire_selector(niu);
+    }
 };
 }  // namespace detail
 
@@ -3930,6 +3934,355 @@ TEST_F(NiuInfrastructureTest, LoadedFirmwareWithdrawInvalidatesOldHandleAndSameB
 
     detail::NativeFirmwarePublicationTestAccess::withdraw(context->niu_admission(), chip);
     EXPECT_FALSE(fw2->live());
+}
+
+struct ManagedTraceElf {
+    static constexpr size_t sections_offset = 0x200;
+    std::vector<std::byte> bytes = std::vector<std::byte>(sections_offset + 8 * sizeof(Elf32_Shdr));
+
+    template <class T>
+    void put(size_t offset, const T& value) {
+        std::memcpy(bytes.data() + offset, &value, sizeof(value));
+    }
+
+    ManagedTraceElf(uint8_t kind, uint8_t role) {
+        Elf32_Ehdr header{};
+        std::memcpy(header.e_ident, ELFMAG, SELFMAG);
+        header.e_ident[EI_CLASS] = ELFCLASS32;
+        header.e_ident[EI_DATA] = ELFDATA2LSB;
+        header.e_ident[EI_VERSION] = EV_CURRENT;
+        header.e_type = ET_EXEC;
+        header.e_machine = EM_RISCV;
+        header.e_version = EV_CURRENT;
+        header.e_entry = 0x1000;
+        header.e_phoff = sizeof(header);
+        header.e_phnum = 2;
+        header.e_phentsize = sizeof(Elf32_Phdr);
+        header.e_ehsize = sizeof(header);
+        header.e_shoff = sections_offset;
+        header.e_shnum = 8;
+        header.e_shentsize = sizeof(Elf32_Shdr);
+        header.e_shstrndx = 4;
+        put(0, header);
+        put(sizeof(header), Elf32_Phdr{PT_LOAD, 0x80, 0x1000, 0x1000, 4, 4, PF_R | PF_X, 4});
+        put(sizeof(header) + sizeof(Elf32_Phdr),
+            Elf32_Phdr{PT_LOAD, 0x84, 0x2000, 0x1004, 4, 4, PF_R | PF_W, 4});
+        put(0x80, uint32_t{0x00008067});
+        put(0x84, uint32_t{0x12345678});
+        put(0x90, tt_native_image_record{
+                      TT_NATIVE_IMAGE_MAGIC,
+                      TT_NATIVE_IMAGE_ABI_VERSION,
+                      kind,
+                      role,
+                      TT_NATIVE_ARCH_BLACKHOLE,
+                      kind == TT_NATIVE_IMAGE_KERNEL ? TT_NATIVE_LOADING_CONTIGUOUS_XIP : TT_NATIVE_LOADING_DISCRETE,
+                      TT_NATIVE_PROFILE_ABSENT,
+                      TT_NATIVE_PRINT_ABSENT,
+                      1,
+                      TT_NATIVE_WORKER_STREAM_SDK,
+                      0});
+        constexpr char names[] = "\0.text\0.data\0.tt_native_image\0.shstrtab\0.symtab\0.strtab\0.rela.text\0";
+        std::memcpy(bytes.data() + 0x100, names, sizeof(names));
+        put(sections_offset + sizeof(Elf32_Shdr),
+            Elf32_Shdr{1, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0x1000, 0x80, 4, 0, 0, 4, 0});
+        put(sections_offset + 2 * sizeof(Elf32_Shdr),
+            Elf32_Shdr{7, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0x2000, 0x84, 4, 0, 0, 4, 0});
+        put(sections_offset + 3 * sizeof(Elf32_Shdr), Elf32_Shdr{13, SHT_PROGBITS, 0, 0, 0x90, 16, 0, 0, 4, 0});
+        put(sections_offset + 4 * sizeof(Elf32_Shdr),
+            Elf32_Shdr{30, SHT_STRTAB, 0, 0, 0x100, sizeof(names), 0, 0, 1, 0});
+        put(sections_offset + 5 * sizeof(Elf32_Shdr),
+            Elf32_Shdr{40, SHT_SYMTAB, 0, 0, 0x150, sizeof(Elf32_Sym), 6, 1, 4, sizeof(Elf32_Sym)});
+        put(sections_offset + 6 * sizeof(Elf32_Shdr), Elf32_Shdr{48, SHT_STRTAB, 0, 0, 0x170, 1, 0, 0, 1, 0});
+        put(sections_offset + 7 * sizeof(Elf32_Shdr),
+            Elf32_Shdr{56, SHT_RELA, 0, 0, 0x180, 0, 5, 1, 4, sizeof(Elf32_Rela)});
+    }
+
+    void add_metadata(std::span<const std::byte> payload, std::string_view section_name) {
+        Elf32_Ehdr header{};
+        std::memcpy(&header, bytes.data(), sizeof(header));
+        std::array<Elf32_Shdr, 8> sections{};
+        std::memcpy(sections.data(), bytes.data() + header.e_shoff, sizeof(sections));
+        const auto names_section = sections[header.e_shstrndx];
+        std::string names(
+            reinterpret_cast<const char*>(bytes.data() + names_section.sh_offset), names_section.sh_size);
+        const auto name_offset = names.size();
+        names.append(section_name);
+        names.push_back('\0');
+        const size_t names_offset = std::max<size_t>(0x500, (0x400 + payload.size() + 0xff) & ~size_t{0xff});
+        const size_t table_offset = std::max<size_t>(0x600, (names_offset + names.size() + 0xff) & ~size_t{0xff});
+        bytes.resize(table_offset + 9 * sizeof(Elf32_Shdr));
+        std::memcpy(bytes.data() + 0x400, payload.data(), payload.size());
+        std::memcpy(bytes.data() + names_offset, names.data(), names.size());
+        sections[header.e_shstrndx].sh_offset = names_offset;
+        sections[header.e_shstrndx].sh_size = names.size();
+        std::memcpy(bytes.data() + table_offset, sections.data(), sizeof(sections));
+        put(table_offset + 8 * sizeof(Elf32_Shdr),
+            Elf32_Shdr{
+                static_cast<uint32_t>(name_offset),
+                SHT_PROGBITS,
+                0,
+                0,
+                0x400,
+                static_cast<uint32_t>(payload.size()),
+                0,
+                0,
+                4,
+                0});
+        header.e_shoff = table_offset;
+        header.e_shnum = 9;
+        put(0, header);
+    }
+};
+
+std::pair<experimental::FirmwareBundle, experimental::KernelElfImage> make_managed_trace_firmware_and_kernel() {
+    std::array<ManagedTraceElf, TT_NATIVE_ROLE_COUNT> firmware{
+        ManagedTraceElf{TT_NATIVE_IMAGE_FIRMWARE, 0},
+        ManagedTraceElf{TT_NATIVE_IMAGE_FIRMWARE, 1},
+        ManagedTraceElf{TT_NATIVE_IMAGE_FIRMWARE, 2},
+        ManagedTraceElf{TT_NATIVE_IMAGE_FIRMWARE, 3},
+        ManagedTraceElf{TT_NATIVE_IMAGE_FIRMWARE, 4}};
+    for (uint8_t role = 0; role != firmware.size(); ++role) {
+        const tt_niu_handoff_record record{
+            TT_NIU_HANDOFF_MAGIC,
+            TT_NIU_HANDOFF_VERSION,
+            TT_NIU_HANDOFF_RECORD_BYTES,
+            role,
+            TT_NATIVE_ARCH_BLACKHOLE,
+            2,
+            16,
+            TT_NIU_HANDOFF_LAYOUT_VERSION,
+            TT_NIU_HANDOFF_PROTOCOL,
+            0xb040,
+            TT_NIU_HANDOFF_L1_BYTES,
+            0x9520,
+            TT_NIU_HANDOFF_COUNTER_BYTES,
+            TT_NIU_HANDOFF_COUNTER_CONTRACT,
+            TT_NIU_HANDOFF_PROCESSOR_MASK,
+            TT_NIU_HANDOFF_REQUEST_OFFSET,
+            TT_NIU_HANDOFF_REQUEST_BYTES,
+            TT_NIU_HANDOFF_RECEIPT_OFFSET,
+            TT_NIU_HANDOFF_RECEIPT_BYTES,
+            TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1};
+        firmware[role].add_metadata(std::as_bytes(std::span(&record, 1)), ".tt_niu_handoff");
+    }
+    auto bundle = experimental::FirmwareBundle::from_images(
+        {firmware[0].bytes, firmware[1].bytes, firmware[2].bytes, firmware[3].bytes, firmware[4].bytes});
+    const tt_native_noc_record header{
+        TT_NATIVE_NOC_MAGIC,
+        TT_NATIVE_NOC_ABI_VERSION,
+        static_cast<uint16_t>(sizeof(tt_native_noc_record) + sizeof(tt_native_noc_window)),
+        TT_NATIVE_ROLE_BRISC,
+        TT_NATIVE_ARCH_BLACKHOLE,
+        0,
+        TT_NIU_TRAFFIC_TRACKED_ISSUING_NIU_V1,
+        0,
+        0,
+        0,
+        TT_NATIVE_NOC_PAYLOAD_WORKER_L1_NONPOSTED,
+        1,
+        TT_NATIVE_NOC_WINDOW_BYTES};
+    const tt_native_noc_window window{1, 3, 0, 64, 64, TT_NATIVE_NOC_WINDOW_READ, TT_NATIVE_NOC_WINDOW_RUNTIME_ENDPOINT, 1, 0};
+    std::vector<std::byte> metadata(header.record_bytes);
+    std::memcpy(metadata.data(), &header, sizeof(header));
+    std::memcpy(metadata.data() + sizeof(header), &window, sizeof(window));
+    ManagedTraceElf kernel_elf(TT_NATIVE_IMAGE_KERNEL, TT_NATIVE_ROLE_BRISC);
+    kernel_elf.add_metadata(metadata, TT_NATIVE_NOC_SECTION);
+    auto kernel_img = experimental::KernelElfImage::from_bytes(kernel_elf.bytes, bundle);
+    return {std::move(bundle), std::move(kernel_img)};
+}
+
+TEST_F(L1AllocationPinTest, StatelessManagedInvocationSupportsTraceCaptureReplayAndPinRevalidation) {
+    auto [bundle, kernel_img] = make_managed_trace_firmware_and_kernel();
+    std::vector<std::shared_ptr<detail::NiuLedger>> ledgers;
+    for (auto* dev : mesh->get_devices()) {
+        auto ledger = std::make_shared<detail::NiuLedger>();
+        auto loaded = detail::NativeFirmwarePublicationTestAccess::make_loaded(bundle, ledger);
+        detail::NativeFirmwarePublicationTestAccess::publish(context->niu_admission(), dev->id(), loaded, ledger);
+        ledgers.push_back(std::move(ledger));
+    }
+
+    distributed::DeviceLocalBufferConfig local_cfg;
+    local_cfg.page_size = 1024;
+    local_cfg.buffer_type = BufferType::L1;
+    local_cfg.sharding_args = l1_pin_sharding();
+    auto l1_buf = distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{2048}, local_cfg, mesh.get());
+
+    const CoreRangeSet cores(CoreRange({0, 0}, {1, 0}));
+    Program program(std::make_shared<detail::ProgramImpl>(*context_id));
+    program.set_pre_go_zero_spec(PreGoZeroSpec{
+        .l1_regions = {PreGoL1ZeroRegion{.cores = cores, .l1_address = 0x100000, .size_bytes = 32}},
+        .stream_counters = {PreGoStreamCounterZero{.cores = cores, .reg_address = 0xFFB40000}},
+    });
+    const auto kernel_handle = experimental::CreateKernelFromElf(
+        program, cores, experimental::NativeDataMovementConfig{kernel_img, NOC::NOC_0, NOC_MODE::DM_DYNAMIC_NOC});
+    auto kernel_ptr = program.impl().get_kernel(kernel_handle);
+
+    // Populate runtime args matching the L1 payload tuple on chip 0/1 (identical lockstep per-core addresses).
+    for (const CoreCoord issuer : {CoreCoord{0, 0}, CoreCoord{1, 0}}) {
+        const distributed::MeshCoordinate coord0{0, 0};
+        auto* dev0 = mesh->impl().get_device(coord0);
+        const auto ep = dev0->virtual_noc0_coordinate(0, dev0->worker_core_from_logical_core(issuer));
+        const auto base = experimental::per_core_allocation::get_per_core_address(*l1_buf->get_device_buffer(coord0), issuer);
+        SetRuntimeArgs(program, kernel_handle, issuer, {0, 0, 0, ep.x, ep.y, static_cast<uint32_t>(base)});
+    }
+
+    distributed::MeshWorkload work;
+    work.add_program(
+        distributed::MeshCoordinateRange(distributed::MeshCoordinate{0, 0}, distributed::MeshCoordinate{0, 1}),
+        std::move(program));
+    auto& bound_program = work.get_programs().begin()->second;
+
+    std::vector<AllocatorImpl::L1AllocationPin> pins;
+    std::vector<detail::ProgramExecution::NativePayloadRequest> requests;
+    for (uint32_t c = 0; c != 2; ++c) {
+        const distributed::MeshCoordinate coord{0, c};
+        auto* dev = mesh->impl().get_device(coord);
+        for (const CoreCoord issuer : {CoreCoord{0, 0}, CoreCoord{1, 0}}) {
+            auto pin = dev->allocator_impl()->pin_l1(l1_buf, coord, issuer, BufferRegion{0, 64});
+            const auto ep = dev->virtual_noc0_coordinate(0, dev->worker_core_from_logical_core(issuer));
+            const auto base =
+                experimental::per_core_allocation::get_per_core_address(*l1_buf->get_device_buffer(coord), issuer);
+            requests.push_back({
+                .program = &bound_program,
+                .kernel = kernel_ptr,
+                .role = experimental::TensixKernelRole::Brisc,
+                .window = 0,
+                .coordinate = coord,
+                .issuer = issuer,
+                .arguments = {ep.x, ep.y, static_cast<uint32_t>(base)},
+                .allocation = pin.view(),
+            });
+            pins.push_back(std::move(pin));
+        }
+    }
+
+    const std::array workloads{&work};
+    auto projection =
+        detail::ProgramExecution::prepare_native_payload_projection(*mesh, workloads, std::move(requests));
+    auto batch = projection.inspect();
+    auto invocation =
+        detail::ProgramExecution::acquire_managed(*mesh, workloads, std::move(projection), std::move(batch));
+    ASSERT_NE(invocation, nullptr);
+
+    auto& cq = mesh->mesh_command_queue();
+    EXPECT_NO_THROW(work.ensure_program_binaries_committed(cq));
+
+    // Capture trace while `invocation` remains live in caller scope.
+    const auto tid = distributed::BeginTraceCapture(mesh.get(), 0);
+    EXPECT_NO_THROW(distributed::EnqueueMeshWorkload(cq, work, false));
+    EXPECT_NO_THROW(mesh->end_mesh_trace(0, tid));
+
+    // Captured invocation cannot be re-submitted directly outside trace replay.
+    EXPECT_THROW(distributed::EnqueueMeshWorkload(cq, work, false), std::runtime_error);
+
+    // Repeated replays re-admit cleanly without poisoning NIUs, even while `invocation` is still in scope.
+    EXPECT_NO_THROW(mesh->replay_mesh_trace(0, tid, false));
+    EXPECT_NO_THROW(mesh->replay_mesh_trace(0, tid, false));
+    invocation.reset();
+    EXPECT_NO_THROW(mesh->replay_mesh_trace(0, tid, false));
+
+    // Releasing one L1 payload pin invalidates replay re-admission.
+    pins.pop_back();
+    EXPECT_THROW(mesh->replay_mesh_trace(0, tid, false), std::runtime_error);
+
+    EXPECT_NO_THROW(mesh->release_mesh_trace(tid));
+    for (auto* dev : mesh->get_devices()) {
+        detail::NativeFirmwarePublicationTestAccess::withdraw(context->niu_admission(), dev->id());
+    }
+}
+
+TEST_F(L1AllocationPinTest, ManagedInvocationWithDynamicSelectorLeaseRejectsTraceCapture) {
+    auto [bundle, kernel_img] = make_managed_trace_firmware_and_kernel();
+    for (auto* dev : mesh->get_devices()) {
+        auto ledger = std::make_shared<detail::NiuLedger>();
+        auto loaded = detail::NativeFirmwarePublicationTestAccess::make_loaded(bundle, ledger);
+        detail::NativeFirmwarePublicationTestAccess::publish(context->niu_admission(), dev->id(), loaded, ledger);
+    }
+
+    distributed::DeviceLocalBufferConfig local_cfg;
+    local_cfg.page_size = 1024;
+    local_cfg.buffer_type = BufferType::L1;
+    local_cfg.sharding_args = l1_pin_sharding();
+    auto l1_buf = distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{2048}, local_cfg, mesh.get());
+
+    const CoreRangeSet cores(CoreRange({0, 0}, {1, 0}));
+    Program program(std::make_shared<detail::ProgramImpl>(*context_id));
+    const auto kernel_handle = experimental::CreateKernelFromElf(
+        program, cores, experimental::NativeDataMovementConfig{kernel_img, NOC::NOC_0, NOC_MODE::DM_DYNAMIC_NOC});
+    auto kernel_ptr = program.impl().get_kernel(kernel_handle);
+    for (const CoreCoord issuer : {CoreCoord{0, 0}, CoreCoord{1, 0}}) {
+        const distributed::MeshCoordinate coord0{0, 0};
+        auto* dev0 = mesh->impl().get_device(coord0);
+        const auto ep = dev0->virtual_noc0_coordinate(0, dev0->worker_core_from_logical_core(issuer));
+        const auto base = experimental::per_core_allocation::get_per_core_address(*l1_buf->get_device_buffer(coord0), issuer);
+        SetRuntimeArgs(program, kernel_handle, issuer, {0, 0, 0, ep.x, ep.y, static_cast<uint32_t>(base)});
+    }
+
+    distributed::MeshWorkload work;
+    work.add_program(
+        distributed::MeshCoordinateRange(distributed::MeshCoordinate{0, 0}, distributed::MeshCoordinate{0, 1}),
+        std::move(program));
+    auto& bound_program = work.get_programs().begin()->second;
+
+    std::vector<AllocatorImpl::L1AllocationPin> pins;
+    std::vector<detail::ProgramExecution::NativePayloadRequest> requests;
+    for (uint32_t c = 0; c != 2; ++c) {
+        const distributed::MeshCoordinate coord{0, c};
+        auto* dev = mesh->impl().get_device(coord);
+        for (const CoreCoord issuer : {CoreCoord{0, 0}, CoreCoord{1, 0}}) {
+            auto pin = dev->allocator_impl()->pin_l1(l1_buf, coord, issuer, BufferRegion{0, 64});
+            const auto ep = dev->virtual_noc0_coordinate(0, dev->worker_core_from_logical_core(issuer));
+            const auto base =
+                experimental::per_core_allocation::get_per_core_address(*l1_buf->get_device_buffer(coord), issuer);
+            requests.push_back({
+                .program = &bound_program,
+                .kernel = kernel_ptr,
+                .role = experimental::TensixKernelRole::Brisc,
+                .window = 0,
+                .coordinate = coord,
+                .issuer = issuer,
+                .arguments = {ep.x, ep.y, static_cast<uint32_t>(base)},
+                .allocation = pin.view(),
+            });
+            pins.push_back(std::move(pin));
+        }
+    }
+
+    const std::array workloads{&work};
+    auto projection =
+        detail::ProgramExecution::prepare_native_payload_projection(*mesh, workloads, std::move(requests));
+    auto batch = projection.inspect();
+    auto invocation =
+        detail::ProgramExecution::acquire_managed(*mesh, workloads, std::move(projection), std::move(batch));
+    ASSERT_NE(invocation, nullptr);
+    ASSERT_FALSE(invocation->allocation().selections().empty());
+
+    // Claim a dynamic selector lease from the allocation.
+    const auto first_niu = invocation->allocation().selections().front().niu;
+    auto selector_lease =
+        detail::NativeFirmwarePublicationTestAccess::lease_selector(invocation->allocation(), first_niu);
+    ASSERT_TRUE(selector_lease.has_value());
+    EXPECT_TRUE(invocation->allocation().has_leased_selectors());
+
+    auto& cq = mesh->mesh_command_queue();
+    EXPECT_NO_THROW(work.ensure_program_binaries_committed(cq));
+
+    const auto tid = distributed::BeginTraceCapture(mesh.get(), 0);
+    try {
+        distributed::EnqueueMeshWorkload(cq, work, false);
+        FAIL() << "ManagedInvocation with dynamic SelectorLease must reject trace capture";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string(error.what()).find("SelectorLease or ItemWitnessLease"), std::string::npos)
+            << error.what();
+    }
+    EXPECT_NO_THROW(mesh->end_mesh_trace(0, tid));
+    EXPECT_NO_THROW(mesh->release_mesh_trace(tid));
+
+    selector_lease.reset();
+    invocation.reset();
+    for (auto* dev : mesh->get_devices()) {
+        detail::NativeFirmwarePublicationTestAccess::withdraw(context->niu_admission(), dev->id());
+    }
 }
 
 }  // namespace

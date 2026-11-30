@@ -54,6 +54,15 @@ std::optional<uint8_t> NiuSelectorLeaseBook::acquire(const NiuKey& niu) {
     }
 }
 
+bool NiuSelectorLeaseBook::has_any_leased() const noexcept {
+    for (const auto& [_, selection] : selections_) {
+        if (selection.leased.load(std::memory_order_acquire) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 namespace {
 bool valid_niu(const NiuKey& key) {
     return key.chip >= 0 && (key.noc == NiuNoc::Noc0 || key.noc == NiuNoc::Noc1);

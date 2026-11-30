@@ -498,7 +498,7 @@ std::vector<SystemMemoryCQInterface>& SystemMemoryManager::get_cq_interfaces() {
 
 void* SystemMemoryManager::issue_queue_reserve(uint32_t cmd_size_B, const uint8_t cq_id) {
     if (is_mock_device()) {
-        thread_local std::array<char, 65536> dummy_buffer{};
+        alignas(64) thread_local std::array<char, 65536> dummy_buffer{};
         return dummy_buffer.data();
     }
 

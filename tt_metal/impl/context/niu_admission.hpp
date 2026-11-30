@@ -86,6 +86,7 @@ class NiuSelectorLeaseBook final {
 public:
     explicit NiuSelectorLeaseBook(std::span<const NiuSelection> selections);
     std::optional<uint8_t> acquire(const NiuKey& niu);
+    bool has_any_leased() const noexcept;
 
 private:
     struct Selection {
@@ -225,9 +226,13 @@ public:
         Allocation& operator=(const Allocation&) = delete;
         Allocation& operator=(Allocation&&) = delete;
         std::span<const detail::NiuSelection> selections() const { return selections_; }
+        bool has_leased_selectors() const noexcept {
+            return selector_book_ != nullptr && selector_book_->has_any_leased();
+        }
     private:
         friend class NiuAdmission;
         friend class detail::ProgramExecution;
+        friend struct detail::NativeFirmwarePublicationTestAccess;
         std::optional<SelectorLease> acquire_selector(const detail::NiuKey& niu) const;
         Allocation(Token token, std::vector<detail::NiuSelection> selections) :
             token_(std::move(token)),

@@ -2117,6 +2117,146 @@ private:
     std::vector<HostMemDeviceCommand> kernel_bins_unicast_cmds;
 };
 
+class PreGoZeroCommandGenerator {
+public:
+    void construct_commands(
+        const MetalContext& metal_ctx,
+        IDevice* device,
+        const CommandConstants& constants,
+        const ProgramImpl& program,
+        DeviceCommandCalculator& calculator) {
+        const auto& spec = program.pre_go_zero_spec();
+        if (spec.empty()) {
+            return;
+        }
+        const auto& hal = metal_ctx.hal();
+        const uint32_t pcie_alignment = hal.get_alignment(HalMemType::HOST);
+        const uint32_t l1_alignment = hal.get_alignment(HalMemType::L1);
+        const uint32_t cmd_header_bytes =
+            static_cast<uint32_t>(sizeof(CQPrefetchCmd) + sizeof(CQDispatchCmdLarge));
+        const uint32_t aligned_max_prefetch =
+            (constants.max_prefetch_command_size / pcie_alignment) * pcie_alignment;
+        TT_FATAL(
+            aligned_max_prefetch >= cmd_header_bytes + l1_alignment,
+            "max_prefetch_command_size ({}) is too small for PreGoZeroSpec write_linear commands",
+            constants.max_prefetch_command_size);
+        const uint32_t max_l1_chunk_bytes =
+            ((aligned_max_prefetch - cmd_header_bytes) / l1_alignment) * l1_alignment;
+
+        for (const auto& region : spec.l1_regions) {
+            TT_FATAL(!region.cores.empty(), "PreGoL1ZeroRegion cores must not be empty");
+            TT_FATAL(region.size_bytes > 0, "PreGoL1ZeroRegion size_bytes must be > 0");
+            TT_FATAL(
+                region.l1_address % l1_alignment == 0,
+                "PreGoL1ZeroRegion l1_address (0x{:x}) must be aligned to L1 alignment ({} bytes)",
+                region.l1_address,
+                l1_alignment);
+            TT_FATAL(
+                region.size_bytes % sizeof(uint32_t) == 0,
+                "PreGoL1ZeroRegion size_bytes ({}) must be a multiple of 4 bytes",
+                region.size_bytes);
+            std::vector<multicast_transfer_info> dst_noc_multicast_info =
+                extract_dst_noc_multicast_info(device, region.cores.ranges(), CoreType::WORKER);
+            for (const auto& dst_noc_info : dst_noc_multicast_info) {
+                const auto& core_range = std::get<CoreRange>(dst_noc_info.cores);
+                const bool is_multicast = dst_noc_info.num_dests > 1;
+                const uint32_t noc_xy_addr =
+                    is_multicast ? device->get_noc_multicast_encoding(constants.noc_index, core_range)
+                                 : device->get_noc_unicast_encoding(constants.noc_index, core_range.start_coord);
+                const uint8_t num_mcast_dests =
+                    is_multicast ? static_cast<uint8_t>(dst_noc_info.num_dests) : uint8_t{0};
+                uint32_t offset = 0;
+                while (offset < region.size_bytes) {
+                    const uint32_t chunk_bytes = std::min(region.size_bytes - offset, max_l1_chunk_bytes);
+                    max_zero_payload_bytes_ = std::max(max_zero_payload_bytes_, chunk_bytes);
+                    append_write_cmd(
+                        calculator, num_mcast_dests, noc_xy_addr, region.l1_address + offset, chunk_bytes);
+                    offset += chunk_bytes;
+                }
+            }
+        }
+
+        for (const auto& counter : spec.stream_counters) {
+            TT_FATAL(!counter.cores.empty(), "PreGoStreamCounterZero cores must not be empty");
+            TT_FATAL(
+                counter.reg_address % sizeof(uint32_t) == 0,
+                "PreGoStreamCounterZero reg_address (0x{:x}) must be 4-byte aligned",
+                counter.reg_address);
+            std::vector<multicast_transfer_info> dst_noc_multicast_info =
+                extract_dst_noc_multicast_info(device, counter.cores.ranges(), CoreType::WORKER);
+            for (const auto& dst_noc_info : dst_noc_multicast_info) {
+                const auto& core_range = std::get<CoreRange>(dst_noc_info.cores);
+                const bool is_multicast = dst_noc_info.num_dests > 1;
+                const uint32_t noc_xy_addr =
+                    is_multicast ? device->get_noc_multicast_encoding(constants.noc_index, core_range)
+                                 : device->get_noc_unicast_encoding(constants.noc_index, core_range.start_coord);
+                const uint8_t num_mcast_dests =
+                    is_multicast ? static_cast<uint8_t>(dst_noc_info.num_dests) : uint8_t{0};
+                max_zero_payload_bytes_ =
+                    std::max<uint32_t>(max_zero_payload_bytes_, static_cast<uint32_t>(sizeof(uint32_t)));
+                append_write_cmd(
+                    calculator, num_mcast_dests, noc_xy_addr, counter.reg_address, sizeof(uint32_t));
+            }
+        }
+    }
+
+    void assemble_commands(HostMemDeviceCommand& device_command_sequence) const {
+        if (commands_.empty()) {
+            return;
+        }
+        const std::vector<uint8_t> zero_payload(max_zero_payload_bytes_, 0);
+        for (const auto& cmd : commands_) {
+            if (cmd.barrier_before_write) {
+                device_command_sequence.add_dispatch_wait(
+                    CQ_DISPATCH_CMD_WAIT_FLAG_BARRIER, 0, 0, 0, /*cq_id=*/0);
+            }
+            device_command_sequence.add_dispatch_write_linear<true, true>(
+                cmd.num_mcast_dests,
+                cmd.noc_xy_addr,
+                cmd.addr,
+                cmd.size_bytes,
+                zero_payload.data(),
+                DISPATCH_WRITE_OFFSET_ZERO);
+        }
+    }
+
+    bool has_commands() const { return !commands_.empty(); }
+
+private:
+    struct WriteCmd {
+        uint8_t num_mcast_dests = 0;
+        uint32_t noc_xy_addr = 0;
+        uint32_t addr = 0;
+        uint32_t size_bytes = 0;
+        bool barrier_before_write = false;
+    };
+
+    void append_write_cmd(
+        DeviceCommandCalculator& calculator,
+        uint8_t num_mcast_dests,
+        uint32_t noc_xy_addr,
+        uint32_t addr,
+        uint32_t size_bytes) {
+        // process_write_linear issues unlinked NOC multicasts without an internal barrier; drain prior
+        // writes before any multicast write_linear to avoid NOC multicast path reservation hangs.
+        const bool barrier_before_write = num_mcast_dests > 0;
+        if (barrier_before_write) {
+            calculator.add_dispatch_wait();
+        }
+        calculator.add_dispatch_write_linear<true, true>(size_bytes);
+        commands_.push_back(WriteCmd{
+            .num_mcast_dests = num_mcast_dests,
+            .noc_xy_addr = noc_xy_addr,
+            .addr = addr,
+            .size_bytes = size_bytes,
+            .barrier_before_write = barrier_before_write,
+        });
+    }
+
+    std::vector<WriteCmd> commands_;
+    uint32_t max_zero_payload_bytes_ = 0;
+};
+
 class BatchedTransferGenerator {
 public:
     // Construct and optimal set of CQDispatchWritePackedLargeSubCmds from the
@@ -2683,6 +2823,10 @@ void assemble_device_commands(
     BatchedTransferGenerator absolute_cross_node_config_generator;
     absolute_cross_node_config_generator.construct_commands(
         metal_ctx, absolute_cross_node_config_transfers, program_config_buffer_calculator);
+    PreGoZeroCommandGenerator pre_go_zero_generator;
+    pre_go_zero_generator.construct_commands(
+        metal_ctx, mesh_device, constants, program, program_config_buffer_calculator);
+    program_command_sequence.has_pre_go_zero_writes = pre_go_zero_generator.has_commands();
 
     program_command_sequence.program_config_buffer_command_sequence =
         HostMemDeviceCommand(metal_ctx, program_config_buffer_calculator.write_offset_bytes());
@@ -2693,6 +2837,7 @@ void assemble_device_commands(
         program_command_sequence,
         program_command_sequence.program_config_buffer_command_sequence,
         DISPATCH_WRITE_OFFSET_ZERO);
+    pre_go_zero_generator.assemble_commands(program_command_sequence.program_config_buffer_command_sequence);
 
     // Cache direct destinations for launch-time CB updates. Core-range membership and buffer
     // indices are fixed after program finalization, so re-enqueue only needs to refresh values.
@@ -2755,7 +2900,7 @@ void assemble_device_commands(
     TT_ASSERT(
         program_command_sequence.program_binary_command_sequence.size_bytes() ==
         program_command_sequence.program_binary_command_sequence.write_offset_bytes());
-    if (use_prefetcher_cache) {
+    if (use_prefetcher_cache && !program_transfer_info.kernel_bins.empty()) {
         program_command_sequence.kernel_bins_base_addr = program.get_kernels_buffer(mesh_device)->address();
     }
 
@@ -3410,7 +3555,8 @@ void for_each_program_command_sequence_chunk_impl(
             process_commands(program_command_sequence.program_binary_setup_prefetcher_cache_command);
         }
         process_commands(program_command_sequence.program_binary_command_sequence);
-    } else {
+    }
+    if (!send_binary || program_command_sequence.has_pre_go_zero_writes) {
         // Write the wait barrier before writing launch messages.
         process_commands(program_command_sequence.wait_barrier_command_sequence);
     }

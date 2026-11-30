@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -59,8 +60,13 @@ void MeshTrace::populate_mesh_buffer(
     size_t padded_size = round_up(unpadded_size, page_size);
 
     const auto current_trace_buffers_size = mesh_cq.device()->get_trace_buffers_size();
-    mesh_cq.device()->set_trace_buffers_size(current_trace_buffers_size + padded_size);
     auto trace_region_size = mesh_cq.device()->allocator_impl()->get_config().trace_region_size;
+    const uint64_t next_trace_buffers_size = static_cast<uint64_t>(current_trace_buffers_size) + padded_size;
+    TT_FATAL(
+        next_trace_buffers_size <= std::numeric_limits<uint32_t>::max(),
+        "Creating trace buffers of size {}B overflows MeshDevice {} trace buffer accounting.",
+        next_trace_buffers_size,
+        mesh_cq.device()->id());
 
     // When trace_region_size is 0, use dynamic allocation mode (allocate in DRAM, top-down)
     BufferType buffer_type = BufferType::TRACE;
@@ -73,14 +79,16 @@ void MeshTrace::populate_mesh_buffer(
     } else {
         // Traditional mode: use dedicated trace region. trace_region_size is the TOTAL trace budget across all
         // DRAM banks (see AllocatorImpl::init_one_bank_per_channel), matching get_trace_buffers_size(), which
-        // tracks the total interleaved size across all banks.
+        // tracks the total interleaved size across all banks. Validate budget before mutating accounting.
         TT_FATAL(
-            mesh_cq.device()->get_trace_buffers_size() <= trace_region_size,
+            next_trace_buffers_size <= trace_region_size,
             "Creating trace buffers of size {}B on MeshDevice {}, but only {}B is allocated for trace region.",
-            mesh_cq.device()->get_trace_buffers_size(),
+            next_trace_buffers_size,
             mesh_cq.device()->id(),
             trace_region_size);
     }
+
+    mesh_cq.device()->set_trace_buffers_size(static_cast<uint32_t>(next_trace_buffers_size));
 
     DeviceLocalBufferConfig device_local_trace_buf_config = {
         .page_size = page_size,
@@ -92,84 +100,93 @@ void MeshTrace::populate_mesh_buffer(
         .size = padded_size,
     };
 
-    // Trace storage is safe from every live trace: reserved BufferType::TRACE storage is disjoint from ordinary DRAM,
-    // and dynamic top-down BufferType::DRAM storage is checked against every live trace's high-water mark below. The
-    // "trace_storage" allocation context is explicitly recognized by the trace allocation tracker, which uses it to
-    // exclude both forms from unsafe-allocation accounting (and from the tracking-disabled warning).
-    {
-        auto trace_storage_context = tt::tt_metal::make_allocation_context_guard("trace_storage");
-        trace_buffer->mesh_buffer =
-            MeshBuffer::create(global_trace_buf_config, device_local_trace_buf_config, mesh_cq.device());
-    }
+    try {
+        // Trace storage is safe from every live trace: reserved BufferType::TRACE storage is disjoint from ordinary DRAM,
+        // and dynamic top-down BufferType::DRAM storage is checked against every live trace's high-water mark below. The
+        // "trace_storage" allocation context is explicitly recognized by the trace allocation tracker, which uses it to
+        // exclude both forms from unsafe-allocation accounting (and from the tracking-disabled warning).
+        {
+            auto trace_storage_context = tt::tt_metal::make_allocation_context_guard("trace_storage");
+            trace_buffer->mesh_buffer =
+                MeshBuffer::create(global_trace_buf_config, device_local_trace_buf_config, mesh_cq.device());
+        }
 
-    // In dynamic allocation mode, validate that the new trace buffer is outside the replay footprint of every live
-    // trace.
-    trace_buffer->dram_high_water_mark = std::max(dram_allocation_high_water_mark, dram_deletion_high_water_mark);
-    const DeviceAddr effective_high_water_mark = std::max({trace_buffer->dram_high_water_mark, max_live_trace_high_water_mark});
-    if (trace_region_size == 0 && effective_high_water_mark > 0) {
-        DeviceAddr trace_buffer_address = trace_buffer->mesh_buffer->address();
-        if (trace_buffer_address < effective_high_water_mark) {
-            // Determine which high water mark caused the overlap for a more specific error message
-            bool allocation_overlap =
-                dram_allocation_high_water_mark > 0 && trace_buffer_address < dram_allocation_high_water_mark;
-            bool deletion_overlap =
-                dram_deletion_high_water_mark > 0 && trace_buffer_address < dram_deletion_high_water_mark;
+        // In dynamic allocation mode, validate that the new trace buffer is outside the replay footprint of every live
+        // trace.
+        trace_buffer->dram_high_water_mark = std::max(dram_allocation_high_water_mark, dram_deletion_high_water_mark);
+        const DeviceAddr effective_high_water_mark =
+            std::max({trace_buffer->dram_high_water_mark, max_live_trace_high_water_mark});
+        if (trace_region_size == 0 && effective_high_water_mark > 0) {
+            DeviceAddr trace_buffer_address = trace_buffer->mesh_buffer->address();
+            if (trace_buffer_address < effective_high_water_mark) {
+                // Determine which high water mark caused the overlap for a more specific error message
+                bool allocation_overlap =
+                    dram_allocation_high_water_mark > 0 && trace_buffer_address < dram_allocation_high_water_mark;
+                bool deletion_overlap =
+                    dram_deletion_high_water_mark > 0 && trace_buffer_address < dram_deletion_high_water_mark;
 
-            if (allocation_overlap && deletion_overlap) {
-                TT_FATAL(
-                    false,
-                    "Trace buffer at address {} overlaps with DRAM activity during trace capture. "
-                    "Allocation high water mark: {}, Deletion high water mark: {}. "
-                    "Reduce allocations during trace capture or set a non-zero trace_region_size.",
-                    trace_buffer_address,
-                    dram_allocation_high_water_mark,
-                    dram_deletion_high_water_mark);
-            } else if (deletion_overlap) {
-                TT_FATAL(
-                    false,
-                    "Trace buffer at address {} overlaps with buffers deallocated during trace capture "
-                    "(deletion high water mark: {}). "
-                    "Avoid deallocating DRAM buffers during trace capture or set a non-zero trace_region_size.",
-                    trace_buffer_address,
-                    dram_deletion_high_water_mark);
-            } else if (allocation_overlap) {
-                TT_FATAL(
-                    false,
-                    "Trace buffer at address {} overlaps with buffers allocated during trace capture "
-                    "(allocation high water mark: {}). "
-                    "Reduce allocations during trace capture or set a non-zero trace_region_size.",
-                    trace_buffer_address,
-                    dram_allocation_high_water_mark);
-            } else {
-                TT_FATAL(
-                    false,
-                    "Trace buffer at address {} overlaps with DRAM activity captured by another live trace "
-                    "(maximum live trace high water mark: {}). "
-                    "Release the existing trace before capturing this trace or set a non-zero trace_region_size.",
-                    trace_buffer_address,
-                    max_live_trace_high_water_mark);
+                if (allocation_overlap && deletion_overlap) {
+                    TT_FATAL(
+                        false,
+                        "Trace buffer at address {} overlaps with DRAM activity during trace capture. "
+                        "Allocation high water mark: {}, Deletion high water mark: {}. "
+                        "Reduce allocations during trace capture or set a non-zero trace_region_size.",
+                        trace_buffer_address,
+                        dram_allocation_high_water_mark,
+                        dram_deletion_high_water_mark);
+                } else if (deletion_overlap) {
+                    TT_FATAL(
+                        false,
+                        "Trace buffer at address {} overlaps with buffers deallocated during trace capture "
+                        "(deletion high water mark: {}). "
+                        "Avoid deallocating DRAM buffers during trace capture or set a non-zero trace_region_size.",
+                        trace_buffer_address,
+                        dram_deletion_high_water_mark);
+                } else if (allocation_overlap) {
+                    TT_FATAL(
+                        false,
+                        "Trace buffer at address {} overlaps with buffers allocated during trace capture "
+                        "(allocation high water mark: {}). "
+                        "Reduce allocations during trace capture or set a non-zero trace_region_size.",
+                        trace_buffer_address,
+                        dram_allocation_high_water_mark);
+                } else {
+                    TT_FATAL(
+                        false,
+                        "Trace buffer at address {} overlaps with DRAM activity captured by another live trace "
+                        "(maximum live trace high water mark: {}). "
+                        "Release the existing trace before capturing this trace or set a non-zero trace_region_size.",
+                        trace_buffer_address,
+                        max_live_trace_high_water_mark);
+                }
             }
         }
-    }
 
-    std::unordered_map<MeshCoordinateRange, uint32_t> write_offset_per_device_range = {};
-    for (auto& mesh_trace_data : trace_buffer->desc->ordered_trace_data) {
-        auto& device_range = mesh_trace_data.device_range;
-        if (!write_offset_per_device_range.contains(device_range)) {
-            write_offset_per_device_range.insert({device_range, 0});
+        std::unordered_map<MeshCoordinateRange, uint32_t> write_offset_per_device_range = {};
+        for (auto& mesh_trace_data : trace_buffer->desc->ordered_trace_data) {
+            auto& device_range = mesh_trace_data.device_range;
+            if (!write_offset_per_device_range.contains(device_range)) {
+                write_offset_per_device_range.insert({device_range, 0});
+            }
+            std::vector<uint32_t> write_data = mesh_trace_data.data;
+            auto unpadded_data_size = write_data.size() * sizeof(uint32_t);
+            auto padded_data_size = round_up(unpadded_data_size, page_size);
+            size_t numel_padding = (padded_data_size - unpadded_data_size) / sizeof(uint32_t);
+            if (numel_padding > 0) {
+                write_data.resize(write_data.size() + numel_padding, 0);
+            }
+            auto write_region =
+                BufferRegion(write_offset_per_device_range.at(device_range), write_data.size() * sizeof(uint32_t));
+            mesh_cq.enqueue_write_shard_to_sub_grid(
+                *(trace_buffer->mesh_buffer), write_data.data(), device_range, true, write_region);
+            write_offset_per_device_range.at(device_range) += mesh_trace_data.data.size() * sizeof(uint32_t);
         }
-        std::vector<uint32_t> write_data = mesh_trace_data.data;
-        auto unpadded_data_size = write_data.size() * sizeof(uint32_t);
-        auto padded_data_size = round_up(unpadded_data_size, page_size);
-        size_t numel_padding = (padded_data_size - unpadded_data_size) / sizeof(uint32_t);
-        if (numel_padding > 0) {
-            write_data.resize(write_data.size() + numel_padding, 0);
-        }
-        auto write_region =
-            BufferRegion(write_offset_per_device_range.at(device_range), write_data.size() * sizeof(uint32_t));
-        mesh_cq.enqueue_write_shard_to_sub_grid(
-            *(trace_buffer->mesh_buffer), write_data.data(), device_range, true, write_region);
-        write_offset_per_device_range.at(device_range) += mesh_trace_data.data.size() * sizeof(uint32_t);
+    } catch (...) {
+        // Reset mesh_buffer before restoring trace_buffers_size so ~MeshTraceBuffer does not subtract twice.
+        trace_buffer->mesh_buffer.reset();
+        trace_buffer->dram_high_water_mark = 0;
+        mesh_cq.device()->set_trace_buffers_size(current_trace_buffers_size);
+        throw;
     }
 }
 
