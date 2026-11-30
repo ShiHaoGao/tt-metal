@@ -2176,34 +2176,32 @@ public:
             }
         }
 
+        // CQ linear writes source data from an aligned dispatch page. An overlay
+        // word store sourced from L1 requires source and destination congruent
+        // modulo 16. Use the existing packed-unicast discard operation to place
+        // each word in its destination lane without writing adjacent registers.
         for (const auto& counter : spec.stream_counters) {
             TT_FATAL(!counter.cores.empty(), "PreGoStreamCounterZero cores must not be empty");
-            TT_FATAL(
-                counter.reg_address % sizeof(uint32_t) == 0,
-                "PreGoStreamCounterZero reg_address (0x{:x}) must be 4-byte aligned",
-                counter.reg_address);
-            std::vector<multicast_transfer_info> dst_noc_multicast_info =
-                extract_dst_noc_multicast_info(device, counter.cores.ranges(), CoreType::WORKER);
-            for (const auto& dst_noc_info : dst_noc_multicast_info) {
-                const auto& core_range = std::get<CoreRange>(dst_noc_info.cores);
-                const bool is_multicast = dst_noc_info.num_dests > 1;
-                const uint32_t noc_xy_addr =
-                    is_multicast ? device->get_noc_multicast_encoding(constants.noc_index, core_range)
-                                 : device->get_noc_unicast_encoding(constants.noc_index, core_range.start_coord);
-                const uint8_t num_mcast_dests =
-                    is_multicast ? static_cast<uint8_t>(dst_noc_info.num_dests) : uint8_t{0};
-                max_zero_payload_bytes_ =
-                    std::max<uint32_t>(max_zero_payload_bytes_, static_cast<uint32_t>(sizeof(uint32_t)));
-                append_write_cmd(
-                    calculator, num_mcast_dests, noc_xy_addr, counter.reg_address, sizeof(uint32_t));
+            TT_FATAL(counter.reg_address % sizeof(uint32_t) == 0, "Stream register must be word aligned");
+            const uint32_t prefix = counter.reg_address % dev_msgs::TT_ARCH_MAX_NOC_WRITE_ALIGNMENT;
+            for (const auto& range : counter.cores.ranges()) {
+                for (const auto& core : range) {
+                    auto& writes = stream_writes_.emplace_back();
+                    if (prefix) {
+                        writes.push_back({0, CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_UNICAST_ADDR_DISCARD, prefix});
+                    }
+                    const auto worker = device->virtual_core_from_logical_core(core, CoreType::WORKER);
+                    writes.push_back({
+                        device->get_noc_unicast_encoding(constants.noc_index, worker),
+                        counter.reg_address,
+                        sizeof(uint32_t)});
+                    calculator.add_dispatch_write_packed_large_unicast(writes.size(), prefix + sizeof(uint32_t));
+                }
             }
         }
     }
 
     void assemble_commands(HostMemDeviceCommand& device_command_sequence) const {
-        if (commands_.empty()) {
-            return;
-        }
         const std::vector<uint8_t> zero_payload(max_zero_payload_bytes_, 0);
         for (const auto& cmd : commands_) {
             if (cmd.barrier_before_write) {
@@ -2218,9 +2216,20 @@ public:
                 zero_payload.data(),
                 DISPATCH_WRITE_OFFSET_ZERO);
         }
+        const std::array<uint8_t, dev_msgs::TT_ARCH_MAX_NOC_WRITE_ALIGNMENT> zero_word_lane{};
+        for (const auto& writes : stream_writes_) {
+            const uint32_t payload_bytes = writes.back().addr % zero_word_lane.size() + sizeof(uint32_t);
+            device_command_sequence.add_dispatch_write_packed_large_unicast(
+                CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_TYPE_CBS_SEMS_CRTAS,
+                sizeof(uint32_t),
+                writes.size(),
+                writes,
+                {ttsl::Span<const uint8_t>(zero_word_lane.data(), payload_bytes)},
+                nullptr);
+        }
     }
 
-    bool has_commands() const { return !commands_.empty(); }
+    bool has_commands() const { return !commands_.empty() || !stream_writes_.empty(); }
 
 private:
     struct WriteCmd {
@@ -2254,6 +2263,7 @@ private:
     }
 
     std::vector<WriteCmd> commands_;
+    std::vector<std::vector<CQDispatchWritePackedLargeUnicastSubCmd>> stream_writes_;
     uint32_t max_zero_payload_bytes_ = 0;
 };
 
