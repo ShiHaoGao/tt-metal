@@ -129,6 +129,7 @@ public:
     virtual void finish(ttsl::Span<const SubDeviceId> sub_device_ids = {}) = 0;
     virtual void record_begin(const MeshTraceId& trace_id, const std::shared_ptr<MeshTraceDescriptor>& ctx) = 0;
     virtual void record_end() = 0;
+    virtual void record_abort() {}
     virtual void enqueue_trace(const MeshTraceId& trace_id, bool blocking) = 0;
 };
 

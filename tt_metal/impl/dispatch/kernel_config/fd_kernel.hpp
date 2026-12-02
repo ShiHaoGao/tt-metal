@@ -183,6 +183,8 @@ public:
 
     tt::tt_fabric::ControlPlane& get_control_plane_ref() const;
     const DispatchQueryManager& get_dispatch_query_manager_ref() const;
+    static std::optional<std::vector<std::byte>> read_prebuilt_cq_elf(
+        const std::filesystem::path& prebuilt_dir, const std::string& stem, std::string_view proc_name);
 
 protected:
     const DispatchMemMap& get_dispatch_mem_map() const;
@@ -215,8 +217,6 @@ protected:
     static ChipId GetDownstreamDeviceId(const ContextDescriptor& descriptor, ChipId device_id, int tunnel = -1);
     // Helper function to get the tunnel stop index of current device
     static uint32_t GetTunnelStop(const ContextDescriptor& descriptor, ChipId device_id);
-    static std::optional<std::vector<std::byte>> read_prebuilt_cq_elf(
-        const std::filesystem::path& prebuilt_dir, const std::string& stem, std::string_view proc_name);
     // Create and populate semaphores for the EDM connection
     void create_edm_connection_sems(FDKernelEdmConnectionAttributes& attributes);
     IDevice* device_ = nullptr;  // Set at configuration time by AddDeviceAndProgram()

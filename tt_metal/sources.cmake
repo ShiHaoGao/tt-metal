@@ -8,6 +8,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/allocator.hpp
     api/tt-metalium/base_types.hpp
     api/tt-metalium/bfloat16.hpp
+    api/tt-metalium/build_identity.hpp
     api/tt-metalium/bfloat2.hpp
     api/tt-metalium/bfloat4.hpp
     api/tt-metalium/bfloat8.hpp
@@ -195,6 +196,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/workload_descriptor.hpp
     api/tt-metalium/profiler_optional_metadata.hpp
     api/tt-metalium/profiler_types.hpp
+    api/tt-metalium/pre_go_zero_spec.hpp
     api/tt-metalium/program.hpp
     api/tt-metalium/program_cache.hpp
     api/tt-metalium/program_descriptors.hpp
@@ -219,6 +221,7 @@ set(TT_METAL_PUBLIC_API
 set(TT_METAL_SOURCES
     impl/host_api/tt_metal.cpp
     impl/experimental/offline_compile/offline_kernel_compile.cpp
+    impl/build_identity.cpp
     impl/experimental/prebuilt_elf_kernel.cpp
     impl/graph/graph_tracking.cpp
     impl/streaming_profiler/api.cpp

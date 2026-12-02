@@ -489,6 +489,18 @@ protected:
         const KernelCrtaLayout& crta_layout = {},
         const KernelRtaLayout& rta_layout = {});
 
+    Kernel(
+        const llrt::RunTimeOptions& rtoptions,
+        HalProgrammableCoreType programmable_core_type,
+        HalProcessorClassType processor_class,
+        const KernelSource& kernel_src,
+        const CoreRangeSet& core_range_set,
+        const std::vector<uint32_t>& compile_args,
+        const std::map<std::string, std::string>& defines,
+        const std::unordered_map<std::string, uint32_t>& named_compile_args);
+
+    void init_logical_cores();
+
     ContextId context_id_{DEFAULT_CONTEXT_ID};
     HalProgrammableCoreType programmable_core_type_;
     HalProcessorClassType processor_class_;
@@ -601,6 +613,20 @@ public:
         TT_FATAL(
             MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR,
             "DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead.");
+        this->set_compiler_include_paths(config_.compiler_include_paths);
+    }
+
+    DataMovementKernel(
+        const Hal& hal,
+        const llrt::RunTimeOptions& rtoptions,
+        const KernelSource& kernel_src,
+        const CoreRangeSet& cr_set,
+        const DataMovementConfig& config) :
+        Kernel(
+            rtoptions, HalProgrammableCoreType::TENSIX, HalProcessorClassType::DM, kernel_src, cr_set,
+            config.compile_args, config.defines, config.named_compile_args),
+        config_(config) {
+        TT_FATAL(hal.get_arch() != ARCH::QUASAR, "DataMovementKernel is not supported on Quasar.");
         this->set_compiler_include_paths(config_.compiler_include_paths);
     }
 
@@ -808,6 +834,20 @@ public:
         TT_FATAL(
             MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR,
             "ComputeKernel is not supported on Quasar. Use QuasarComputeKernel instead.");
+        this->set_compiler_include_paths(config_.compiler_include_paths);
+    }
+
+    ComputeKernel(
+        const Hal& hal,
+        const llrt::RunTimeOptions& rtoptions,
+        const KernelSource& kernel_src,
+        const CoreRangeSet& cr_set,
+        const ComputeConfig& config) :
+        Kernel(
+            rtoptions, HalProgrammableCoreType::TENSIX, HalProcessorClassType::COMPUTE, kernel_src, cr_set,
+            config.compile_args, config.defines, config.named_compile_args),
+        config_(config) {
+        TT_FATAL(hal.get_arch() != ARCH::QUASAR, "ComputeKernel is not supported on Quasar.");
         this->set_compiler_include_paths(config_.compiler_include_paths);
     }
 

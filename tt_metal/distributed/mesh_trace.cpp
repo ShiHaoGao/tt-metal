@@ -11,12 +11,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <unordered_map>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
+#include <tt_stl/cleanup.hpp>
 #include <tt-metalium/experimental/allocation_context.hpp>
 #include "buffer.hpp"
 #include "buffer_types.hpp"
@@ -53,8 +55,13 @@ void MeshTrace::populate_mesh_buffer(
     size_t padded_size = round_up(unpadded_size, page_size);
 
     const auto current_trace_buffers_size = mesh_cq.device()->get_trace_buffers_size();
-    mesh_cq.device()->set_trace_buffers_size(current_trace_buffers_size + padded_size);
     auto trace_region_size = mesh_cq.device()->allocator_impl()->get_config().trace_region_size;
+    const uint64_t next_trace_buffers_size = static_cast<uint64_t>(current_trace_buffers_size) + padded_size;
+    TT_FATAL(
+        next_trace_buffers_size <= std::numeric_limits<uint32_t>::max(),
+        "Creating trace buffers of size {}B overflows MeshDevice {} trace buffer accounting.",
+        next_trace_buffers_size,
+        mesh_cq.device()->id());
 
     // When trace_region_size is 0, use dynamic allocation mode (allocate in DRAM, top-down)
     BufferType buffer_type = BufferType::TRACE;
@@ -65,16 +72,24 @@ void MeshTrace::populate_mesh_buffer(
         buffer_type = BufferType::DRAM;
         bottom_up = false;  // Top-down allocation
     } else {
-        // Traditional mode: use dedicated trace region. trace_region_size is the TOTAL trace budget across all
-        // DRAM banks (see AllocatorImpl::init_one_bank_per_channel), matching get_trace_buffers_size(), which
-        // tracks the total interleaved size across all banks.
+        // Traditional mode: use dedicated trace region. Validate budget before mutating accounting.
         TT_FATAL(
-            mesh_cq.device()->get_trace_buffers_size() <= trace_region_size,
+            next_trace_buffers_size <= trace_region_size,
             "Creating trace buffers of size {}B on MeshDevice {}, but only {}B is allocated for trace region.",
-            mesh_cq.device()->get_trace_buffers_size(),
+            next_trace_buffers_size,
             mesh_cq.device()->id(),
             trace_region_size);
     }
+
+    mesh_cq.device()->set_trace_buffers_size(static_cast<uint32_t>(next_trace_buffers_size));
+    bool committed = false;
+    auto rollback = ttsl::make_cleanup([&]() {
+        if (!committed) {
+            trace_buffer->mesh_buffer.reset();
+            trace_buffer->dram_high_water_mark = 0;
+            mesh_cq.device()->set_trace_buffers_size(current_trace_buffers_size);
+        }
+    });
 
     DeviceLocalBufferConfig device_local_trace_buf_config = {
         .page_size = page_size,
@@ -229,6 +244,7 @@ void MeshTrace::populate_mesh_buffer(
         }
         write_offset_per_device_range.at(device_range) += mesh_trace_data.data.size() * sizeof(uint32_t);
     }
+    committed = true;
 }
 
 MeshTraceBuffer::~MeshTraceBuffer() {

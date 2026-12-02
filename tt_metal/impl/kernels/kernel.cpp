@@ -50,7 +50,7 @@ namespace {
 // 2. TT_METAL_KERNEL_PATH
 // 3. System Kernel Directory
 // 4. TT_METAL_HOME / SetRootDir (API)
-fs::path resolve_path(const fs::path& given_file_name, ContextId context_id) {
+fs::path resolve_path(const fs::path& given_file_name, const llrt::RunTimeOptions* explicit_rtoptions, ContextId context_id) {
     // Priority 0: Absolute path
     if (given_file_name.is_absolute()) {
         return given_file_name;
@@ -64,7 +64,7 @@ fs::path resolve_path(const fs::path& given_file_name, ContextId context_id) {
         }
     }
 
-    const auto& rtoptions = MetalContext::instance(context_id).rtoptions();
+    const auto& rtoptions = explicit_rtoptions ? *explicit_rtoptions : MetalContext::instance(context_id).rtoptions();
 
     // Priority 2: Kernel directory
     if (rtoptions.is_kernel_dir_specified()) {
@@ -136,9 +136,13 @@ KernelSource::KernelSource(std::string source, SourceType source_type, fs::path 
     source_(std::move(source)), source_type_(source_type), path_(std::move(path)) {}
 
 KernelSource KernelSource::from_path(ContextId context_id, const fs::path& path) {
-    auto resolved = resolve_path(path, context_id);
+    auto resolved = resolve_path(path, nullptr, context_id);
     // Keep source_ as the caller-supplied path (metadata/watcher/hash); path_ is the resolved file.
     return KernelSource(path.string(), FILE_PATH, std::move(resolved));
+}
+
+KernelSource KernelSource::from_path(const llrt::RunTimeOptions& rtoptions, const fs::path& path) {
+    return KernelSource(path.string(), FILE_PATH, resolve_path(path, &rtoptions, DEFAULT_CONTEXT_ID));
 }
 
 KernelSource KernelSource::from_source(const std::string& source_code) {
@@ -185,7 +189,34 @@ Kernel::Kernel(
         !tt::tt_metal::MetalContext::instance(context_id).rtoptions().watcher_assert_disabled()),
     watcher_count_word_offset_(watcher_assert_enabled_ ? 1 : 0) {
     this->register_kernel_with_watcher();
+    this->init_logical_cores();
+}
 
+Kernel::Kernel(
+    const llrt::RunTimeOptions& rtoptions,
+    HalProgrammableCoreType programmable_core_type,
+    HalProcessorClassType processor_class,
+    const KernelSource& kernel_src,
+    const CoreRangeSet& core_range_set,
+    const std::vector<uint32_t>& compile_args,
+    const std::map<std::string, std::string>& defines,
+    const std::unordered_map<std::string, uint32_t>& named_compile_args) :
+    programmable_core_type_(programmable_core_type),
+    processor_class_(processor_class),
+    watcher_kernel_id_(-1),
+    kernel_src_(kernel_src),
+    core_range_set_(core_range_set),
+    compile_time_args_(compile_args),
+    named_compile_time_args_(named_compile_args),
+    is_metal2_kernel_(false),
+    core_with_max_runtime_args_({0, 0}),
+    defines_(defines),
+    watcher_assert_enabled_(rtoptions.get_watcher_enabled() && !rtoptions.watcher_assert_disabled()),
+    watcher_count_word_offset_(watcher_assert_enabled_ ? 1 : 0) {
+    this->init_logical_cores();
+}
+
+void Kernel::init_logical_cores() {
     size_t max_x = 0, max_y = 0;
     for (auto core_range : this->core_range_set_.ranges()) {
         auto start = core_range.start_coord;

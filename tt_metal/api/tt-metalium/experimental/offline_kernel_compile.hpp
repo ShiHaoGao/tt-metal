@@ -33,6 +33,11 @@ namespace tt::tt_metal::experimental {
  *       API (work in progress).
  */
 struct OfflineKernelCompileParams {
+    struct ExplicitEnvironment {
+        std::filesystem::path root_dir;
+        std::filesystem::path cache_dir;
+    };
+
     /**
      * Compile-time configuration for one circular buffer index.
      *
@@ -48,8 +53,15 @@ struct OfflineKernelCompileParams {
     /// Compile for every product/device configuration supported by this API.
     struct AllSupportedProducts {};
 
+    struct ExplicitProduct {
+        ARCH arch = ARCH::Invalid;
+        std::string core_descriptor;
+        std::string soc_descriptor;
+        std::optional<size_t> num_dram_banks;
+    };
+
     /// Offline compile target-selection mode.
-    using Mode = std::variant<AllSupportedProducts>;
+    using Mode = std::variant<AllSupportedProducts, ExplicitProduct>;
 
     /// Target-selection mode. Default: all supported products.
     Mode mode = AllSupportedProducts{};
@@ -58,6 +70,7 @@ struct OfflineKernelCompileParams {
     std::filesystem::path output_dir;
     /// Per-CB compile configuration used to populate compile metadata.
     std::vector<CBCompileConfig> cb_compile_configs;
+    std::optional<ExplicitEnvironment> environment;
 };
 
 /**

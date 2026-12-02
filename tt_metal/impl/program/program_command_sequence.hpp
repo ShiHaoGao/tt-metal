@@ -137,6 +137,7 @@ struct ProgramCommandSequence {
     CQDispatchGoSignalMcastCmd* mcast_go_signal_cmd_ptr{};
 
     bool prefetcher_cache_used = false;
+    bool has_pre_go_zero_writes = false;
     uint32_t kernel_bins_sizeB = 0;
     uint32_t kernel_bins_base_addr = 0;
     uint32_t runtime_args_sizeB = 0;
@@ -148,7 +149,8 @@ struct ProgramCommandSequence {
             runtime_args_sizeB +
             (send_binary ? program_binary_command_sequence.size_bytes() +
                                program_binary_setup_prefetcher_cache_command.size_bytes()
-                         : wait_barrier_command_sequence.size_bytes()) +
+                         : 0) +
+            ((!send_binary || has_pre_go_zero_writes) ? wait_barrier_command_sequence.size_bytes() : 0) +
             launch_msg_command_sequence.size_bytes() + go_msg_command_sequence.size_bytes();
         return one_shot_fetch_size;
     }

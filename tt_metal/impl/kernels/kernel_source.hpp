@@ -12,6 +12,10 @@
 #include <impl/context/context_types.hpp>
 #include <tt_stl/unreachable.hpp>
 
+namespace tt::llrt {
+class RunTimeOptions;
+}
+
 namespace tt::tt_metal {
 
 struct KernelSource {
@@ -24,6 +28,7 @@ struct KernelSource {
 
     // Resolve path using rtoptions from context_id and construct a FILE_PATH KernelSource.
     static KernelSource from_path(ContextId context_id, const std::filesystem::path& path);
+    static KernelSource from_path(const llrt::RunTimeOptions& rtoptions, const std::filesystem::path& path);
 
     // Construct a SOURCE_CODE KernelSource from inline source.
     static KernelSource from_source(const std::string& source_code);

@@ -65,6 +65,7 @@ public:
     void add_program(const MeshCoordinateRange& device_range, Program&& program);
     std::unordered_map<MeshCoordinateRange, Program>& get_programs();
     const std::unordered_map<MeshCoordinateRange, Program>& get_programs() const;
+    void ensure_program_binaries_committed(MeshCommandQueue& mesh_cq);
 
     // Per-device update: set the named run args in `values` to `device`'s own values.
     // A Program added to a MeshWorkload on a range runs on every device of the range with the same args; this lets one

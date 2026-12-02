@@ -564,8 +564,9 @@ void ElfFile::Impl::Elf<Is64>::LoadImage() {
                 section.sh_size,
                 section.sh_offset);
         }
-        // If it's allocatable, make sure it's in a segment.
-        if (section.sh_flags & SHF_ALLOC && !FindSegment(section)) {
+        // Empty linker-created allocation sections do not require a load
+        // payload (LLD omits zero-sized PT_LOAD segments).
+        if (section.sh_flags & SHF_ALLOC && section.sh_size != 0 && !FindSegment(section)) {
             std::string_view sec_name = GetName(section);
             if (sec_name.starts_with(".device_print")) {
                 // Special case: .device_print sections are used for
@@ -597,8 +598,30 @@ void ElfFile::Impl::Elf<Is64>::LoadImage() {
     }
     if (segment_info) {
         auto bytes = GetContents(*segment_info);
+        if (segment_info->sh_offset % alignof(uint32_t) || bytes.size() % (3 * sizeof(uint32_t))) {
+            TT_THROW("{}: malformed segment metadata", path_);
+        }
         std::span info{reinterpret_cast<const uint32_t*>(bytes.data()), bytes.size() / sizeof(uint32_t)};
-        TrimSegments(info);
+        // Linker scripts describe region capacity even when a zero-sized
+        // allocation produces no PT_LOAD. Admit only an actual empty ALLOC
+        // section with no requested trim; an unknown metadata address remains
+        // an error.
+        std::vector<uint32_t> allocated_info;
+        for (size_t index = 0; index < info.size(); index += 3) {
+            const auto address = info[index];
+            const bool has_segment = std::any_of(
+                GetSegments().begin(), GetSegments().end(),
+                [&](const auto& segment) { return segment.address == address; });
+            const auto sections = GetShdrs();
+            const bool empty_allocation = !has_segment && info[index + 1] == address &&
+                std::any_of(sections.begin(), sections.end(), [&](const auto& section) {
+                    return (section.sh_flags & SHF_ALLOC) && section.sh_size == 0 && section.sh_addr == address;
+                });
+            if (!empty_allocation) {
+                allocated_info.insert(allocated_info.end(), info.begin() + index, info.begin() + index + 3);
+            }
+        }
+        TrimSegments(allocated_info);
     }
 }
 
@@ -793,11 +816,8 @@ void ElfFile::Impl::Elf<Is64>::XIPify() {
     static char const* const r_names[][2] = {
         {"R_RISCV_HI20", "R_RISCV_LO12"}, {"R_RISCV_PCREL_HI20", "R_RISCV_PCREL_LO12"}};
 
-    auto check_relaxed = [&](const Rela& reloc) {
-        // If RELOC is the final reloc, this will
-        // be out of bounds (and probably fail),
-        // but we kind of want that anyway
-        if (GetRelocType((&reloc)[1]) != R_RISCV_RELAX) {
+    auto check_relaxed = [&](const Rela& reloc, std::span<const Rela> relocs) {
+        if (&reloc + 1 == relocs.data() + relocs.size() || GetRelocType((&reloc)[1]) != R_RISCV_RELAX) {
             log_debug(tt::LogLLRuntime, "{}: Relocation at {:#x} is not relaxed", path_, reloc.r_offset);
         }
     };
@@ -1022,7 +1042,7 @@ void ElfFile::Impl::Elf<Is64>::XIPify() {
                 }
 
                 // translate hi
-                check_relaxed(*hi_reloc);
+                check_relaxed(*hi_reloc, relocs);
                 uint32_t insn = Read32(section, hi_reloc->r_offset);
                 log_debug(
                     tt::LogLLRuntime,
@@ -1049,7 +1069,7 @@ void ElfFile::Impl::Elf<Is64>::XIPify() {
                 for (auto* lo_reloc : slot.second.lo_relocs) {
                     unsigned type = GetRelocType(*lo_reloc);
                     bool is_form_i = type == (kind == PCREL ? R_RISCV_PCREL_LO12_I : R_RISCV_LO12_I);
-                    check_relaxed(*lo_reloc);
+                    check_relaxed(*lo_reloc, relocs);
                     uint32_t insn = Read32(section, lo_reloc->r_offset);
                     log_debug(
                         tt::LogLLRuntime,

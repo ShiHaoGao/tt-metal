@@ -98,6 +98,7 @@ target_compile_options(TracyClient PRIVATE -Wno-deprecated-declarations)
 # Their executable exports symbols (-rdynamic) → Tracy can map addresses to names.
 target_link_options(TracyClient PUBLIC -rdynamic)
 
+if(TT_METAL_BUILD_PROFILER_TOOLS)
 set(NO_FILESELECTOR ON)
 
 # Build Tracy CLI deps statically so the binaries run from packaged artifacts without build/_deps.
@@ -264,6 +265,7 @@ ExternalProject_Add(
         "" # Suppress default cmake --install: artifacts stay in BINARY_DIR for CI packaging to pick up.
 )
 unset(_tt_tracy_wasm_cache_args)
+endif()
 
 set(_tt_tracy_categories_file "${CMAKE_CURRENT_SOURCE_DIR}/../tools/profiler/tracy_debug_categories.txt")
 set_property(

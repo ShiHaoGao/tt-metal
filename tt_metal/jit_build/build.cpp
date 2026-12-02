@@ -262,6 +262,8 @@ void JitBuildEnv::init(
 
     this->arch_ = config.arch;
     this->max_dfbs_ = config.max_dfbs;
+    TT_FATAL(config.hal != nullptr, "JIT build environment requires an explicit HAL");
+    this->l1_alignment_ = config.hal->get_alignment(HalMemType::L1);
 
     // Tools
     const static bool use_ccache = std::getenv("TT_METAL_CCACHE_KERNEL_SUPPORT") != nullptr;
@@ -1230,9 +1232,11 @@ tt::jit_build::TargetRecipe JitBuildState::export_target_recipe(const JitBuildSe
 
     // Build defines: start with build-state base, then enrich with kernel-specific defines.
     std::vector<std::string> defines = tt::jit_build::utils::tokenize_flags(defines_);
-    if (settings && process_defines_at_compile_) {
-        settings->process_defines([&defines](const std::string& define, const std::string& value) {
-            defines.push_back(fmt::format("-D{}={}", define, value));
+    if (settings) {
+        settings->process_defines([&defines, this](const std::string& define, const std::string& value) {
+            if (process_defines_at_compile_ || define == "DEBUG_PRINT_ENABLED") {
+                defines.push_back(fmt::format("-D{}={}", define, value));
+            }
         });
     }
     if (settings) {

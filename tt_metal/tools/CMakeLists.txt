@@ -1,9 +1,11 @@
+if(TT_METAL_BUILD_TOOLS)
 add_subdirectory(watcher_dump)
 add_subdirectory(dispatch_telemetry_dump)
 add_subdirectory(lightmetal_runner)
 add_subdirectory(mem_bench)
 add_subdirectory(precompile_fw)
 add_subdirectory(jit_compile_server)
+endif()
 
 include(sources.cmake)
 

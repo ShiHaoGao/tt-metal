@@ -73,6 +73,7 @@ install(
     COMPONENT metalium-dev
 )
 
+if(TT_METAL_BUILD_TTNN)
 write_basic_package_version_file(
     ${PROJECT_BINARY_DIR}/tt-nn-config-version.cmake
     VERSION ${PROJECT_VERSION}
@@ -90,6 +91,11 @@ install(
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/tt-nn
     COMPONENT ttnn-dev
 )
+endif()
+
+if(NOT PROJECT_IS_TOP_LEVEL)
+    return()
+endif()
 
 get_cmake_property(CPACK_COMPONENTS_ALL COMPONENTS)
 list(
@@ -141,6 +147,7 @@ cpack_add_component(
 )
 cpack_add_component(gtest GROUP metalium-validation)
 
+if(TT_METAL_BUILD_TTNN)
 cpack_add_component_group(nn)
 cpack_add_component(nn DEPENDS metalium GROUP nn DESCRIPTION "TT-NN runtime library")
 cpack_add_component(ttnn-runtime GROUP nn)
@@ -171,7 +178,9 @@ cpack_add_component(
     DESCRIPTION "TT-NN validation tools"
 )
 cpack_add_component(ttnn-validation GROUP nn-validation)
+endif()
 
+if(BUILD_TT_TRAIN)
 cpack_add_component_group(ml)
 cpack_add_component(
     ml
@@ -193,5 +202,6 @@ cpack_add_component(
     DESCRIPTION "TT-Train validation tools"
 )
 cpack_add_component(ttml-validation GROUP ml-validation)
+endif()
 
 include(CPack)

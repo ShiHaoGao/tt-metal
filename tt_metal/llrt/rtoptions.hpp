@@ -491,7 +491,13 @@ class RunTimeOptions {
     SanitizerSettings sanitizer_settings;
 
 public:
+    struct ExplicitBuildOptions {
+        std::string root_dir;
+        std::optional<std::string> cache_dir;
+    };
+
     RunTimeOptions();
+    explicit RunTimeOptions(ExplicitBuildOptions options);
     RunTimeOptions(const RunTimeOptions&) = delete;
     RunTimeOptions& operator=(const RunTimeOptions&) = delete;
 

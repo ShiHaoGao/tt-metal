@@ -4086,6 +4086,38 @@ bool detail::ProgramCompileGroup::contains(tt::tt_metal::IDevice* device) {
     return program_device_map_.contains(device);
 }
 
+void Program::set_pre_go_zero_spec(PreGoZeroSpec spec) { internal_->set_pre_go_zero_spec(std::move(spec)); }
+
+const PreGoZeroSpec& Program::pre_go_zero_spec() const { return internal_->pre_go_zero_spec(); }
+
+void detail::ProgramImpl::set_pre_go_zero_spec(PreGoZeroSpec spec) {
+    for (const auto& region : spec.l1_regions) {
+        TT_FATAL(!region.cores.empty(), "PreGoL1ZeroRegion cores must not be empty");
+        TT_FATAL(region.size_bytes > 0, "PreGoL1ZeroRegion size_bytes must be > 0");
+        TT_FATAL(region.l1_address % sizeof(uint32_t) == 0, "PreGoL1ZeroRegion l1_address must be 4-byte aligned");
+        TT_FATAL(region.size_bytes % sizeof(uint32_t) == 0, "PreGoL1ZeroRegion size_bytes must be a multiple of 4");
+        TT_FATAL(
+            static_cast<uint64_t>(region.l1_address) + region.size_bytes <= std::numeric_limits<uint32_t>::max(),
+            "PreGoL1ZeroRegion overflows 32-bit worker address space");
+    }
+    for (const auto& counter : spec.stream_counters) {
+        TT_FATAL(!counter.cores.empty(), "PreGoStreamCounterZero cores must not be empty");
+        TT_FATAL(counter.reg_address % sizeof(uint32_t) == 0, "PreGoStreamCounterZero reg_address must be 4-byte aligned");
+    }
+    if (!cached_program_command_sequences_.empty() || !trace_cached_program_command_sequences_.empty()) {
+        for (auto& kernels_by_id : kernels_) {
+            for (auto& [_, kernel] : kernels_by_id) {
+                if (kernel) {
+                    kernel->reclaim_runtime_args_from_command_sequence();
+                }
+            }
+        }
+        cached_program_command_sequences_.clear();
+        trace_cached_program_command_sequences_.clear();
+    }
+    pre_go_zero_spec_ = std::move(spec);
+}
+
 [[nodiscard]] distributed::MeshWorkload LaunchProgramAsync(distributed::MeshDevice& mesh_device, Program&& program) {
     distributed::MeshWorkload workload;
     workload.add_program(distributed::MeshCoordinateRange(mesh_device.shape()), std::move(program));

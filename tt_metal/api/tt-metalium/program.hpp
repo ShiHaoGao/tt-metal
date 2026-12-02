@@ -8,6 +8,7 @@
 #include <memory>
 #include <vector>
 
+#include <tt-metalium/pre_go_zero_spec.hpp>
 #include <tt-metalium/workload/run_args/validation_mode.hpp>
 #include <tt-metalium/workload/specification/tensor_parameter.hpp>
 #include <tt-metalium/workload/utils/table.hpp>
@@ -141,6 +142,9 @@ public:
 
     // Used in ops.
     std::vector<std::shared_ptr<CircularBuffer>> circular_buffers() const;
+
+    void set_pre_go_zero_spec(PreGoZeroSpec spec);
+    const PreGoZeroSpec& pre_go_zero_spec() const;
 
     // debug/test/internal usage.
     detail::ProgramImpl& impl() { return *internal_; }

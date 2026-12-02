@@ -317,9 +317,15 @@ endif()
 include(helper_functions)
 add_subdirectory(tt_stl)
 
+if(NOT DEFINED TT_METAL_RUNTIME_ROOT)
+    set(TT_METAL_RUNTIME_ROOT "${PROJECT_BINARY_DIR}/runtime")
+endif()
+
 add_subdirectory(tools)
 add_subdirectory(tt_metal)
-add_subdirectory(ttnn)
+if(TT_METAL_BUILD_TTNN)
+    add_subdirectory(ttnn)
+endif()
 if(TT_METAL_BUILD_TESTS OR TTNN_BUILD_TESTS)
     add_subdirectory(${PROJECT_SOURCE_DIR}/tests)
 endif()
@@ -343,7 +349,7 @@ if(NOT TT_USE_SYSTEM_SFPI)
     # FIXME(17578): figure out what bits we actually need to ship and omit the rest
     install(
         DIRECTORY
-            runtime/sfpi
+            "${TT_METAL_RUNTIME_ROOT}/sfpi"
         DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/tt-metalium/runtime
         USE_SOURCE_PERMISSIONS
         COMPONENT jit-build
@@ -354,7 +360,7 @@ endif()
 add_custom_target(
     clean-built
     COMMAND
-        ${CMAKE_COMMAND} -E remove_directory ${PROJECT_SOURCE_DIR}/built
+        ${CMAKE_COMMAND} -E remove_directory "${PROJECT_BINARY_DIR}/built"
     COMMENT "Cleaning `built` directory"
 )
 

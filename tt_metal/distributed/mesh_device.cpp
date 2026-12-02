@@ -1755,18 +1755,28 @@ void MeshDeviceImpl::begin_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id
 
     // Start tracking DRAM high water mark if trace_region_size is 0 (dynamic allocation mode)
     auto trace_region_size = this->allocator_impl()->get_config().trace_region_size;
+    bool hwm_started = false;
+    bool started = false;
+    auto rollback_begin = ttsl::make_cleanup([&]() {
+        if (started) {
+            return;
+        }
+        if (hwm_started) {
+            this->allocator_impl()->end_dram_high_water_mark_tracking();
+        }
+        auto lock = lock_api();
+        sub_device_manager_tracker_->get_active_sub_device_manager()->release_trace(trace_id);
+    });
     if (trace_region_size == 0) {
         this->allocator_impl()->begin_dram_high_water_mark_tracking();
+        hwm_started = true;
     }
     this->mesh_command_queues_[cq_id]->record_begin(trace_id, trace_desc);
+    started = true;
 }
 
 void MeshDeviceImpl::end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) {
     TracyTTMetalEndMeshTrace(*this, this->get_device_ids(), *trace_id);
-
-    // Register the trace on any exit, including thrown exceptions, so subsequent allocations are treated
-    // conservatively until the trace is released.
-    auto register_trace_on_exit = ttsl::make_cleanup([this, trace_id]() { this->register_active_trace(trace_id); });
 
     TT_FATAL(
         this->mesh_command_queues_[cq_id]->trace_id() == trace_id,
@@ -1781,14 +1791,37 @@ void MeshDeviceImpl::end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) 
         *trace_id,
         this->mesh_id_,
         active_sub_device_manager->id());
+    auto trace_region_size = this->allocator_impl()->get_config().trace_region_size;
+    bool hwm_ended = false;
+    bool committed = false;
+    auto finalize_trace = ttsl::make_cleanup([&]() {
+        if (committed) {
+            this->register_active_trace(trace_id);
+            return;
+        }
+        if (this->mesh_command_queues_[cq_id]->trace_id() == trace_id) {
+            this->mesh_command_queues_[cq_id]->record_abort();
+        }
+        if (trace_region_size == 0 && !hwm_ended) {
+            this->allocator_impl()->end_dram_high_water_mark_tracking();
+        }
+        {
+            auto lock = lock_api();
+            active_sub_device_manager->release_trace(trace_id);
+        }
+        if (tensor_prefetcher_) {
+            tensor_prefetcher_->release_trace(trace_id);
+        }
+        tt::tt_metal::experimental::inspector::ReleaseTraceDebugEntries(trace_id);
+    });
     this->mesh_command_queues_[cq_id]->record_end();
 
     // End DRAM high water mark tracking if trace_region_size is 0 (dynamic allocation mode)
-    auto trace_region_size = this->allocator_impl()->get_config().trace_region_size;
     DeviceAddr dram_allocation_high_water_mark = 0;
     DeviceAddr dram_deletion_high_water_mark = 0;
     if (trace_region_size == 0) {
         this->allocator_impl()->end_dram_high_water_mark_tracking();
+        hwm_ended = true;
         dram_allocation_high_water_mark = this->allocator_impl()->get_dram_allocation_high_water_mark();
         dram_deletion_high_water_mark = this->allocator_impl()->get_dram_deletion_high_water_mark();
     }
@@ -1800,6 +1833,7 @@ void MeshDeviceImpl::end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) 
         dram_allocation_high_water_mark,
         dram_deletion_high_water_mark,
         max_live_trace_high_water_mark);
+    committed = true;
 }
 
 void MeshDeviceImpl::replay_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id, bool blocking) {

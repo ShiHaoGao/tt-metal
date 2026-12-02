@@ -430,6 +430,22 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
         "the debug dump only reads the profiler DRAM buffers, and those modes keep part of their data in L1.");
 }
 
+RunTimeOptions::RunTimeOptions(ExplicitBuildOptions options) : system_kernel_dir("/usr/share/tenstorrent/kernels/") {
+    TT_FATAL(!options.root_dir.empty(), "explicit offline build options require a non-empty root_dir");
+    std::filesystem::path root(std::move(options.root_dir));
+    TT_FATAL(root.is_absolute(), "explicit offline root_dir must be absolute");
+    root /= "";
+    this->root_dir = root.string();
+    if (options.cache_dir) {
+        TT_FATAL(!options.cache_dir->empty(), "explicit offline build options require a non-empty cache_dir");
+        std::filesystem::path cache(std::move(*options.cache_dir));
+        TT_FATAL(cache.is_absolute(), "explicit offline cache_dir must be absolute");
+        cache /= "";
+        this->cache_dir_ = cache.string();
+        this->is_cache_dir_env_var_set = true;
+    }
+}
+
 const RunTimeOptions::TraceAllocationOptions& RunTimeOptions::get_trace_allocation_options() {
     // Unlike ordinary RunTimeOptions fields, these options may be queried by TTNN before MetalContext creates a
     // RunTimeOptions instance. Keep their parsing owned by RunTimeOptions, but cache all related values in one

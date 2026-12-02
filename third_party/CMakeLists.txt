@@ -141,6 +141,7 @@ CPMAddPackage(
 # googletest
 ############################################################################################################################
 
+if(TT_METAL_BUILD_TESTS OR TTNN_BUILD_TESTS OR TT_UMD_BUILD_TESTS OR TT_UMD_BUILD_ALL OR BUILD_TT_TRAIN)
 CPMAddPackage(
     NAME GTest
     GITHUB_REPOSITORY google/googletest
@@ -151,6 +152,7 @@ CPMAddPackage(
         "BUILD_SHARED_LIBS OFF"
 )
 CPMRegisterPackage("googletest" "1.13.0")
+endif()
 
 ############################################################################################################################
 # boost-ext reflect : https://github.com/boost-ext/reflect
@@ -207,6 +209,7 @@ CPMAddPackage(NAME fmt GITHUB_REPOSITORY fmtlib/fmt GIT_TAG 11.1.4 OPTIONS "CMAK
 # target already in scope, nanobind skips its own find_package(Python) call and fails when
 # nanobind-config.cmake asserts that Python::Module also exists. Find both components explicitly
 # here so nanobind sees a complete target set.
+if((TT_METAL_BUILD_TTNN AND WITH_PYTHON_BINDINGS) OR TT_UMD_BUILD_PYTHON OR TT_UMD_BUILD_ALL OR BUILD_TT_TRAIN)
 find_package(
     Python
     REQUIRED
@@ -226,6 +229,7 @@ CPMAddPackage(
         "CMAKE_MESSAGE_LOG_LEVEL NOTICE"
         "NB_USE_SUBMODULE_DEPS ON"
 )
+endif()
 
 ############################################################################################################################
 # nlohmann/json : https://github.com/nlohmann/json
@@ -301,6 +305,7 @@ endforeach()
 # benchmark : https://github.com/google/benchmark
 ############################################################################################################################
 
+if(TT_METAL_BUILD_TOOLS OR TT_METAL_BUILD_TESTS OR TTNN_BUILD_TESTS OR BUILD_TT_TRAIN)
 CPMAddPackage(
     NAME benchmark
     GITHUB_REPOSITORY google/benchmark
@@ -318,6 +323,7 @@ if(benchmark_ADDED)
             LIBRARY_OUTPUT_DIRECTORY
                 "${CMAKE_BINARY_DIR}/lib"
     )
+endif()
 endif()
 
 ############################################################################################################################

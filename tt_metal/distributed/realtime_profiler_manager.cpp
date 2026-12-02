@@ -31,6 +31,7 @@
 
 #include <tt-metalium/allocator.hpp>
 #include <tt-metalium/distributed.hpp>
+#include <tt-metalium/experimental/prebuilt_elf_kernel.hpp>
 #include <tt-metalium/experimental/sockets/d2h_socket.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
 #include <tt-metalium/host_api.hpp>
@@ -48,10 +49,12 @@
 #include <tracy/TracyTTDevice.hpp>
 
 #include "context/metal_context.hpp"
+#include "context/metal_env_impl.hpp"
 #include "device/device_manager.hpp"
 #include "dispatch/command_queue_common.hpp"
 #include "dispatch/dispatch_core_manager.hpp"
 #include "dispatch/dispatch_mem_map.hpp"
+#include "dispatch/kernel_config/fd_kernel.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "llrt/hal.hpp"
 #include "program/program_impl.hpp"
@@ -598,6 +601,19 @@ void RealtimeProfilerManager::initialize_devices(const std::shared_ptr<MeshDevic
     const std::string realtime_profiler_kernel_path = "tt_metal/impl/dispatch/kernels/cq_realtime_profiler.cpp";
     const std::string realtime_profiler_push_kernel_path =
         "tt_metal/impl/dispatch/kernels/cq_realtime_profiler_push.cpp";
+    const auto& prebuilt_dir = mesh_device->impl().metal_env().get_descriptor().prebuilt_firmware_dir;
+    std::optional<std::vector<std::byte>> prebuilt_brisc_elf;
+    std::optional<std::vector<std::byte>> prebuilt_ncrisc_elf;
+    bool prebuilt_rt_profiler_unavailable = false;
+    if (prebuilt_dir.has_value()) {
+        prebuilt_brisc_elf = FDKernel::read_prebuilt_cq_elf(*prebuilt_dir, "cq_realtime_profiler", "brisc");
+        prebuilt_ncrisc_elf = FDKernel::read_prebuilt_cq_elf(*prebuilt_dir, "cq_realtime_profiler_push", "ncrisc");
+        std::error_code ec;
+        if ((!prebuilt_brisc_elf.has_value() || !prebuilt_ncrisc_elf.has_value()) &&
+            !std::filesystem::is_directory(*prebuilt_dir / "kernels", ec)) {
+            prebuilt_rt_profiler_unavailable = true;
+        }
+    }
 
     for (const auto& coord : MeshCoordinateRange(mesh_device->shape())) {
         if (!mesh_device->is_local(coord)) {
@@ -608,7 +624,15 @@ void RealtimeProfilerManager::initialize_devices(const std::shared_ptr<MeshDevic
         auto device_id = device->id();
 
         auto eligibility = evaluate_realtime_profiler_eligibility(device, context_id_);
-        if (!eligibility.enabled) {
+        if (!eligibility.enabled || prebuilt_rt_profiler_unavailable) {
+            if (eligibility.enabled && prebuilt_rt_profiler_unavailable) {
+                log_debug(
+                    tt::LogMetal,
+                    "Real-time profiler disabled on device {}: prebuilt_firmware_dir '{}' does not contain optional "
+                    "cq_realtime_profiler ELFs.",
+                    device_id,
+                    prebuilt_dir->string());
+            }
             MetalContext::instance(context_id_).device_manager()->mark_rt_profiler_device_init_complete(device_id);
             continue;
         }
@@ -708,7 +732,7 @@ void RealtimeProfilerManager::initialize_devices(const std::shared_ptr<MeshDevic
 
         // Compile and launch RT-profiler kernels (BRISC reader + NCRISC pusher); Program owned by dev_state so its
         // kernel metadata outlives this scope for tt-inspector.
-        {
+        try {
             dev_state.realtime_profiler_program = std::make_unique<Program>(CreateProgram(*mesh_device));
             auto& realtime_profiler_program = *dev_state.realtime_profiler_program;
 
@@ -739,8 +763,13 @@ void RealtimeProfilerManager::initialize_devices(const std::shared_ptr<MeshDevic
             brisc_config.defines["DISPATCH_RECORD_RD_IDX_ADDR"] = std::to_string(dispatch_record_rd_idx_addr);
             brisc_config.defines["RING_BUFFER_ADDR"] = std::to_string(ring_buffer_addr);
             brisc_config.defines["REALTIME_PROFILER_MSG_ADDR"] = std::to_string(realtime_profiler_base_addr);
-            CreateKernel(
-                realtime_profiler_program, realtime_profiler_kernel_path, realtime_profiler_core, brisc_config);
+            if (prebuilt_brisc_elf.has_value()) {
+                experimental::CreateKernelFromElf(
+                    realtime_profiler_program, CoreRangeSet(realtime_profiler_core), *prebuilt_brisc_elf, brisc_config);
+            } else {
+                CreateKernel(
+                    realtime_profiler_program, realtime_profiler_kernel_path, realtime_profiler_core, brisc_config);
+            }
 
             DataMovementConfig ncrisc_config;
             ncrisc_config.processor = DataMovementProcessor::RISCV_1;
@@ -751,8 +780,19 @@ void RealtimeProfilerManager::initialize_devices(const std::shared_ptr<MeshDevic
                 ncrisc_config.defines["RT_PROFILER_PCIE_NOC_X"] = std::to_string(pcie_noc_x);
                 ncrisc_config.defines["RT_PROFILER_PCIE_NOC_Y"] = std::to_string(pcie_noc_y);
             }
-            CreateKernel(
-                realtime_profiler_program, realtime_profiler_push_kernel_path, realtime_profiler_core, ncrisc_config);
+            if (prebuilt_ncrisc_elf.has_value()) {
+                experimental::CreateKernelFromElf(
+                    realtime_profiler_program,
+                    CoreRangeSet(realtime_profiler_core),
+                    *prebuilt_ncrisc_elf,
+                    ncrisc_config);
+            } else {
+                CreateKernel(
+                    realtime_profiler_program,
+                    realtime_profiler_push_kernel_path,
+                    realtime_profiler_core,
+                    ncrisc_config);
+            }
 
             realtime_profiler_program.impl().compile(device, /*force_slow_dispatch=*/true);
             ::tt::tt_metal::slow_dispatch::WriteRuntimeArgsToDevice(
@@ -776,6 +816,9 @@ void RealtimeProfilerManager::initialize_devices(const std::shared_ptr<MeshDevic
                 realtime_profiler_core.y,
                 ring_buffer_addr,
                 config_buffer_addr);
+        } catch (...) {
+            MetalContext::instance(context_id_).device_manager()->mark_rt_profiler_device_init_complete(device_id);
+            throw;
         }
 
         // Enable dispatch_s only now that the BRISC reader is running: dispatch_s waits for the reader to free

@@ -446,8 +446,10 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         }
         trace_nodes_.push_back(MeshTraceNode{});
         auto& trace_node = trace_nodes_.back();
+        const uint32_t max_program_kernels_sizeB =
+            mesh_workload.impl().get_finalized_metadata().max_program_kernels_sizeB;
         bool use_prefetcher_cache =
-            mesh_workload.impl().get_finalized_metadata().max_program_kernels_sizeB <= this->prefetcher_cache_sizeB_;
+            max_program_kernels_sizeB != 0 && max_program_kernels_sizeB <= this->prefetcher_cache_sizeB_;
         for (auto& [device_range, program] : mesh_workload.get_programs()) {
             trace_node.trace_nodes.push_back(std::pair<MeshCoordinateRange, TraceNode>(
                 device_range,
@@ -519,6 +521,9 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         if (it != cross_node_program_completion_counts_[*sub_device_id].end()) {
             program_ordering_sync_count = std::max(program_ordering_sync_count, it->second);
         }
+    }
+    if (mesh_workload.impl().has_pre_go_zero_writes()) {
+        program_ordering_sync_count = std::max(program_ordering_sync_count, expected_num_workers_completed);
     }
 
     const auto& program_config_sizes = mesh_workload.impl().get_program_config_sizes();
@@ -2165,6 +2170,19 @@ void FDMeshCommandQueue::record_end() {
 
     // Trace has modified the prefetcher cache manager so reset it first and then swap to restore the state as before
     // the recording
+    this->reset_prefetcher_cache_manager();
+    swap(this->dummy_prefetcher_cache_manager_, this->prefetcher_cache_manager_);
+}
+
+void FDMeshCommandQueue::record_abort() {
+    auto lock = lock_api_function_();
+    if (!trace_id_.has_value()) {
+        return;
+    }
+    trace_nodes_.clear();
+    trace_id_ = std::nullopt;
+    trace_ctx_ = nullptr;
+    cq_shared_state_->num_cqs_capturing_trace.fetch_sub(1, std::memory_order_relaxed);
     this->reset_prefetcher_cache_manager();
     swap(this->dummy_prefetcher_cache_manager_, this->prefetcher_cache_manager_);
 }
