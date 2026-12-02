@@ -4,9 +4,12 @@
 #include "dispatch_s.hpp"
 
 #include <algorithm>
+#include <filesystem>
 #include <span>
 #include <tt_metal.hpp>
 #include "impl/buffers/semaphore.hpp"
+#include <tt-metalium/experimental/offline_kernel_compile.hpp>
+#include <tt-metalium/experimental/prebuilt_elf_kernel.hpp>
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/kernel_types.hpp>
 #include <map>
@@ -373,7 +376,28 @@ void DispatchSKernel::CreateKernel() {
         };
         tt::tt_metal::ComputeConfig compute_config;
         compute_config.defines = compute_defines;
-        tt::tt_metal::CreateKernel(*program_, compute_kernel_path, logical_core_, compute_config);
+        const auto& prebuilt_dir = descriptor_.env_impl().get_descriptor().prebuilt_firmware_dir;
+        if (prebuilt_dir.has_value()) {
+            auto t0 = read_prebuilt_cq_elf(*prebuilt_dir, "cq_dispatch_subordinate_compute", "trisc0");
+            auto t1 = read_prebuilt_cq_elf(*prebuilt_dir, "cq_dispatch_subordinate_compute", "trisc1");
+            auto t2 = read_prebuilt_cq_elf(*prebuilt_dir, "cq_dispatch_subordinate_compute", "trisc2");
+            if (t0 && t1 && t2) {
+                experimental::CreateKernelFromElf(*program_, CoreRangeSet(logical_core_), *t0, *t1, *t2, compute_config);
+            } else {
+                std::error_code ec;
+                const auto precompiled_kernels_dir = *prebuilt_dir / "kernels";
+                TT_FATAL(
+                    std::filesystem::is_directory(precompiled_kernels_dir, ec),
+                    "Missing prebuilt Fast-Dispatch CQ compute ELFs in '{}'", prebuilt_dir->string());
+                experimental::CreateKernelFromPrecompiled(
+                    *program_, compute_kernel_path, logical_core_, compute_config,
+                    experimental::PrecompiledKernelConfig{
+                        .precompiled_dir = precompiled_kernels_dir.string(),
+                        .fallback_policy = experimental::PrecompiledKernelConfig::FallbackPolicy::Error});
+            }
+        } else {
+            tt::tt_metal::CreateKernel(*program_, compute_kernel_path, logical_core_, compute_config);
+        }
     }
 }
 

@@ -255,7 +255,7 @@ KernelHandle CreateKernelFromElf(
 void PrepareNativeProgram(Program& program, IDevice& device) { program.impl().prepare_native(&device); }
 
 std::array<std::vector<std::byte>, 5> GetLoadedTensixFirmware(IDevice& device) {
-    TT_THROW("No loaded Tensix firmware recorded for device {}", device.build_id());
+    return MetalContext::instance(extract_context_id(&device)).get_loaded_tensix_firmware(device.build_id());
 }
 
 }  // namespace experimental

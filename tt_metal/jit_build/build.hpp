@@ -64,7 +64,8 @@ public:
         uint64_t build_key,
         const JitDeviceConfig& config,
         const tt::llrt::RunTimeOptions& rtoptions,
-        const std::map<std::string, std::string>& device_kernel_defines);
+        const std::map<std::string, std::string>& device_kernel_defines,
+        bool allow_missing_toolchain = false);
 
     tt::ARCH get_arch() const { return arch_; }
     uint32_t get_max_dfbs() const { return max_dfbs_; };
@@ -99,6 +100,7 @@ private:
     // Tools
     std::string gpp_;
     std::string gpp_include_dir_;
+    bool no_jit_{false};
 
     // Compilation options
     std::string cflags_;

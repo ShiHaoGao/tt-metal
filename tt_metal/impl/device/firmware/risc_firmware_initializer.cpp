@@ -5,9 +5,14 @@
 #include "risc_firmware_initializer.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <future>
+#include <mutex>
 #include <set>
 #include <thread>
 
@@ -33,6 +38,7 @@
 #include "jit_build/build_env_manager.hpp"
 #include "jit_build/jit_device_config.hpp"
 #include "llrt/llrt.hpp"
+#include "llrt/tt_memory.h"
 #include "common/executor.hpp"
 #include <experimental/fabric/control_plane.hpp>
 #include <experimental/fabric/fabric_types.hpp>
@@ -79,6 +85,18 @@ int firmware_wait_timeout_ms(const llrt::RunTimeOptions& rtoptions) {
         return kFunctionalSimTimeoutMs;
     }
     return kDefaultTimeoutMs;
+}
+
+std::vector<std::byte> read_firmware_elf_bytes(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    TT_FATAL(file.is_open(), "Failed to open firmware ELF '{}'", path.string());
+    const std::streamsize size = file.tellg();
+    TT_FATAL(size > 0, "Firmware ELF '{}' is empty or unreadable", path.string());
+    std::vector<std::byte> bytes(static_cast<size_t>(size));
+    file.seekg(0, std::ios::beg);
+    file.read(reinterpret_cast<char*>(bytes.data()), size);
+    TT_FATAL(file.good(), "Failed to read firmware ELF '{}'", path.string());
+    return bytes;
 }
 
 }  // namespace
@@ -159,10 +177,19 @@ void RiscFirmwareInitializer::run_async_build_phase(const std::set<tt::ChipId>& 
 
     MetalContext& metal_context = descriptor_->metal_context();
     BuildEnvManager& build_env_manager = metal_context.build_env_manager();
+    const auto& prebuilt_fw_dir = descriptor_->env_impl().get_descriptor().prebuilt_firmware_dir;
+    if (prebuilt_fw_dir.has_value()) {
+        std::error_code ec;
+        TT_FATAL(
+            std::filesystem::is_directory(*prebuilt_fw_dir, ec),
+            "prebuilt_firmware_dir '{}' does not exist or is not a directory",
+            prebuilt_fw_dir->string());
+    }
     for (auto refs : table_refs) {
         // Built here rather than in the task: create_jit_device_config() may write rtoptions.
         JitDeviceConfig jit_device_config = create_jit_device_config(refs.device_id, num_hw_cqs_, metal_context);
-        futures.emplace_back(detail::async([this, refs, jit_device_config, &metal_context, &build_env_manager]() {
+        futures.emplace_back(
+            detail::async([this, refs, jit_device_config, &metal_context, &build_env_manager, prebuilt_fw_dir]() {
             tt::ChipId device_id = refs.device_id;
             // Clear L1/DRAM if requested - skip for mock devices (no memory), but do for emulated (memory-backed)
             if (cluster_.get_target_device_type() != tt::TargetDevice::Mock) {
@@ -195,7 +222,7 @@ void RiscFirmwareInitializer::run_async_build_phase(const std::set<tt::ChipId>& 
 
             // Register the build env unconditionally so JIT compilation (CompileProgram) works on mock
             // and emulated devices too. The build env is HAL/arch-derived and does not probe hardware.
-            build_env_manager.add_build_env(device_id, jit_device_config, metal_context.rtoptions());
+            build_env_manager.add_build_env(device_id, jit_device_config, metal_context.rtoptions(), prebuilt_fw_dir);
             // build_firmware() is a pure compile/link step that doesn't touch hardware, and the
             // resulting ELFs export symbols (e.g. __fw_export_text_end) that kernel linker scripts
             // depend on -- without them, JIT-compiling kernels on a mock device fails with
@@ -206,7 +233,8 @@ void RiscFirmwareInitializer::run_async_build_phase(const std::set<tt::ChipId>& 
             //      yet supported and would require a separate sources fix.
             //   2. Emule devices on any arch. Emule's kernel JIT uses an x86 toolchain, so the
             //      riscv firmware ELFs are never linked or consumed.
-            const bool skip_fw_build = cluster_.get_target_device_type() == tt::TargetDevice::Emule ||
+            const bool skip_fw_build = prebuilt_fw_dir.has_value() ||
+                                       cluster_.get_target_device_type() == tt::TargetDevice::Emule ||
                                        (cluster_.get_target_device_type() == tt::TargetDevice::Mock &&
                                         !mock_firmware_sources_available_for(cluster_.arch()));
             if (!skip_fw_build) {
@@ -330,10 +358,73 @@ void RiscFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& /*ini
     // Keep simulator routing firmware alive until all cleanup that may access remote chips is done.
     teardown_simulator_ethernet_cores();
 
+    {
+        std::lock_guard<std::mutex> lock(loaded_tensix_fw_mutex_);
+        loaded_tensix_firmware_.clear();
+    }
+
     initialized_ = false;
 }
 
 bool RiscFirmwareInitializer::is_initialized() const { return initialized_; }
+
+std::array<std::vector<std::byte>, 5> RiscFirmwareInitializer::get_loaded_tensix_firmware(tt::ChipId device_id) const {
+    std::lock_guard<std::mutex> lock(loaded_tensix_fw_mutex_);
+    const auto it = loaded_tensix_firmware_.find(device_id);
+    TT_FATAL(
+        it != loaded_tensix_firmware_.end(),
+        "Device {} has no booted Tensix firmware recorded",
+        device_id);
+    for (size_t role = 0; role < it->second.size(); ++role) {
+        TT_FATAL(
+            !it->second[role].empty(),
+            "Device {} booted Tensix firmware role {} is empty",
+            device_id,
+            role);
+    }
+    return it->second;
+}
+
+std::filesystem::path RiscFirmwareInitializer::resolve_firmware_elf_path(
+    BuildEnvManager& build_env_manager,
+    tt::ChipId device_id,
+    uint32_t core_type_idx,
+    uint32_t processor_class,
+    uint32_t processor_id) const {
+    const auto& prebuilt_dir = descriptor_->env_impl().get_descriptor().prebuilt_firmware_dir;
+    if (!prebuilt_dir.has_value()) {
+        return build_env_manager.get_firmware_binary_path(
+            device_id, core_type_idx, processor_class, static_cast<int>(processor_id));
+    }
+
+    const std::string& target_name = build_env_manager
+                                         .get_firmware_build_state(
+                                             device_id, core_type_idx, processor_class, static_cast<int>(processor_id))
+                                         .get_target_name();
+    std::vector<std::filesystem::path> candidates = {
+        *prebuilt_dir / (target_name + ".elf"),
+        *prebuilt_dir / target_name / (target_name + ".elf"),
+    };
+    if (target_name == "idle_erisc") {
+        candidates.push_back(*prebuilt_dir / "ierisc.elf");
+    } else if (target_name == "erisc" || target_name == "active_erisc") {
+        candidates.push_back(*prebuilt_dir / "aerisc.elf");
+    } else if (target_name == "subordinate_idle_erisc") {
+        candidates.push_back(*prebuilt_dir / "subordinate_ierisc.elf");
+    } else if (target_name == "subordinate_active_erisc") {
+        candidates.push_back(*prebuilt_dir / "subordinate_aerisc.elf");
+    }
+    std::error_code ec;
+    for (const auto& candidate : candidates) {
+        if (std::filesystem::is_regular_file(candidate, ec)) {
+            return candidate;
+        }
+    }
+    TT_THROW(
+        "Missing prebuilt firmware ELF for target '{}' in '{}'",
+        target_name,
+        prebuilt_dir->string());
+}
 
 void RiscFirmwareInitializer::clear_l1_state(tt::ChipId device_id) {
     log_debug(tt::LogMetal, "Clearing L1 for device {}", device_id);
@@ -1258,15 +1349,33 @@ void RiscFirmwareInitializer::initialize_firmware(
         }
     };
 
+    const bool use_prebuilt_fw = descriptor_->env_impl().get_descriptor().prebuilt_firmware_dir.has_value();
+    auto load_fw_mem = [&](uint32_t proc_class, uint32_t proc_id, std::optional<ll_api::memory>& storage,
+                           std::vector<std::byte>* out_raw) -> const ll_api::memory& {
+        const auto fw_path = resolve_firmware_elf_path(build_env_manager, device_id, core_type_idx, proc_class, proc_id);
+        if (out_raw != nullptr || use_prebuilt_fw) {
+            std::vector<std::byte> raw = read_firmware_elf_bytes(fw_path);
+            if (use_prebuilt_fw) { storage.emplace(raw, ll_api::memory::Loading::DISCRETE, fw_path.string()); }
+            if (out_raw != nullptr) { *out_raw = std::move(raw); }
+        }
+        return storage.has_value() ? *storage : llrt::get_risc_binary(fw_path.string());
+    };
+
     switch (core_type) {
         case HalProgrammableCoreType::TENSIX: {
+            std::array<std::vector<std::byte>, 5> tensix_fw_bytes{};
             for (uint32_t processor_class = 0; processor_class < processor_class_count; processor_class++) {
                 auto [_, num_build_states] =
                     build_env_manager.get_build_index_and_state_count(core_type_idx, processor_class, true);
                 for (uint32_t riscv_id = 0; riscv_id < num_build_states; riscv_id++) {
-                    auto fw_path =
-                        build_env_manager.get_firmware_binary_path(device_id, core_type_idx, processor_class, riscv_id);
-                    const ll_api::memory& binary_mem = llrt::get_risc_binary(fw_path);
+                    std::vector<std::byte>* slot = nullptr;
+                    if (processor_class == enchantum::to_underlying(HalProcessorClassType::DM) && riscv_id < 2) {
+                        slot = &tensix_fw_bytes[riscv_id];
+                    } else if (processor_class == enchantum::to_underlying(HalProcessorClassType::COMPUTE) && riscv_id < 3) {
+                        slot = &tensix_fw_bytes[2 + riscv_id];
+                    }
+                    std::optional<ll_api::memory> prebuilt_mem;
+                    const ll_api::memory& binary_mem = load_fw_mem(processor_class, riscv_id, prebuilt_mem, slot);
                     uint32_t fw_size = binary_mem.get_text_size();
                     hal_.set_iram_text_size(
                         launch_msg, core_type, static_cast<HalProcessorClassType>(processor_class), riscv_id, fw_size);
@@ -1285,6 +1394,10 @@ void RiscFirmwareInitializer::initialize_firmware(
                             riscv_id);
                     }
                 }
+            }
+            if (std::ranges::all_of(tensix_fw_bytes, [](const auto& bytes) { return !bytes.empty(); })) {
+                std::lock_guard<std::mutex> lock(loaded_tensix_fw_mutex_);
+                loaded_tensix_firmware_[device_id] = std::move(tensix_fw_bytes);
             }
 
             if (!rtoptions_.get_fast_dispatch()) {
@@ -1338,9 +1451,8 @@ void RiscFirmwareInitializer::initialize_firmware(
                 for (uint32_t processor_class = 0; processor_class < processor_class_count; processor_class++) {
                     auto num_build_states = hal_.get_processor_types_count(core_type_idx, processor_class);
                     for (uint32_t eriscv_id = 0; eriscv_id < num_build_states; eriscv_id++) {
-                        auto fw_path = build_env_manager.get_firmware_binary_path(
-                            device_id, core_type_idx, processor_class, eriscv_id);
-                        const ll_api::memory& binary_mem = llrt::get_risc_binary(fw_path);
+                        std::optional<ll_api::memory> prebuilt_mem;
+                        const ll_api::memory& binary_mem = load_fw_mem(processor_class, eriscv_id, prebuilt_mem, nullptr);
                         ScopedHostTransfer firmware_upload(
                             transfer_stats, HostTransferCategory::Firmware, binary_mem.get_packed_size());
                         llrt::test_load_write_read_risc_binary(
@@ -1415,9 +1527,8 @@ void RiscFirmwareInitializer::initialize_firmware(
                 for (uint32_t processor_class = 0; processor_class < processor_class_count; processor_class++) {
                     auto num_build_states = hal_.get_processor_types_count(core_type_idx, processor_class);
                     for (uint32_t drisc_id = 0; drisc_id < num_build_states; drisc_id++) {
-                        auto fw_path = build_env_manager.get_firmware_binary_path(
-                            device_id, core_type_idx, processor_class, drisc_id);
-                        const ll_api::memory& binary_mem = llrt::get_risc_binary(fw_path);
+                        std::optional<ll_api::memory> prebuilt_mem;
+                        const ll_api::memory& binary_mem = load_fw_mem(processor_class, drisc_id, prebuilt_mem, nullptr);
                         ScopedHostTransfer firmware_upload(
                             transfer_stats, HostTransferCategory::Firmware, binary_mem.get_packed_size());
                         llrt::test_load_write_read_risc_binary(
@@ -1463,9 +1574,8 @@ void RiscFirmwareInitializer::initialize_firmware(
                 for (uint32_t processor_class = 0; processor_class < processor_class_count; processor_class++) {
                     auto num_build_states = hal_.get_processor_types_count(core_type_idx, processor_class);
                     for (uint32_t dm_id = 0; dm_id < num_build_states; dm_id++) {
-                        auto fw_path = build_env_manager.get_firmware_binary_path(
-                            device_id, core_type_idx, processor_class, dm_id);
-                        const ll_api::memory& binary_mem = llrt::get_risc_binary(fw_path);
+                        std::optional<ll_api::memory> prebuilt_mem;
+                        const ll_api::memory& binary_mem = load_fw_mem(processor_class, dm_id, prebuilt_mem, nullptr);
                         uint32_t fw_size = binary_mem.get_text_size();
                         hal_.set_iram_text_size(
                             launch_msg,

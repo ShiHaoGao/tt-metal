@@ -252,8 +252,10 @@ void JitBuildEnv::init(
     uint64_t build_key,
     const JitDeviceConfig& config,
     const tt::llrt::RunTimeOptions& rtoptions,
-    const std::map<std::string, std::string>& device_kernel_defines) {
+    const std::map<std::string, std::string>& device_kernel_defines,
+    bool allow_missing_toolchain) {
     this->rtoptions_ = &rtoptions;
+    this->no_jit_ = allow_missing_toolchain;
     // Paths
     this->root_ = rtoptions.get_root_dir();
     this->out_root_ = get_cache_root(rtoptions);
@@ -287,7 +289,11 @@ void JitBuildEnv::init(
         }
     }
     if (!sfpi_found) {
-        TT_THROW("sfpi not found at {} or {}", sfpi_roots[0], sfpi_roots[1]);
+        if (!allow_missing_toolchain) {
+            TT_THROW("sfpi not found at {} or {}", sfpi_roots[0], sfpi_roots[1]);
+        }
+        this->gpp_.clear();
+        this->gpp_include_dir_.clear();
     }
 
     // Flags
@@ -556,6 +562,8 @@ void JitBuildEnv::init(
         // Do not hash compiler version when generating compiler logs
         // so that we may compare them between different compilers
         // without undue difficulty.
+    } else if (this->no_jit_ || this->gpp_.empty()) {
+        hasher.update(std::string_view("prebuilt-no-jit"));
     } else {
         hasher.update(tt::jit_build::utils::compiler_version(gpp_));
     }
@@ -1036,6 +1044,10 @@ void JitBuildState::extract_zone_src_locations(const std::string& out_dir) const
 }
 
 void JitBuildState::build(const JitBuildSettings* settings, std::span<const JitBuildState* const> link_targets) const {
+    if (this->env_.no_jit_ || this->env_.gpp_.empty()) {
+        TT_THROW(
+            "JIT compilation is disabled when prebuilt_firmware_dir is configured (target: {})", this->target_name_);
+    }
     TTZoneScopedD(JIT);
     // Widens the process-wide JIT build window to cover this call, on every exit path -- including
     // the warmed-ELF early return below, which is build activity even though it compiles nothing.

@@ -5,7 +5,9 @@
 #pragma once
 
 #include <stdint.h>
+#include <filesystem>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -49,7 +51,11 @@ public:
 
     // Add a new build environment for the corresponding device id and device configuration. Also generates the build
     // key and build states.
-    void add_build_env(ChipId device_id, const JitDeviceConfig& dev_config, const llrt::RunTimeOptions& rtoptions);
+    void add_build_env(
+        ChipId device_id,
+        const JitDeviceConfig& dev_config,
+        const llrt::RunTimeOptions& rtoptions,
+        const std::optional<std::filesystem::path>& prebuilt_firmware_dir = std::nullopt);
 
     // Getter functions for build envs/keys/states
     const DeviceBuildEnv& get_device_build_env(ChipId device_id);

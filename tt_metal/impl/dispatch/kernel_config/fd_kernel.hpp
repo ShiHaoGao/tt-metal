@@ -6,10 +6,14 @@
 
 #include <tt-metalium/program.hpp>
 #include <tt-metalium/kernel_types.hpp>
+#include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
@@ -211,6 +215,8 @@ protected:
     static ChipId GetDownstreamDeviceId(const ContextDescriptor& descriptor, ChipId device_id, int tunnel = -1);
     // Helper function to get the tunnel stop index of current device
     static uint32_t GetTunnelStop(const ContextDescriptor& descriptor, ChipId device_id);
+    static std::optional<std::vector<std::byte>> read_prebuilt_cq_elf(
+        const std::filesystem::path& prebuilt_dir, const std::string& stem, std::string_view proc_name);
     // Create and populate semaphores for the EDM connection
     void create_edm_connection_sems(FDKernelEdmConnectionAttributes& attributes);
     IDevice* device_ = nullptr;  // Set at configuration time by AddDeviceAndProgram()

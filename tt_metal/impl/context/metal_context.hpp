@@ -5,7 +5,9 @@
 #pragma once
 
 #include <tt_stl/indestructible.hpp>
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <optional>
 #include <vector>
 #include <llrt/hal.hpp>  // Hal — full definition needed to call hal().get_*() via MetalContext
@@ -162,6 +164,8 @@ public:
     std::unique_ptr<NOCDebugState>& noc_debug_state() { return noc_debug_state_; }
 
     BuildEnvManager& build_env_manager() { return *build_env_manager_; }
+
+    std::array<std::vector<std::byte>, 5> get_loaded_tensix_firmware(ChipId device_id) const;
 
     void initialize_device_manager(
         const std::vector<ChipId>& device_ids,

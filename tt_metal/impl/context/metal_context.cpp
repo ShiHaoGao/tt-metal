@@ -322,6 +322,14 @@ void MetalContext::initialize(
     }
 }
 
+std::array<std::vector<std::byte>, 5> MetalContext::get_loaded_tensix_firmware(ChipId device_id) const {
+    TT_FATAL(
+        risc_firmware_initializer_ != nullptr,
+        "Cannot query loaded Tensix firmware for device {} before RISC firmware initialization",
+        device_id);
+    return risc_firmware_initializer_->get_loaded_tensix_firmware(device_id);
+}
+
 // IMPORTANT: This function is registered as an atexit handler. Creating threads during program termination may cause
 // undefined behavior. Do not create threads in this function or any functions it calls.
 void MetalContext::reinitialize_dispatch_managers() {

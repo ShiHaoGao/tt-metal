@@ -162,13 +162,24 @@ std::vector<JitBuildState> create_build_state(JitBuildEnv& build_env, const JitD
 }  // namespace
 
 void BuildEnvManager::add_build_env(
-    ChipId device_id, const JitDeviceConfig& dev_config, const llrt::RunTimeOptions& rtoptions) {
+    ChipId device_id,
+    const JitDeviceConfig& dev_config,
+    const llrt::RunTimeOptions& rtoptions,
+    const std::optional<std::filesystem::path>& prebuilt_firmware_dir) {
     const std::lock_guard<std::mutex> lock(this->lock);
     auto& dev_build_env = device_id_to_build_env_[device_id];
     uint64_t build_key = compute_build_key(dev_config, rtoptions);
     auto device_kernel_defines = initialize_device_kernel_defines(dev_config);
-    dev_build_env.build_env.init(build_key, dev_config, rtoptions, device_kernel_defines);
-    if (rtoptions.get_disable_precompiled_fw()) {
+    dev_build_env.build_env.init(
+        build_key, dev_config, rtoptions, device_kernel_defines, prebuilt_firmware_dir.has_value());
+    if (prebuilt_firmware_dir.has_value()) {
+        std::string root = prebuilt_firmware_dir->string();
+        if (!root.empty() && root.back() != '/') {
+            root.push_back('/');
+        }
+        dev_build_env.build_env.set_firmware_binary_root(root);
+        dev_build_env.firmware_precompiled = true;
+    } else if (rtoptions.get_disable_precompiled_fw()) {
         dev_build_env.firmware_precompiled = false;
     } else {
         auto precompiled_dir =
