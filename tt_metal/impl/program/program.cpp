@@ -3340,6 +3340,51 @@ void ProgramImpl::generate_trace_dispatch_commands(distributed::MeshDevice* mesh
     }
 }
 
+void detail::ProgramImpl::prepare_native(IDevice* device) {
+    TT_FATAL(device != nullptr, "Native Program preparation requires a device");
+    TTZoneScopedD(PROGRAM);
+
+    const ContextId device_context_id = extract_context_id(device);
+    TT_FATAL(
+        context_id_ == DEFAULT_CONTEXT_ID || context_id_ == device_context_id,
+        "Native Program {} was created for context_id {} but is being prepared on a device from context_id {}.",
+        this->id,
+        context_id_.get(),
+        device_context_id.get());
+    TT_FATAL(device->is_initialized(), "Native Program preparation requires an initialized device");
+
+    bool has_prebuilt_kernels = false;
+    for (const auto& kernels : kernels_) {
+        for (const auto& [id, kernel] : kernels) {
+            TT_FATAL(kernel->is_prebuilt_elf(), "Native Program preparation rejects non-prebuilt kernel {}", id);
+            validate_kernel_placement(false, kernel, device->build_id());
+            has_prebuilt_kernels = true;
+        }
+    }
+    TT_FATAL(has_prebuilt_kernels, "Native Program preparation requires at least one prebuilt ELF kernel");
+
+    if (compiled_.empty()) {
+        this->sub_device_ids_[device->id()].erase(device->get_active_sub_device_manager_id());
+    }
+
+    std::optional<uint64_t> prepared_key;
+    for (auto& kernels : kernels_) {
+        for (auto& [id, kernel] : kernels) {
+            const uint64_t key = kernel->prepare_prebuilt(device);
+            if (!prepared_key.has_value()) {
+                prepared_key = key;
+            } else {
+                TT_FATAL(*prepared_key == key, "Native Program kernels produced inconsistent device build keys");
+            }
+        }
+    }
+
+    if (detail::MemoryReporter::enabled()) {
+        detail::MemoryReporter::inst().flush_program_memory_usage(get_id(), device);
+    }
+    compiled_.insert(*prepared_key);
+}
+
 void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
     // Always-on zone: tools/tracy reports "CompileProgram" as a default child call of ops.
     TTZoneScopedDN(PROGRAM, "CompileProgram");
@@ -3452,10 +3497,24 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
 
     // Validate every kernel before starting any build: a throw after a local task launches would unwind
     // locals it still references, and a throw after a remote submit would leave its dedup entry pending.
+    bool has_jit_kernels = false;
     for (const auto& kernels : kernels_) {
         for (const auto& [id, kernel] : kernels) {
             validate_kernel_placement(force_slow_dispatch, kernel, device->build_id());
+            if (kernel->is_prebuilt_elf()) {
+                kernel->prepare_prebuilt(device);
+            } else {
+                has_jit_kernels = true;
+            }
         }
+    }
+    if (!has_jit_kernels) {
+        if (detail::MemoryReporter::enabled()) {
+            detail::MemoryReporter::inst().flush_program_memory_usage(get_id(), device);
+        }
+        compiled_.insert(build_env.build_key());
+        Inspector::program_compile_finished(this, device, build_env.build_key());
+        return;
     }
 
     if (remote_enabled) {
@@ -3485,6 +3544,9 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
 
         for (auto& kernels : kernels_) {
             for (auto& [id, kernel] : kernels) {
+                if (kernel->is_prebuilt_elf()) {
+                    continue;
+                }
                 auto [build_options, kernel_hash] = prep_kernel(kernel);
                 // Skip the remote round-trip when the ELF is already validly cached locally.
                 if (!remote_kernel_cached(device, kernel)) {
@@ -3520,6 +3582,9 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         std::vector<std::tuple<std::shared_ptr<Kernel>, JitBuildOptions, size_t>> deferred;
         for (auto& kernels : kernels_) {
             for (auto& [id, kernel] : kernels) {
+                if (kernel->is_prebuilt_elf()) {
+                    continue;
+                }
                 launch_build_step(
                     [&, kernel] {
                         auto [build_options, kernel_hash] = prep_kernel(kernel);

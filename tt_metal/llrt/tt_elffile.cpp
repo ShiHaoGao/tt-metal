@@ -64,18 +64,17 @@ using namespace ll_api;
 
 class ElfFile::Impl {
 private:
-    ElfFile& owner_;
+    ElfFile* owner_;
 
 protected:
-    // This is a view of the caller's object, which must remain live
-    // for the lifetime of this object. (As that's the case anyway,
-    // there's no burden on the caller). See the document on
-    // ReadImage's declaration.
-    const std::string_view path_;
+    // A diagnostic label, owned independently of the input path or bytes.
+    const std::string path_;
 
 public:
-    Impl(ElfFile& owner, std::string_view path) : owner_(owner), path_(path) {}
+    Impl(ElfFile& owner, std::string_view path) : owner_(&owner), path_(path) {}
     virtual ~Impl() = default;
+
+    void Rebind(ElfFile& owner) noexcept { owner_ = &owner; }
 
 public:
     Impl(const Impl&) = delete;
@@ -85,6 +84,7 @@ public:
 
 public:
     static Impl* Make(ElfFile& owner, const std::string& path);
+    static Impl* FromContents(ElfFile& owner, std::string_view label);
 
 public:
     virtual void LoadImage() = 0;
@@ -95,8 +95,8 @@ public:
     virtual std::span<std::byte> GetSectionContents(std::string_view name, uint64_t& virtual_address) const = 0;
 
 private:
-    [[nodiscard]] auto GetSegments() const -> std::vector<Segment>& { return owner_.segments_; }
-    [[nodiscard]] auto GetContents() const -> std::span<std::byte>& { return owner_.contents_; }
+    [[nodiscard]] auto GetSegments() const -> std::vector<Segment>& { return owner_->segments_; }
+    [[nodiscard]] auto GetContents() const -> std::span<std::byte>& { return owner_->contents_; }
     void TrimSegments(std::span<const std::uint32_t>);
 
 private:
@@ -263,12 +263,39 @@ private:
     }
 };
 
-ElfFile::~ElfFile() {
+ElfFile::ElfFile(ElfFile&& s) noexcept : pimpl_(s.pimpl_), contents_(s.contents_), segments_(std::move(s.segments_)) {
+    s.contents_ = std::span<std::byte>();
+    s.pimpl_ = nullptr;
+    if (pimpl_ != nullptr) {
+        pimpl_->Rebind(*this);
+    }
+}
+
+ElfFile& ElfFile::operator=(ElfFile&& s) noexcept {
+    if (this != &s) {
+        std::swap(contents_, s.contents_);
+        std::swap(segments_, s.segments_);
+        std::swap(pimpl_, s.pimpl_);
+        if (pimpl_ != nullptr) {
+            pimpl_->Rebind(*this);
+        }
+        if (s.pimpl_ != nullptr) {
+            s.pimpl_->Rebind(s);
+        }
+    }
+    return *this;
+}
+
+void ElfFile::Reset() noexcept {
     ReleaseImpl();
     if (!contents_.empty()) {
         munmap(contents_.data(), contents_.size());
+        contents_ = std::span<std::byte>();
     }
+    segments_.clear();
 }
+
+ElfFile::~ElfFile() { Reset(); }
 
 std::span<std::byte> ElfFile::GetSectionContents(std::string_view section_name, uint64_t& virtual_address) const {
     if (pimpl_ == nullptr) {
@@ -283,8 +310,51 @@ void ElfFile::ReleaseImpl() {
 }
 
 void ElfFile::ReadImage(const std::string& path) {
+    Reset();
     pimpl_ = Impl::Make(*this, path);
     pimpl_->LoadImage();
+}
+
+void ElfFile::ReadImage(std::span<const std::byte> image, std::string_view label) {
+    Reset();
+    if (image.empty()) {
+        TT_THROW("{}: empty ELF image", label);
+    }
+    void* buffer = mmap(nullptr, image.size(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buffer == MAP_FAILED) {
+        TT_THROW("{}: cannot allocate memory for elf image: {}", label, strerror(errno));
+    }
+    std::memcpy(buffer, image.data(), image.size());
+    contents_ = std::span(reinterpret_cast<std::byte*>(buffer), image.size());
+    pimpl_ = Impl::FromContents(*this, label);
+    pimpl_->LoadImage();
+}
+
+ElfFile::Impl* ElfFile::Impl::FromContents(ElfFile& owner, std::string_view label) {
+    if (owner.contents_.size() < EI_NIDENT) {
+        TT_THROW("{}: truncated ELF identification header", label);
+    }
+
+    // Sniff the header
+    const unsigned char* ident = reinterpret_cast<const unsigned char*>(owner.contents_.data());
+
+    // Make sure it's ELF ...
+    if (!(ident[EI_MAG0] == 0x7f && ident[EI_MAG1] == 'E' && ident[EI_MAG2] == 'L' && ident[EI_MAG3] == 'F')) {
+        TT_THROW("{}: no ELF magic found", label);
+    }
+
+    // ... of the expected address size, endianness and version
+    bool is_32 = ident[EI_CLASS] == ELFCLASS32;
+    bool is_64 = ident[EI_CLASS] == ELFCLASS64;
+    if (!(is_32 || is_64) || !(ident[EI_DATA] == ELFDATA2LSB && ident[EI_VERSION] == EV_CURRENT)) {
+        TT_THROW("{}: incompatible address size or endianness", label);
+    }
+
+    if (is_64) {
+        return new Elf<true>(owner, label);
+    } else {
+        return new Elf<false>(owner, label);
+    }
 }
 
 ElfFile::Impl* ElfFile::Impl::Make(ElfFile& owner, const std::string& path) {
@@ -303,27 +373,7 @@ ElfFile::Impl* ElfFile::Impl::Make(ElfFile& owner, const std::string& path) {
     }
 
     owner.contents_ = std::span(reinterpret_cast<std::byte*>(buffer), st.st_size);
-
-    // Sniff the header
-    const unsigned char* ident = reinterpret_cast<const unsigned char*>(buffer);
-
-    // Make sure it's ELF ...
-    if (!(ident[EI_MAG0] == 0x7f && ident[EI_MAG1] == 'E' && ident[EI_MAG2] == 'L' && ident[EI_MAG3] == 'F')) {
-        TT_THROW("{}: no ELF magic found", path);
-    }
-
-    // ... of the expected address size, endianness and version
-    bool is_32 = ident[EI_CLASS] == ELFCLASS32;
-    bool is_64 = ident[EI_CLASS] == ELFCLASS64;
-    if (!(is_32 || is_64) || !(ident[EI_DATA] == ELFDATA2LSB && ident[EI_VERSION] == EV_CURRENT)) {
-        TT_THROW("{}: incompatible address size or endianness", path);
-    }
-
-    if (is_64) {
-        return new Elf<true>(owner, path);
-    } else {
-        return new Elf<false>(owner, path);
-    }
+    return FromContents(owner, path);
 }
 
 void ElfFile::WriteImage(std::string const& path) {

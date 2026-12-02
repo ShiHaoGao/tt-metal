@@ -101,6 +101,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/noc_estimator/noc_estimator.hpp
     api/tt-metalium/experimental/noc_estimator/types.hpp
     api/tt-metalium/experimental/offline_kernel_compile.hpp
+    api/tt-metalium/experimental/prebuilt_elf_kernel.hpp
     api/tt-metalium/experimental/per_core_allocation/allocator_mode.hpp
     api/tt-metalium/experimental/per_core_allocation/allocator_state.hpp
     api/tt-metalium/experimental/per_core_allocation/buffer.hpp
@@ -218,6 +219,7 @@ set(TT_METAL_PUBLIC_API
 set(TT_METAL_SOURCES
     impl/host_api/tt_metal.cpp
     impl/experimental/offline_compile/offline_kernel_compile.cpp
+    impl/experimental/prebuilt_elf_kernel.cpp
     impl/graph/graph_tracking.cpp
     impl/streaming_profiler/api.cpp
     impl/streaming_profiler/decode.cpp

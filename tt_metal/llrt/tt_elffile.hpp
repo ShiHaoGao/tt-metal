@@ -46,16 +46,8 @@ public:
     ElfFile operator=(ElfFile const&) = delete;
 
     // Move constructable & assignable -- take ownership
-    ElfFile(ElfFile&& s) noexcept : pimpl_(s.pimpl_), contents_(s.contents_), segments_(std::move(s.segments_)) {
-        s.contents_ = std::span<std::byte>();
-        s.pimpl_ = nullptr;
-    }
-    ElfFile& operator=(ElfFile&& s) noexcept {
-        std::swap(contents_, s.contents_);
-        segments_ = std::move(s.segments_);
-        std::swap(pimpl_, s.pimpl_);
-        return *this;
-    }
+    ElfFile(ElfFile&& s) noexcept;
+    ElfFile& operator=(ElfFile&& s) noexcept;
 
     std::vector<Segment> const& GetSegments() const { return segments_; }
 
@@ -67,8 +59,10 @@ public:
     void ReleaseImpl();
 
     // Read an elf file, populate segments vector.
-    // Path must remain live throughout processing.
     void ReadImage(const std::string& path);
+
+    // Copy an ELF image into private mutable storage before parsing.
+    void ReadImage(std::span<const std::byte> image, std::string_view label = "<memory>");
 
     // Write the (now-processed) elf file.
     void WriteImage(const std::string& path);
@@ -90,6 +84,8 @@ public:
 
 private:
     class Impl;
+
+    void Reset() noexcept;
 
     // We can't use unique_ptr here, because the above move semantics
     // would require Impl be complete at this point, which is what

@@ -7,7 +7,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "tt_elffile.hpp"
@@ -42,6 +44,7 @@ private:
 public:
     memory();
     memory(const std::string& path, Loading loading);
+    memory(std::span<const std::byte> image, Loading loading, std::string_view label = "<memory>");
 
     // Build a memory directly from in-memory ELF segments (no on-disk ELF), running the same
     // address-ordering/packing logic as the (path, loading) constructor. Lets the segment-ordering

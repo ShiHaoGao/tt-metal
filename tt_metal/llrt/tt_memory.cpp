@@ -30,6 +30,15 @@ memory::memory(const std::string& path, Loading loading) : loading_(loading) {
     *this = from_elf(elf, path, loading);
 }
 
+memory::memory(std::span<const std::byte> image, Loading loading, std::string_view label) : loading_(loading) {
+    ElfFile elf;
+    elf.ReadImage(image, label);
+    if (loading == Loading::CONTIGUOUS_XIP) {
+        elf.MakeExecuteInPlace();
+    }
+    pack_from_segments(std::string(label), elf.GetSegments());
+}
+
 memory memory::from_elf(ElfFile& elf, const std::string& path, Loading loading) {
     if (loading == Loading::CONTIGUOUS_XIP) {
         elf.MakeExecuteInPlace();

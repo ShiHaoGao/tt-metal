@@ -135,6 +135,23 @@ struct ComputeConfig {
     std::vector<std::filesystem::path> compiler_include_paths;
 };
 
+enum Eth : uint8_t {
+    SENDER = 0,
+    RECEIVER = 1,
+    IDLE = 2,
+};
+
+struct EthernetConfig {
+    Eth eth_mode = Eth::SENDER;
+    NOC noc = NOC::NOC_0;
+    DataMovementProcessor processor = DataMovementProcessor::RISCV_0;
+    std::vector<uint32_t> compile_args;
+    std::map<std::string, std::string> defines;
+    std::unordered_map<std::string, uint32_t> named_compile_args;
+    KernelBuildOptLevel opt_level = KernelBuildOptLevel::Os;
+    NOC_MODE noc_mode = NOC_MODE::DM_DEDICATED_NOC;
+};
+
 // These are only used in op_profiler, are unstable and have not been designed for general use.
 namespace detail {
 

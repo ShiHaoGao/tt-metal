@@ -283,6 +283,7 @@ public:
     /// Each kernel hash is built at most once per process (see experimental::ClearKernelCache). Across processes,
     /// objects on disk are reused unless the content hash of a source or header dependency changed (or
     /// TT_METAL_FORCE_JIT_COMPILE is set). A program is compiled once per build key; later calls return early.
+    void prepare_native(IDevice* device);
     void compile(IDevice* device, bool force_slow_dispatch = false);
     void compile_and_allocate(IDevice* device, bool force_slow_dispatch);
     void invalidate_circular_buffer_allocation();
