@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -61,13 +62,15 @@ public:
         const CoreRangeSet& cores,
         std::vector<std::vector<std::byte>> elf_images,
         const Cfg& config,
-        std::string_view label_prefix) :
+        std::string_view label_prefix,
+        std::optional<uint32_t> explicit_compute_proc_type = std::nullopt) :
         Kernel(
             context_id, core_type, proc_class, KernelSource::from_source(std::string(label_prefix)),
             cores, config.compile_args, config.defines, config.named_compile_args),
         config_(config),
         raw_elfs_(std::move(elf_images)),
-        elf_digest_hex_(digest_elf_images(raw_elfs_)) {
+        elf_digest_hex_(digest_elf_images(raw_elfs_)),
+        explicit_compute_proc_type_(explicit_compute_proc_type) {
         this->set_full_name(fmt::format("{}_{}", label_prefix, elf_digest_hex_));
     }
 
@@ -82,6 +85,10 @@ public:
         }
         if (const auto* eth = std::get_if<EthernetConfig>(&config_)) {
             return static_cast<uint32_t>(enchantum::to_underlying(eth->processor));
+        }
+        if (explicit_compute_proc_type_.has_value()) {
+            TT_ASSERT(index == 0, "Single-TRISC PrebuiltElfKernel has only binary index 0");
+            return *explicit_compute_proc_type_;
         }
         return static_cast<uint32_t>(index);
     }
@@ -139,6 +146,11 @@ public:
         if (std::holds_alternative<ComputeConfig>(config_)) {
             const CoreCoord worker = device->worker_core_from_logical_core(logical_core);
             const auto dm_count = ctx.hal().get_processor_types_count(HalProgrammableCoreType::TENSIX, 0);
+            if (explicit_compute_proc_type_.has_value()) {
+                llrt::write_binary_to_address(
+                    env, *bins[0], device_id, worker, base_address + offsets[dm_count + *explicit_compute_proc_type_]);
+                return true;
+            }
             for (int t = 0; t < 3; ++t) {
                 llrt::write_binary_to_address(env, *bins[t], device_id, worker, base_address + offsets[dm_count + t]);
             }
@@ -185,12 +197,16 @@ private:
                                enchantum::to_string(eth->processor), enchantum::to_string(eth->noc),
                                enchantum::to_string(eth->noc_mode), elf_digest_hex_);
         }
+        if (explicit_compute_proc_type_.has_value()) {
+            return fmt::format("prebuilt_compute_trisc{}_{}", *explicit_compute_proc_type_, elf_digest_hex_);
+        }
         return fmt::format("prebuilt_compute_{}", elf_digest_hex_);
     }
 
     Config config_;
     std::vector<std::vector<std::byte>> raw_elfs_;
     std::string elf_digest_hex_;
+    std::optional<uint32_t> explicit_compute_proc_type_;
     mutable std::mutex binaries_mutex_;
     std::unordered_map<uint64_t, std::vector<std::unique_ptr<ll_api::memory>>> owned_memories_;
 };
@@ -229,6 +245,24 @@ KernelHandle CreateKernelFromElf(
     auto kernel = std::make_shared<PrebuiltElfKernel>(
         program.impl().get_context_id(), HalProgrammableCoreType::TENSIX, HalProcessorClassType::COMPUTE,
         cores, std::move(images), config, "prebuilt_compute");
+    return program.impl().add_kernel(kernel, HalProgrammableCoreType::TENSIX);
+}
+
+KernelHandle CreateKernelFromElf(
+    Program& program,
+    const CoreRangeSet& cores,
+    uint32_t trisc_index,
+    std::span<const std::byte> trisc_elf,
+    const ComputeConfig& config) {
+    TT_FATAL(!cores.empty(), "CreateKernelFromElf requires a non-empty CoreRangeSet");
+    TT_FATAL(trisc_index < 3, "Prebuilt compute role index {} out of range (expected 0..2)", trisc_index);
+    std::vector<std::vector<std::byte>> images{
+        copy_elf_bytes(trisc_elf, fmt::format("TRISC{}", trisc_index)),
+    };
+    auto label = fmt::format("prebuilt_compute_trisc{}", trisc_index);
+    auto kernel = std::make_shared<PrebuiltElfKernel>(
+        program.impl().get_context_id(), HalProgrammableCoreType::TENSIX, HalProcessorClassType::COMPUTE,
+        cores, std::move(images), config, label, trisc_index);
     return program.impl().add_kernel(kernel, HalProgrammableCoreType::TENSIX);
 }
 

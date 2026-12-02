@@ -43,6 +43,13 @@ KernelHandle CreateKernelFromElf(
 KernelHandle CreateKernelFromElf(
     Program& program,
     const CoreRangeSet& cores,
+    uint32_t trisc_index,
+    std::span<const std::byte> trisc_elf,
+    const ComputeConfig& config);
+
+KernelHandle CreateKernelFromElf(
+    Program& program,
+    const CoreRangeSet& cores,
     std::span<const std::byte> erisc_elf,
     const EthernetConfig& config);
 

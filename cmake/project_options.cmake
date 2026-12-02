@@ -46,8 +46,8 @@ endif()
 
 ###########################################################################################
 
-if(NOT TT_METAL_BUILD_TTNN AND (TT_METAL_BUILD_TESTS OR TTNN_BUILD_TESTS OR BUILD_TT_TRAIN))
-    message(FATAL_ERROR "TT_METAL_BUILD_TESTS, TTNN_BUILD_TESTS and BUILD_TT_TRAIN require TT_METAL_BUILD_TTNN=ON.")
+if(NOT TT_METAL_BUILD_TTNN AND (TTNN_BUILD_TESTS OR BUILD_TT_TRAIN))
+    message(FATAL_ERROR "TTNN_BUILD_TESTS and BUILD_TT_TRAIN require TT_METAL_BUILD_TTNN=ON.")
 endif()
 
 if(WITH_PYTHON_BINDINGS)

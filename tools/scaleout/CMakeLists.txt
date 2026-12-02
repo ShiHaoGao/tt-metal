@@ -2,11 +2,13 @@ project(scaleout_tools)
 
 include(sources.cmake)
 
-add_executable(run_cluster_validation)
-target_sources(run_cluster_validation PRIVATE ${RUN_CLUSTER_VALIDATION_SRCS})
+if(TT_METAL_BUILD_TOOLS)
+    add_executable(run_cluster_validation)
+    target_sources(run_cluster_validation PRIVATE ${RUN_CLUSTER_VALIDATION_SRCS})
 
-add_executable(run_fabric_manager)
-target_sources(run_fabric_manager PRIVATE ${RUN_FABRIC_MANAGER_SRCS})
+    add_executable(run_fabric_manager)
+    target_sources(run_fabric_manager PRIVATE ${RUN_FABRIC_MANAGER_SRCS})
+endif()
 
 # Library target
 add_library(scaleout_tools OBJECT)
@@ -26,7 +28,9 @@ endforeach()
 
 # Ensure protobufs are generated before compiling the executable
 add_custom_target(scaleout_generated_protos DEPENDS ${GENERATED_PROTO_SRCS})
-add_dependencies(run_cluster_validation scaleout_generated_protos)
+if(TT_METAL_BUILD_TOOLS)
+    add_dependencies(run_cluster_validation scaleout_generated_protos)
+endif()
 
 # TODO: Should refactor into an API directory
 target_sources(
@@ -44,13 +48,15 @@ target_sources(
 target_include_directories(scaleout_tools PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(scaleout_tools SYSTEM PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
-target_include_directories(run_cluster_validation PRIVATE "$<TARGET_PROPERTY:TT::Metalium,INCLUDE_DIRECTORIES>")
-target_include_directories(run_cluster_validation PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_include_directories(run_cluster_validation SYSTEM PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+if(TT_METAL_BUILD_TOOLS)
+    target_include_directories(run_cluster_validation PRIVATE "$<TARGET_PROPERTY:TT::Metalium,INCLUDE_DIRECTORIES>")
+    target_include_directories(run_cluster_validation PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_include_directories(run_cluster_validation SYSTEM PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
-target_include_directories(run_fabric_manager PRIVATE "$<TARGET_PROPERTY:TT::Metalium,INCLUDE_DIRECTORIES>")
-target_include_directories(run_fabric_manager PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_include_directories(run_fabric_manager SYSTEM PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+    target_include_directories(run_fabric_manager PRIVATE "$<TARGET_PROPERTY:TT::Metalium,INCLUDE_DIRECTORIES>")
+    target_include_directories(run_fabric_manager PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_include_directories(run_fabric_manager SYSTEM PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+endif()
 
 target_link_libraries(
     scaleout_tools
@@ -96,42 +102,45 @@ set_target_properties(
             TRUE
 )
 
-# We are adding yaml-cpp include like this to avoid including
-# scaleout_tools headers because that would cause protobuf issues.
-target_include_directories(
-    run_cluster_validation
-    SYSTEM
-    PRIVATE
-        $<TARGET_PROPERTY:yaml-cpp::yaml-cpp,INTERFACE_INCLUDE_DIRECTORIES>
-)
+if(TT_METAL_BUILD_TOOLS)
+    # We are adding yaml-cpp include like this to avoid including
+    # scaleout_tools headers because that would cause protobuf issues.
+    target_include_directories(
+        run_cluster_validation
+        SYSTEM
+        PRIVATE
+            $<TARGET_PROPERTY:yaml-cpp::yaml-cpp,INTERFACE_INCLUDE_DIRECTORIES>
+    )
 
-# TT::ScaleoutTools is required explicitly: this target's sources call into scaleout_tools (and
-# include its generated protobuf headers), and those symbols are no longer exported from
-# libtt_metal.so. Matches how run_fabric_manager already links.
-target_link_libraries(
-    run_cluster_validation
-    PRIVATE
-        TT::ScaleoutTools
-        enchantum::enchantum
-        protobuf::libprotobuf
-        tt_metal
-        cxxopts::cxxopts
-)
+    # TT::ScaleoutTools is required explicitly: this target's sources call into scaleout_tools (and
+    # include its generated protobuf headers), and those symbols are no longer exported from
+    # libtt_metal.so. Matches how run_fabric_manager already links.
+    target_link_libraries(
+        run_cluster_validation
+        PRIVATE
+            TT::ScaleoutTools
+            enchantum::enchantum
+            protobuf::libprotobuf
+            tt_metal
+            cxxopts::cxxopts
+    )
 
-# Separate binary to get functional coverage for CI. End user fabric manager tool is productized at https://github.com/tenstorrent/tt-fabric-manager
-target_link_libraries(
-    run_fabric_manager
-    PRIVATE
-        TT::ScaleoutTools
-        enchantum::enchantum
-        protobuf::libprotobuf
-        tt_metal
-)
+    # Separate binary to get functional coverage for CI. End user fabric manager tool is productized at https://github.com/tenstorrent/tt-fabric-manager
+    target_link_libraries(
+        run_fabric_manager
+        PRIVATE
+            TT::ScaleoutTools
+            enchantum::enchantum
+            protobuf::libprotobuf
+            tt_metal
+    )
+endif()
 target_compile_features(scaleout_tools PUBLIC cxx_std_20)
 tt_reuse_precompile_headers(scaleout_tools TT::CommonPCH)
 
 install(TARGETS scaleout_tools EXPORT Metalium LIBRARY COMPONENT metalium-runtime FILE_SET api COMPONENT metalium-dev)
 
+if(TT_METAL_BUILD_TOOLS)
 add_executable(2d_big_mesh_cabling_gen)
 target_sources(2d_big_mesh_cabling_gen PRIVATE ${SCALEOUT_2D_BIG_MESH_CABLING_GEN_SRCS})
 
@@ -241,7 +250,9 @@ target_link_libraries(
         enchantum::enchantum
         protobuf::libprotobuf
 )
+endif()
 
+if(TT_METAL_BUILD_TOOLS OR TT_METAL_BUILD_TESTS)
 # Generate MGD library
 add_library(generate_mgd_lib OBJECT)
 target_sources(generate_mgd_lib PRIVATE ${GENERATE_MGD_LIB_SRCS})
@@ -273,7 +284,9 @@ target_link_libraries(
         scaleout_tools
         protobuf::libprotobuf
 )
+endif()
 
+if(TT_METAL_BUILD_TOOLS)
 # Generate MGD CLI tool (standalone, links against fabric for protobuf implementation)
 add_executable(generate_mgd)
 target_sources(generate_mgd PRIVATE ${GENERATE_MGD_SRCS})
@@ -311,8 +324,10 @@ target_link_libraries(
         protobuf::libprotobuf
         cxxopts::cxxopts
 )
+endif()
 
 if(ENABLE_DISTRIBUTED)
+    if(TT_METAL_BUILD_TOOLS)
     # MPI stress test: ring-based sendrecv packet validation across all ranks
     add_executable(run_mpi_stress_test)
     target_sources(run_mpi_stress_test PRIVATE ${RUN_MPI_STRESS_TEST_SRCS})
@@ -381,7 +396,10 @@ if(ENABLE_DISTRIBUTED)
                 DESTINATION ${CMAKE_INSTALL_BINDIR}
                 COMPONENT metalium-runtime
         )
+    endif()
+    endif()
 
+    if(TT_INSTALL)
         # PGDs used by PhysicalGroupingDescriptor::find_and_load() (default + arch/cluster-specific under
         # TT_METAL_HOME/tests/tt_metal/tt_fabric/physical_groupings/). Mirror that tree under the install datadir.
         file(
@@ -400,6 +418,7 @@ if(ENABLE_DISTRIBUTED)
     endif()
 endif()
 
+if(TT_METAL_BUILD_TOOLS)
 # First-step triage, device side. Driven by kmd_triage/device_side.sh from the
 # exabox health check. Deliberately depends on nothing in this repo: it reaches
 # tt-kmd through its ioctl interface so it still reports on a host where the
@@ -422,3 +441,4 @@ set_target_properties(
         RUNTIME_OUTPUT_DIRECTORY
             ${Metalium_BINARY_DIR}/tools/scaleout
 )
+endif()
